@@ -1,0 +1,15 @@
+[Unit]
+Description=perp-arb-rs Read-Only Web Dashboard (127.0.0.1:9101)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/code/entropy/perp-arb-rs
+ExecStart=/usr/bin/python3.11 /root/code/entropy/perp-arb-rs/dashboard/server.py
+Restart=always
+RestartSec=3
+Environment=ARB_WEB_HOST=127.0.0.1
+Environment=ARB_WEB_PORT=9101
+
+[Install]
+WantedBy=multi-user.target

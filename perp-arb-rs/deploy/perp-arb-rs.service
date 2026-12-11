@@ -1,0 +1,20 @@
+[Unit]
+Description=perp-arb-rs 24h Small-Size Live Trial (Arcus + Lighter-RH + Entropy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/code/entropy/perp-arb-rs
+ExecStart=/root/code/entropy/perp-arb-rs/target/release/arb-bot --live --duration-sec 86400 --config /root/code/entropy/perp-arb-rs/config/strategy.toml --env-file /root/code/entropy/.env
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+KillSignal=SIGINT
+StandardOutput=append:/root/code/entropy/perp-arb-rs/logs/run-24h.log
+StandardError=append:/root/code/entropy/perp-arb-rs/logs/run-24h.log
+Environment=RUST_LOG=info,hyper=warn,reqwest=warn,rustls=warn
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,9 @@
+/target
+/.cargo-home
+/logs
+/vendor/lighter/*.so
+*.log
+*.jsonl
+.env
+__pycache__/
+*.pyc

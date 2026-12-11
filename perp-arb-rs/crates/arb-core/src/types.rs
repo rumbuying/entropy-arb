@@ -1,0 +1,400 @@
+use chrono::{DateTime, Datelike, Timelike, Utc, Weekday};
+use chrono_tz::America::New_York;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VenueId {
+    Arcus,
+    LighterRh,
+    EntropyIo,
+    HlMain,
+    BinanceF,
+}
+
+impl VenueId {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            VenueId::Arcus => "arcus",
+            VenueId::LighterRh => "lighter-rh",
+            VenueId::EntropyIo => "entropy-io",
+            VenueId::HlMain => "hl-main",
+            VenueId::BinanceF => "binance-f",
+        }
+    }
+
+    pub fn is_usdg(&self) -> bool {
+        matches!(self, VenueId::LighterRh)
+    }
+}
+
+impl fmt::Display for VenueId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AssetClass {
+    Crypto,
+    UsEquity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    Buy,
+    Sell,
+}
+
+impl Side {
+    #[inline]
+    pub fn opposite(self) -> Self {
+        match self {
+            Side::Buy => Side::Sell,
+            Side::Sell => Side::Buy,
+        }
+    }
+
+    #[inline]
+    pub fn sign(self) -> f64 {
+        match self {
+            Side::Buy => 1.0,
+            Side::Sell => -1.0,
+        }
+    }
+}
+
+impl fmt::Display for Side {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Side::Buy => f.write_str("buy"),
+            Side::Sell => f.write_str("sell"),
+        }
+    }
+}
+
+/// Fixed-point price scaled by `10^PRICE_SCALE_DECIMALS` (1e8) for zero-drift BTreeMap keys.
+pub const PRICE_SCALE: f64 = 1e8;
+pub const QTY_SCALE: f64 = 1e8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PriceScaled(pub i64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct QtyScaled(pub i64);
+
+impl PriceScaled {
+    #[inline]
+    pub fn from_f64(px: f64) -> Self {
+        Self((px * PRICE_SCALE).round() as i64)
+    }
+
+    #[inline]
+    pub fn to_f64(self) -> f64 {
+        self.0 as f64 / PRICE_SCALE
+    }
+}
+
+impl QtyScaled {
+    #[inline]
+    pub fn from_f64(qty: f64) -> Self {
+        Self((qty * QTY_SCALE).round() as i64)
+    }
+
+    #[inline]
+    pub fn to_f64(self) -> f64 {
+        self.0 as f64 / QTY_SCALE
+    }
+}
+
+/// Venue-specific market precision, fees, and identifiers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstrumentSpec {
+    pub venue: VenueId,
+    /// Canonical symbol, e.g. "HYPE", "MU"
+    pub symbol: String,
+    /// Exchange wire symbol, e.g. "HYPE-USD", "io:MU", "MU"
+    pub venue_symbol: String,
+    /// Numeric market/asset id where applicable (Lighter market_id, Arcus marketId, HL asset_id)
+    pub market_id: i64,
+    pub price_decimals: u32,
+    pub size_decimals: u32,
+    pub tick_size: f64,
+    pub step_size: f64,
+    pub min_base: f64,
+    pub min_notional: f64,
+    pub maker_fee_bps: f64,
+    pub taker_fee_bps: f64,
+    pub max_leverage: f64,
+    /// Hyperliquid uses 5 significant figures capped by (6 - sz_decimals)
+    pub use_hl_sigfig: bool,
+}
+
+impl InstrumentSpec {
+    /// Round price onto the exchange's valid tick grid.
+    /// `round_up = true` rounds towards +infinity (for sells or buy slippage bounds).
+    pub fn round_price(&self, px: f64, round_up: bool) -> f64 {
+        if px <= 0.0 || !px.is_finite() {
+            return px;
+        }
+        if self.use_hl_sigfig {
+            let max_dec = 6i32.saturating_sub(self.size_decimals as i32).max(0);
+            let sig_dec = 4 - px.log10().floor() as i32;
+            let dec = max_dec.min(sig_dec).max(0);
+            let factor = 10f64.powi(dec);
+            let v = if round_up {
+                (px * factor - 1e-9).ceil() / factor
+            } else {
+                (px * factor + 1e-9).floor() / factor
+            };
+            (v * 1e8).round() / 1e8
+        } else if self.tick_size > 0.0 {
+            let ticks = if round_up {
+                (px / self.tick_size - 1e-9).ceil()
+            } else {
+                (px / self.tick_size + 1e-9).floor()
+            };
+            let v = ticks * self.tick_size;
+            let f = 10f64.powi(self.price_decimals.min(10) as i32);
+            (v * f).round() / f
+        } else {
+            let f = 10f64.powi(self.price_decimals as i32);
+            let v = if round_up {
+                (px * f - 1e-9).ceil() / f
+            } else {
+                (px * f + 1e-9).floor() / f
+            };
+            (v * f).round() / f
+        }
+    }
+
+    pub fn floor_qty(&self, qty: f64) -> f64 {
+        if qty <= 0.0 || !qty.is_finite() {
+            return 0.0;
+        }
+        let step = if self.step_size > 0.0 {
+            self.step_size
+        } else {
+            10f64.powi(-(self.size_decimals as i32))
+        };
+        let lots = (qty / step + 1e-9).floor();
+        let v = lots * step;
+        let f = 10f64.powi(self.size_decimals.min(10) as i32);
+        (v * f).round() / f
+    }
+
+    pub fn format_price(&self, px: f64) -> String {
+        if self.use_hl_sigfig {
+            let s = format!("{:.8}", px);
+            let s = s.trim_end_matches('0').trim_end_matches('.');
+            s.to_string()
+        } else {
+            format!("{:.prec$}", px, prec = self.price_decimals as usize)
+        }
+    }
+
+    pub fn format_qty(&self, qty: f64) -> String {
+        if self.use_hl_sigfig {
+            let s = format!("{:.prec$}", qty, prec = self.size_decimals as usize);
+            let s = if s.contains('.') {
+                s.trim_end_matches('0').trim_end_matches('.')
+            } else {
+                &s
+            };
+            s.to_string()
+        } else {
+            format!("{:.prec$}", qty, prec = self.size_decimals as usize)
+        }
+    }
+
+    pub fn effective_tick(&self, ref_px: f64) -> f64 {
+        if self.use_hl_sigfig && ref_px > 0.0 {
+            let max_dec = 6i32.saturating_sub(self.size_decimals as i32).max(0);
+            let sig_dec = 4 - ref_px.log10().floor() as i32;
+            let dec = max_dec.min(sig_dec).max(0);
+            10f64.powi(-dec)
+        } else if self.tick_size > 0.0 {
+            self.tick_size
+        } else {
+            10f64.powi(-(self.price_decimals as i32))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderStatus {
+    PendingNew,
+    Open,
+    PendingModify,
+    PendingCancel,
+    PartiallyFilled,
+    Filled,
+    Canceled,
+    Rejected,
+    WouldCross,
+    Unknown,
+}
+
+impl OrderStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            OrderStatus::Filled
+                | OrderStatus::Canceled
+                | OrderStatus::Rejected
+                | OrderStatus::WouldCross
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FillEvent {
+    pub venue: VenueId,
+    pub symbol: String,
+    pub order_id: String,
+    pub client_order_id: String,
+    /// Globally unique per-venue fill/trade id for idempotent deduplication
+    pub trade_id: String,
+    pub side: Side,
+    /// Incremental newly filled base qty (never cumulative)
+    pub qty_delta: f64,
+    pub price: f64,
+    pub fee_usd: f64,
+    pub is_maker: bool,
+    pub exchange_ts_us: i64,
+    pub recv_ts_us: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrderUpdateEvent {
+    pub venue: VenueId,
+    pub symbol: String,
+    pub order_id: String,
+    pub client_order_id: String,
+    pub side: Side,
+    pub status: OrderStatus,
+    pub price: f64,
+    pub orig_qty: f64,
+    pub filled_qty: f64,
+    pub avg_px: Option<f64>,
+    pub reason: Option<String>,
+    pub recv_ts_us: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FundingUpdate {
+    pub venue: VenueId,
+    pub symbol: String,
+    /// Hourly funding rate as a fraction (e.g. +0.0000125 = +0.125 bps/hr; positive = longs pay shorts)
+    pub hourly_rate: f64,
+    pub mark_px: Option<f64>,
+    pub recv_ts_us: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VenuePosition {
+    pub symbol: String,
+    /// Signed base size (+long, -short)
+    pub size: f64,
+    pub entry_px: Option<f64>,
+    pub unrealized_pnl: Option<f64>,
+    pub liq_px: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AccountSnapshot {
+    pub venue: Option<VenueId>,
+    pub equity_usd: f64,
+    pub free_collateral_usd: f64,
+    pub margin_used_usd: f64,
+    pub positions: Vec<VenuePosition>,
+    pub ts_us: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsEquitySession {
+    Regular,  // Mon-Fri 09:30 - 16:00 ET
+    Extended, // Mon-Fri 04:00 - 09:30 & 16:00 - 20:00 ET
+    Closed,   // Overnight 20:00 - 04:00 ET or Weekend
+}
+
+impl UsEquitySession {
+    pub fn at(utc: DateTime<Utc>) -> Self {
+        let et = utc.with_timezone(&New_York);
+        match et.weekday() {
+            Weekday::Sat | Weekday::Sun => return UsEquitySession::Closed,
+            _ => {}
+        }
+        let mins = et.hour() * 60 + et.minute();
+        if (9 * 60 + 30..16 * 60).contains(&mins) {
+            UsEquitySession::Regular
+        } else if (4 * 60..9 * 60 + 30).contains(&mins) || (16 * 60..20 * 60).contains(&mins) {
+            UsEquitySession::Extended
+        } else {
+            UsEquitySession::Closed
+        }
+    }
+}
+
+#[inline]
+pub fn now_us() -> i64 {
+    Utc::now().timestamp_micros()
+}
+
+#[inline]
+pub fn now_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+#[inline]
+pub fn now_ns() -> i64 {
+    Utc::now().timestamp_nanos_opt().unwrap_or_else(|| now_us() * 1000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn test_hl_sigfig_rounding() {
+        let spec = InstrumentSpec {
+            venue: VenueId::EntropyIo,
+            symbol: "MU".into(),
+            venue_symbol: "io:MU".into(),
+            market_id: 110001,
+            price_decimals: 2,
+            size_decimals: 2,
+            tick_size: 0.01,
+            step_size: 0.01,
+            min_base: 0.01,
+            min_notional: 10.0,
+            maker_fee_bps: 0.0,
+            taker_fee_bps: 0.9,
+            max_leverage: 10.0,
+            use_hl_sigfig: true,
+        };
+        assert_eq!(spec.round_price(105.129, false), 105.12);
+        assert_eq!(spec.round_price(105.121, true), 105.13);
+        assert_eq!(spec.round_price(1812.34, false), 1812.3);
+        assert_eq!(spec.round_price(1812.34, true), 1812.4);
+    }
+
+    #[test]
+    fn test_us_equity_session() {
+        // 2026-12-10 is Thursday (EST = UTC-5)
+        let reg = Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap(); // 10:00 ET
+        let ext = Utc.with_ymd_and_hms(2026, 12, 10, 13, 0, 0).unwrap(); // 08:00 ET
+        let cls = Utc.with_ymd_and_hms(2026, 12, 10, 4, 0, 0).unwrap();  // 23:00 ET prev day
+        let sat = Utc.with_ymd_and_hms(2026, 12, 12, 15, 0, 0).unwrap(); // Saturday
+        assert_eq!(UsEquitySession::at(reg), UsEquitySession::Regular);
+        assert_eq!(UsEquitySession::at(ext), UsEquitySession::Extended);
+        assert_eq!(UsEquitySession::at(cls), UsEquitySession::Closed);
+        assert_eq!(UsEquitySession::at(sat), UsEquitySession::Closed);
+    }
+}

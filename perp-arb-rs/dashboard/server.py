@@ -1,0 +1,627 @@
+#!/usr/bin/env python3
+"""Read-only lightweight dashboard server for perp-arb-rs (127.0.0.1:9101).
+
+Zero external dependencies (Python 3.11 stdlib only). Never touches or mutates
+the live Rust trading engine; aggregates 127.0.0.1:9100/health, logs/*.jsonl,
+logs/run-24h.log, config/strategy.toml, and systemd unit metadata.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import time
+import tomllib
+import urllib.request
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+ROOT = Path("/root/code/entropy/perp-arb-rs")
+LOGS_DIR = ROOT / "logs"
+CONFIG_PATH = ROOT / "config" / "strategy.toml"
+HTML_PATH = ROOT / "dashboard" / "index.html"
+HEALTH_URL = "http://127.0.0.1:9100/health"
+SERVICE_NAME = "perp-arb-rs.service"
+BIND_HOST = os.environ.get("ARB_WEB_HOST", "127.0.0.1")
+BIND_PORT = int(os.environ.get("ARB_WEB_PORT", "9101"))
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+POS_RE = re.compile(r"pos=\[(.*?)\]")
+POS_ITEM_RE = re.compile(r"([A-Z0-9]+)\(A:([^ ]+) E:([^ ]+) L:([^ ]+) net:([^)]+)\)")
+ET_TZ = ZoneInfo("America/New_York")
+CST_TZ = ZoneInfo("Asia/Shanghai")
+BASELINES_PATH = LOGS_DIR / "daily_baselines.json"
+_DAILY_CACHE: dict = {"ts": 0.0, "date": "", "data": None}
+
+
+def strip_ansi(s: str) -> str:
+    return ANSI_RE.sub("", s)
+
+
+def us_equity_session() -> str:
+    et = datetime.now(timezone.utc).astimezone(ET_TZ)
+    if et.weekday() >= 5:
+        return "closed"
+    mins = et.hour * 60 + et.minute
+    if 9 * 60 + 30 <= mins < 16 * 60:
+        return "regular"
+    if (4 * 60 <= mins < 9 * 60 + 30) or (16 * 60 <= mins < 20 * 60):
+        return "extended"
+    return "closed"
+
+
+def read_systemd_status() -> dict:
+    props = [
+        "ActiveState",
+        "SubState",
+        "MainPID",
+        "MemoryCurrent",
+        "CPUUsageNSec",
+        "ActiveEnterTimestampRealtime",
+        "ExecStart",
+        "Result",
+    ]
+    out = {
+        "active": False,
+        "state": "unknown",
+        "sub_state": "",
+        "pid": 0,
+        "memory_mb": 0.0,
+        "cpu_sec": 0.0,
+        "started_ts": None,
+        "uptime_sec": 0.0,
+        "target_duration_sec": 86400,
+    }
+    try:
+        cmd = ["systemctl", "show", SERVICE_NAME]
+        for p in props:
+            cmd.extend(["-p", p])
+        raw = subprocess.check_output(cmd, text=True, timeout=2.0)
+        kv = {}
+        for ln in raw.splitlines():
+            if "=" in ln:
+                k, v = ln.split("=", 1)
+                kv[k.strip()] = v.strip()
+        state = kv.get("ActiveState", "unknown")
+        out["state"] = state
+        out["sub_state"] = kv.get("SubState", "")
+        out["active"] = state == "active"
+        try:
+            out["pid"] = int(kv.get("MainPID", "0") or 0)
+        except ValueError:
+            pass
+        try:
+            mem = int(kv.get("MemoryCurrent", "0") or 0)
+            if 0 < mem < 1 << 50:
+                out["memory_mb"] = round(mem / (1024 * 1024), 2)
+        except ValueError:
+            pass
+        try:
+            cpu_ns = int(kv.get("CPUUsageNSec", "0") or 0)
+            if 0 < cpu_ns < 1 << 60:
+                out["cpu_sec"] = round(cpu_ns / 1e9, 2)
+        except ValueError:
+            pass
+        if out["pid"] > 0:
+            try:
+                st = os.stat(f"/proc/{out['pid']}").st_ctime
+                out["started_ts"] = st
+                if out["active"]:
+                    out["uptime_sec"] = max(0.0, time.time() - st)
+            except OSError:
+                pass
+        m = re.search(r"--duration-sec\s+(\d+)", kv.get("ExecStart", ""))
+        if m:
+            out["target_duration_sec"] = int(m.group(1))
+    except Exception as e:
+        out["error"] = str(e)
+    return out
+
+
+def read_health() -> dict | None:
+    try:
+        with urllib.request.urlopen(HEALTH_URL, timeout=1.0) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def read_jsonl(path: Path, max_lines: int | None = None) -> list[dict]:
+    if not path.exists():
+        return []
+    rows = []
+    try:
+        with path.open("r", errors="replace") as fh:
+            lines = fh.readlines()
+        if max_lines is not None and len(lines) > max_lines:
+            lines = lines[-max_lines:]
+        for ln in lines:
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                rows.append(json.loads(ln))
+            except json.JSONDecodeError:
+                continue
+    except OSError:
+        pass
+    return rows
+
+
+def read_config() -> dict:
+    try:
+        with CONFIG_PATH.open("rb") as fh:
+            return tomllib.load(fh)
+    except Exception:
+        return {}
+
+
+def parse_equity() -> dict:
+    rows = read_jsonl(LOGS_DIR / "equity.jsonl")
+    if not rows:
+        return {
+            "samples": 0,
+            "start_total_usd": None,
+            "current_total_usd": None,
+            "delta_usd": 0.0,
+            "delta_bps": 0.0,
+            "min_usd": None,
+            "max_usd": None,
+            "max_drawdown_usd": 0.0,
+            "venues": {},
+            "series": [],
+        }
+
+    first = rows[0]
+    last = rows[-1]
+    start_tot = float(first.get("total_equity_usd") or 0.0)
+    cur_tot = float(last.get("total_equity_usd") or 0.0)
+    delta = cur_tot - start_tot
+    delta_bps = (delta / start_tot * 1e4) if start_tot > 0 else 0.0
+
+    # Peak-to-trough drawdown across session
+    peak = -1e18
+    max_dd = 0.0
+    min_eq = 1e18
+    max_eq = -1e18
+    for r in rows:
+        eq = float(r.get("total_equity_usd") or 0.0)
+        if eq <= 0:
+            continue
+        min_eq = min(min_eq, eq)
+        max_eq = max(max_eq, eq)
+        if eq > peak:
+            peak = eq
+        dd = peak - eq
+        if dd > max_dd:
+            max_dd = dd
+
+    # Per-venue breakdown
+    v_first = first.get("venues") or {}
+    v_last = last.get("venues") or {}
+    venues = {}
+    for k in sorted(set(v_first.keys()) | set(v_last.keys())):
+        s0 = float(v_first.get(k) or 0.0)
+        s1 = float(v_last.get(k) or 0.0)
+        venues[k] = {
+            "start": round(s0, 4),
+            "current": round(s1, 4),
+            "delta": round(s1 - s0, 4),
+        }
+
+    # Downsample equity curve to <= 240 points
+    n = len(rows)
+    step = max(1, n // 240)
+    sampled = rows[::step]
+    if sampled[-1] is not rows[-1]:
+        sampled.append(rows[-1])
+    series = [
+        [
+            round(float(r.get("ts_us") or 0) / 1e6, 1),
+            round(float(r.get("total_equity_usd") or 0.0), 4),
+            round(float(r.get("total_equity_usd") or 0.0) - start_tot, 4),
+        ]
+        for r in sampled
+    ]
+
+    return {
+        "samples": n,
+        "start_ts": float(first.get("ts_us") or 0) / 1e6,
+        "last_ts": float(last.get("ts_us") or 0) / 1e6,
+        "start_total_usd": round(start_tot, 4),
+        "current_total_usd": round(cur_tot, 4),
+        "delta_usd": round(delta, 4),
+        "delta_bps": round(delta_bps, 2),
+        "min_usd": round(min_eq, 4) if min_eq < 1e17 else None,
+        "max_usd": round(max_eq, 4) if max_eq > -1e17 else None,
+        "max_drawdown_usd": round(max_dd, 4),
+        "venues": venues,
+        "series": series,
+    }
+
+
+def _load_daily_baselines() -> dict:
+    if not BASELINES_PATH.exists():
+        return {}
+    try:
+        return json.loads(BASELINES_PATH.read_text("utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_daily_baselines(data: dict) -> None:
+    try:
+        tmp = BASELINES_PATH.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True), "utf-8")
+        tmp.replace(BASELINES_PATH)
+    except OSError:
+        pass
+
+
+def parse_daily_summary(current_equity: dict) -> dict:
+    """Aggregate restart-proof full-day PnL, equity curve & volume across logs + archives (CST calendar day)."""
+    now = time.time()
+    today_str = datetime.now(CST_TZ).strftime("%Y-%m-%d")
+
+    cached = _DAILY_CACHE.get("data")
+    if (
+        cached is not None
+        and _DAILY_CACHE.get("date") == today_str
+        and now - _DAILY_CACHE.get("ts", 0.0) < 10.0
+    ):
+        res = dict(cached)
+    else:
+        eq_paths = [LOGS_DIR / "equity.jsonl"]
+        tr_paths = [LOGS_DIR / "trades.jsonl"]
+        try:
+            for d in sorted(LOGS_DIR.iterdir()):
+                if d.is_dir() and d.name.startswith("archive-"):
+                    ep = d / "equity.jsonl"
+                    if ep.exists():
+                        eq_paths.append(ep)
+                    tp = d / "trades.jsonl"
+                    if tp.exists():
+                        tr_paths.append(tp)
+        except OSError:
+            pass
+
+        eq_rows = []
+        for p in eq_paths:
+            for r in read_jsonl(p):
+                ts_us = r.get("ts_us")
+                if not ts_us:
+                    continue
+                if datetime.fromtimestamp(float(ts_us) / 1e6, tz=CST_TZ).strftime("%Y-%m-%d") != today_str:
+                    continue
+                venues = r.get("venues") or {}
+                tot = float(r.get("total_equity_usd") or 0.0)
+                # Filter partial-venue snapshots or single-venue 429 drops (< $50)
+                if len(venues) < 3 or tot <= 100.0 or any(float(v or 0.0) < 50.0 for v in venues.values()):
+                    continue
+                eq_rows.append(r)
+        eq_rows.sort(key=lambda r: float(r.get("ts_us") or 0.0))
+
+        # Persist earliest valid opening baseline for today so deleting archives never loses it
+        baselines = _load_daily_baselines()
+        base = baselines.get(today_str)
+        if eq_rows:
+            first = eq_rows[0]
+            first_ts = float(first.get("ts_us") or 0.0) / 1e6
+            first_tot = float(first.get("total_equity_usd") or 0.0)
+            first_venues = {k: float(v) for k, v in (first.get("venues") or {}).items()}
+            if base is None or first_ts < float(base.get("open_ts", 1e18)):
+                base = {
+                    "open_ts": round(first_ts, 3),
+                    "open_total_usd": round(first_tot, 4),
+                    "open_venues": {k: round(v, 4) for k, v in first_venues.items()},
+                }
+                baselines[today_str] = base
+                _save_daily_baselines(baselines)
+
+        open_tot = float(base["open_total_usd"]) if base else None
+        open_ts = float(base["open_ts"]) if base else None
+        open_venues = dict(base.get("open_venues") or {}) if base else {}
+
+        # Daily peak-to-trough drawdown & downsampled full-day series
+        peak = -1e18
+        max_dd = 0.0
+        min_eq = 1e18
+        max_eq = -1e18
+        for r in eq_rows:
+            eq = float(r.get("total_equity_usd") or 0.0)
+            min_eq = min(min_eq, eq)
+            max_eq = max(max_eq, eq)
+            if eq > peak:
+                peak = eq
+            dd = peak - eq
+            if dd > max_dd:
+                max_dd = dd
+
+        series = []
+        if eq_rows and open_tot is not None:
+            step = max(1, len(eq_rows) // 240)
+            sampled = eq_rows[::step]
+            if sampled[-1] is not eq_rows[-1]:
+                sampled.append(eq_rows[-1])
+            series = [
+                [
+                    round(float(r.get("ts_us") or 0.0) / 1e6, 1),
+                    round(float(r.get("total_equity_usd") or 0.0), 4),
+                    round(float(r.get("total_equity_usd") or 0.0) - open_tot, 4),
+                ]
+                for r in sampled
+            ]
+
+        # Full-day cumulative trades & volume across all restarts
+        t_total = 0
+        t_ok = 0
+        t_vol = 0.0
+        net_num = 0.0
+        net_den = 0.0
+        for p in tr_paths:
+            for t in read_jsonl(p):
+                ts_us = t.get("ts_us")
+                if not ts_us:
+                    continue
+                if datetime.fromtimestamp(float(ts_us) / 1e6, tz=CST_TZ).strftime("%Y-%m-%d") != today_str:
+                    continue
+                t_total += 1
+                if t.get("hedge_ok"):
+                    t_ok += 1
+                    ntl = float(t.get("qty") or 0.0) * float(t.get("maker_px") or 0.0)
+                    t_vol += ntl
+                    if t.get("net_edge_bps") is not None and ntl > 0:
+                        net_num += float(t["net_edge_bps"]) * ntl
+                        net_den += ntl
+
+        res = {
+            "date": today_str,
+            "samples": len(eq_rows),
+            "open_ts": open_ts,
+            "open_total_usd": round(open_tot, 4) if open_tot is not None else None,
+            "open_venues": open_venues,
+            "min_usd": round(min_eq, 4) if min_eq < 1e17 else None,
+            "max_usd": round(max_eq, 4) if max_eq > -1e17 else None,
+            "max_drawdown_usd": round(max_dd, 4),
+            "trades_total": t_total,
+            "trades_ok": t_ok,
+            "volume_usd": round(t_vol, 2),
+            "avg_net_bps": round(net_num / net_den, 2) if net_den > 0 else None,
+            "series": series,
+        }
+        _DAILY_CACHE["ts"] = now
+        _DAILY_CACHE["date"] = today_str
+        _DAILY_CACHE["data"] = dict(res)
+
+    # Always compute live PnL delta against freshest current_equity
+    cur_tot = current_equity.get("current_total_usd")
+    open_tot = res.get("open_total_usd")
+    if cur_tot is not None and open_tot is not None and open_tot > 0:
+        pnl_usd = cur_tot - open_tot
+        pnl_pct = pnl_usd / open_tot * 100.0
+        pnl_bps = pnl_usd / open_tot * 1e4
+    else:
+        pnl_usd = 0.0
+        pnl_pct = 0.0
+        pnl_bps = 0.0
+
+    cur_vmap = current_equity.get("venues") or {}
+    open_vmap = res.get("open_venues") or {}
+    daily_venues = {}
+    for k in sorted(set(open_vmap.keys()) | set(cur_vmap.keys())):
+        cur_v = float((cur_vmap.get(k) or {}).get("current") or 0.0)
+        op_v = float(open_vmap.get(k) or cur_v)
+        daily_venues[k] = {
+            "open": round(op_v, 4),
+            "current": round(cur_v, 4),
+            "delta": round(cur_v - op_v, 4),
+        }
+
+    res["current_total_usd"] = round(cur_tot, 4) if cur_tot is not None else None
+    res["pnl_usd"] = round(pnl_usd, 4)
+    res["pnl_pct"] = round(pnl_pct, 3)
+    res["pnl_bps"] = round(pnl_bps, 2)
+    res["venues"] = daily_venues
+    return res
+
+
+def parse_trades_and_markouts() -> tuple[dict, dict, dict]:
+    trades = read_jsonl(LOGS_DIR / "trades.jsonl")
+    markouts = read_jsonl(LOGS_DIR / "markouts.jsonl")
+
+    ok_list = [t for t in trades if t.get("hedge_ok")]
+    fail_list = [t for t in trades if not t.get("hedge_ok")]
+    vol_usd = sum(float(t.get("qty") or 0) * float(t.get("maker_px") or 0) for t in ok_list)
+    net_bps_vals = [float(t["net_edge_bps"]) for t in ok_list if t.get("net_edge_bps") is not None]
+    gross_bps_vals = [float(t["gross_edge_bps"]) for t in ok_list if t.get("gross_edge_bps") is not None]
+    f2s_vals = sorted(float(t["fill_recv_to_hedge_send_ms"]) for t in ok_list if t.get("fill_recv_to_hedge_send_ms") is not None)
+    f2h_vals = sorted(float(t["fill_to_hedge_done_ms"]) for t in ok_list if t.get("fill_to_hedge_done_ms") is not None)
+
+    def pctl(arr: list[float], p: float) -> float | None:
+        if not arr:
+            return None
+        return round(arr[min(len(arr) - 1, int(len(arr) * p))], 2)
+
+    by_sym: dict[str, dict] = {}
+    for t in trades:
+        sym = t.get("symbol", "")
+        s = by_sym.setdefault(sym, {"fills": 0, "ok": 0, "fail": 0, "vol_usd": 0.0, "net_bps": [], "f2h": []})
+        s["fills"] += 1
+        if t.get("hedge_ok"):
+            s["ok"] += 1
+            s["vol_usd"] += float(t.get("qty") or 0) * float(t.get("maker_px") or 0)
+            if t.get("net_edge_bps") is not None:
+                s["net_bps"].append(float(t["net_edge_bps"]))
+            if t.get("fill_to_hedge_done_ms") is not None:
+                s["f2h"].append(float(t["fill_to_hedge_done_ms"]))
+        else:
+            s["fail"] += 1
+
+    m_1s, m_5s, m_30s = [], [], []
+    m_by_sym: dict[str, list[float]] = {}
+    for m in markouts:
+        if m.get("markout_1s_bps") is not None:
+            m_1s.append(float(m["markout_1s_bps"]))
+        if m.get("markout_5s_bps") is not None:
+            v5 = float(m["markout_5s_bps"])
+            m_5s.append(v5)
+            m_by_sym.setdefault(m.get("symbol", ""), []).append(v5)
+        if m.get("markout_30s_bps") is not None:
+            m_30s.append(float(m["markout_30s_bps"]))
+
+    def avg(xs: list[float]) -> float | None:
+        return round(sum(xs) / len(xs), 2) if xs else None
+
+    sym_summary = {}
+    for sym in set(by_sym.keys()) | set(m_by_sym.keys()):
+        s = by_sym.get(sym, {"fills": 0, "ok": 0, "fail": 0, "vol_usd": 0.0, "net_bps": [], "f2h": []})
+        sym_summary[sym] = {
+            "fills": s["fills"],
+            "ok": s["ok"],
+            "fail": s["fail"],
+            "vol_usd": round(s["vol_usd"], 2),
+            "avg_net_bps": avg(s["net_bps"]),
+            "avg_f2h_ms": avg(s["f2h"]),
+            "avg_markout_5s_bps": avg(m_by_sym.get(sym, [])),
+        }
+
+    trades_summary = {
+        "total": len(trades),
+        "ok": len(ok_list),
+        "fail": len(fail_list),
+        "volume_usd": round(vol_usd, 2),
+        "avg_gross_bps": avg(gross_bps_vals),
+        "avg_net_bps": avg(net_bps_vals),
+        "f2s_p50_ms": pctl(f2s_vals, 0.5),
+        "f2h_p50_ms": pctl(f2h_vals, 0.5),
+        "f2h_p95_ms": pctl(f2h_vals, 0.95),
+        "recent": list(reversed(trades[-30:])),
+    }
+    markout_summary = {
+        "samples": len(markouts),
+        "avg_1s_bps": avg(m_1s),
+        "avg_5s_bps": avg(m_5s),
+        "avg_30s_bps": avg(m_30s),
+    }
+    return trades_summary, markout_summary, sym_summary
+
+
+def read_log_tail_and_positions(limit: int = 45) -> tuple[list[str], dict]:
+    log_path = LOGS_DIR / "run-24h.log"
+    if not log_path.exists():
+        return [], {}
+    try:
+        with log_path.open("r", errors="replace") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return [], {}
+
+    clean = [strip_ansi(ln.rstrip("\r\n")) for ln in lines[-max(limit, 120):]]
+    positions = {}
+    for ln in reversed(clean):
+        if "[STATUS]" in ln:
+            m = POS_RE.search(ln)
+            if m:
+                inner = m.group(1).strip()
+                for pm in POS_ITEM_RE.finditer(inner):
+                    positions[pm.group(1)] = {
+                        "arcus": float(pm.group(2)),
+                        "entropy": float(pm.group(3)),
+                        "lighter_rh": float(pm.group(4)),
+                        "net": float(pm.group(5)),
+                    }
+            break
+    return clean[-limit:], positions
+
+
+def build_state() -> dict:
+    svc = read_systemd_status()
+    health = read_health()
+    equity = parse_equity()
+    daily = parse_daily_summary(equity)
+    trades, markouts, sym_stats = parse_trades_and_markouts()
+    cfg = read_config()
+    logs_tail, live_pos = read_log_tail_and_positions(45)
+
+    # Merge config symbols with live positions & stats
+    eq_sess = us_equity_session()
+    symbols_out = []
+    for sc in cfg.get("symbols") or []:
+        if not sc.get("enabled", True):
+            continue
+        sym = sc["symbol"]
+        st = sym_stats.get(sym, {})
+        symbols_out.append({
+            "symbol": sym,
+            "asset_class": sc.get("asset_class", "crypto"),
+            "session": "24/7" if sc.get("asset_class") == "crypto" else eq_sess,
+            "reduce_only": bool(sc.get("reduce_only", False)),
+            "maker_venues": sc.get("maker_venues", []),
+            "primary_hedge": sc.get("primary_hedge", ""),
+            "leader_venue": sc.get("leader_venue"),
+            "quote_notional_usd": sc.get("quote_notional_usd", 0),
+            "max_position_usd": sc.get("max_position_usd", 0),
+            "edge_bps": sc.get("edge_bps", cfg.get("maker", {}).get("default_edge_bps", 2.0)),
+            "position": live_pos.get(sym, {"arcus": 0.0, "entropy": 0.0, "lighter_rh": 0.0, "net": 0.0}),
+            "fills": st.get("fills", 0),
+            "ok": st.get("ok", 0),
+            "fail": st.get("fail", 0),
+            "vol_usd": st.get("vol_usd", 0.0),
+            "avg_net_bps": st.get("avg_net_bps"),
+            "avg_f2h_ms": st.get("avg_f2h_ms"),
+            "avg_markout_5s_bps": st.get("avg_markout_5s_bps"),
+        })
+
+    return {
+        "server_ts": time.time(),
+        "us_equity_session": eq_sess,
+        "service": svc,
+        "health": health,
+        "risk_cfg": cfg.get("risk", {}),
+        "maker_cfg": cfg.get("maker", {}),
+        "equity": equity,
+        "daily": daily,
+        "trades": trades,
+        "markouts": markouts,
+        "symbols": symbols_out,
+        "logs_tail": logs_tail,
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        return  # quiet access logs (nginx logs if needed)
+
+    def _send(self, code: int, ctype: str, body: bytes):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path in ("/", "/index.html"):
+            try:
+                data = HTML_PATH.read_bytes()
+                self._send(200, "text/html; charset=utf-8", data)
+            except OSError as e:
+                self._send(500, "text/plain; charset=utf-8", f"missing index.html: {e}".encode())
+        elif path == "/api/state":
+            try:
+                payload = json.dumps(build_state(), ensure_ascii=False).encode("utf-8")
+                self._send(200, "application/json; charset=utf-8", payload)
+            except Exception as e:
+                self._send(500, "application/json; charset=utf-8", json.dumps({"error": str(e)}).encode())
+        else:
+            self._send(404, "text/plain; charset=utf-8", b"Not Found")
+
+
+if __name__ == "__main__":
+    srv = ThreadingHTTPServer((BIND_HOST, BIND_PORT), Handler)
+    print(f"perp-arb-rs dashboard listening on http://{BIND_HOST}:{BIND_PORT}", flush=True)
+    srv.serve_forever()

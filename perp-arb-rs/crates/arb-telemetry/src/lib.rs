@@ -1,0 +1,500 @@
+use arb_core::{now_us, Side, VenueId};
+use parking_lot::{Mutex, RwLock};
+use serde::Serialize;
+use std::collections::{HashMap, VecDeque};
+use std::fs::{create_dir_all, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
+use tracing::{info, warn};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TradeLogRecord {
+    pub ts_us: i64,
+    pub symbol: String,
+    pub maker_venue: VenueId,
+    pub hedge_venue: VenueId,
+    pub maker_side: Side,
+    pub hedge_side: Side,
+    pub qty: f64,
+    pub maker_px: f64,
+    pub hedge_px: Option<f64>,
+    pub maker_fee_usd: f64,
+    pub hedge_fee_usd: f64,
+    pub gross_edge_bps: Option<f64>,
+    pub net_edge_bps: Option<f64>,
+    pub fill_recv_to_hedge_send_ms: f64,
+    pub fill_to_hedge_ack_ms: f64,
+    pub fill_to_hedge_done_ms: f64,
+    pub hedge_ok: bool,
+    pub hedge_err: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MarkoutLogRecord {
+    pub ts_us: i64,
+    pub symbol: String,
+    pub maker_venue: VenueId,
+    pub side: Side,
+    pub qty: f64,
+    pub fill_px: f64,
+    pub hedge_mid_at_fill: f64,
+    pub markout_1s_bps: Option<f64>,
+    pub markout_5s_bps: Option<f64>,
+    pub markout_30s_bps: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EquityLogRecord {
+    pub ts_us: i64,
+    pub total_equity_usd: f64,
+    pub delta_from_start_usd: f64,
+    pub venues: HashMap<String, f64>,
+}
+
+enum TelemetryMsg {
+    Trade(TradeLogRecord),
+    Markout(MarkoutLogRecord),
+    Equity(EquityLogRecord),
+}
+
+#[derive(Debug, Clone)]
+struct PendingMarkout {
+    ts_us: i64,
+    symbol: String,
+    maker_venue: VenueId,
+    side: Side,
+    qty: f64,
+    fill_px: f64,
+    hedge_mid_at_fill: f64,
+    m1s: Option<f64>,
+    m5s: Option<f64>,
+    m30s: Option<f64>,
+}
+
+#[derive(Debug, Default)]
+pub struct MetricsCounters {
+    pub maker_places: AtomicU64,
+    pub maker_modifies: AtomicU64,
+    pub maker_cancels: AtomicU64,
+    pub maker_would_cross: AtomicU64,
+    pub maker_fills: AtomicU64,
+    pub hedge_sends: AtomicU64,
+    pub hedge_ok: AtomicU64,
+    pub hedge_fail: AtomicU64,
+    pub toxic_defenses: AtomicU64,
+    pub shadow_quotes: AtomicU64,
+    pub halted: AtomicBool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SideMarkoutEwma {
+    pub ewma_bps: f64,
+    pub last_ts_us: i64,
+    pub samples: u64,
+}
+
+impl SideMarkoutEwma {
+    pub fn update(&mut self, obs_bps: f64, ts_us: i64, idle_halflife_sec: f64) {
+        if !obs_bps.is_finite() {
+            return;
+        }
+        let clamped = obs_bps.clamp(-50.0, 50.0);
+        if self.samples == 0 {
+            self.ewma_bps = clamped;
+            self.last_ts_us = ts_us;
+            self.samples = 1;
+            return;
+        }
+        let dt_sec = (ts_us - self.last_ts_us).max(0) as f64 / 1e6;
+        let decay = if idle_halflife_sec > 0.0 {
+            0.5f64.powf(dt_sec / idle_halflife_sec)
+        } else {
+            1.0
+        };
+        let decayed = self.ewma_bps * decay;
+        let alpha = 0.35;
+        self.ewma_bps = (1.0 - alpha) * decayed + alpha * clamped;
+        self.last_ts_us = ts_us;
+        self.samples += 1;
+    }
+
+    pub fn decayed_widen_bps(
+        &self,
+        now_ts_us: i64,
+        scale: f64,
+        cap_bps: f64,
+        idle_halflife_sec: f64,
+    ) -> f64 {
+        if self.samples == 0 || scale <= 0.0 || cap_bps <= 0.0 {
+            return 0.0;
+        }
+        let dt_sec = (now_ts_us - self.last_ts_us).max(0) as f64 / 1e6;
+        let decay = if idle_halflife_sec > 0.0 {
+            0.5f64.powf(dt_sec / idle_halflife_sec)
+        } else {
+            1.0
+        };
+        let eff = self.ewma_bps * decay;
+        if eff < 0.0 {
+            (-eff * scale).clamp(0.0, cap_bps)
+        } else {
+            0.0
+        }
+    }
+}
+
+pub struct Telemetry {
+    writer_tx: mpsc::UnboundedSender<TelemetryMsg>,
+    pub counters: Arc<MetricsCounters>,
+    fill_to_hedge_ms: Mutex<VecDeque<f64>>,
+    pending_markouts: Mutex<Vec<PendingMarkout>>,
+    /// Per-symbol rolling 5s markouts (bps) for toxic-flow circuit breaker
+    rolling_5s_markout: RwLock<HashMap<String, VecDeque<f64>>>,
+    /// Per-(symbol, side) EWMA 1s markout with idle decay for asymmetric dynamic widening
+    side_markouts: RwLock<HashMap<(String, Side), SideMarkoutEwma>>,
+    /// Snapshot of custom gauges for Prometheus/health output
+    gauges: RwLock<HashMap<String, f64>>,
+    tg_client: Option<(reqwest::Client, String, String)>,
+}
+
+impl Telemetry {
+    pub fn start(
+        log_dir: &str,
+        metrics_bind: &str,
+        telegram_enabled: bool,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Arc<Self> {
+        let dir = PathBuf::from(log_dir);
+        let _ = create_dir_all(&dir);
+        let (tx, mut rx) = mpsc::unbounded_channel::<TelemetryMsg>();
+
+        // Dedicated non-blocking disk writer
+        let dir_clone = dir.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                let (fname, line) = match msg {
+                    TelemetryMsg::Trade(r) => ("trades.jsonl", serde_json::to_string(&r)),
+                    TelemetryMsg::Markout(r) => ("markouts.jsonl", serde_json::to_string(&r)),
+                    TelemetryMsg::Equity(r) => ("equity.jsonl", serde_json::to_string(&r)),
+                };
+                if let Ok(json_line) = line {
+                    let path = dir_clone.join(fname);
+                    if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(&path) {
+                        let _ = writeln!(fh, "{json_line}");
+                    }
+                }
+            }
+        });
+
+        let tg_client = if telegram_enabled {
+            match (std::env::var("TG_BOT_TOKEN"), std::env::var("TG_CHAT_ID")) {
+                (Ok(tok), Ok(chat)) if !tok.is_empty() && !chat.is_empty() => {
+                    info!("[telemetry] Telegram notifier enabled");
+                    Some((reqwest::Client::new(), tok, chat))
+                }
+                _ => {
+                    warn!("[telemetry] telegram_enabled=true but TG_BOT_TOKEN/TG_CHAT_ID missing");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let tel = Arc::new(Self {
+            writer_tx: tx,
+            counters: Arc::new(MetricsCounters::default()),
+            fill_to_hedge_ms: Mutex::new(VecDeque::with_capacity(512)),
+            pending_markouts: Mutex::new(Vec::new()),
+            rolling_5s_markout: RwLock::new(HashMap::new()),
+            side_markouts: RwLock::new(HashMap::new()),
+            gauges: RwLock::new(HashMap::new()),
+            tg_client,
+        });
+
+        if !metrics_bind.trim().is_empty() {
+            let bind_addr = metrics_bind.to_string();
+            let tel_srv = Arc::clone(&tel);
+            tokio::spawn(async move {
+                match TcpListener::bind(&bind_addr).await {
+                    Ok(listener) => {
+                        info!("[telemetry] metrics/health HTTP listening on http://{}/metrics", bind_addr);
+                        loop {
+                            tokio::select! {
+                                _ = shutdown.changed() => {
+                                    if *shutdown.borrow() { break; }
+                                }
+                                Ok((mut sock, _)) = listener.accept() => {
+                                    let t = Arc::clone(&tel_srv);
+                                    tokio::spawn(async move {
+                                        let mut buf = [0u8; 1024];
+                                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                                        let req = String::from_utf8_lossy(&buf[..n]);
+                                        let (ctype, body) = if req.starts_with("GET /health") {
+                                            ("application/json", t.render_health_json())
+                                        } else {
+                                            ("text/plain; version=0.0.4", t.render_prometheus())
+                                        };
+                                        let resp = format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                            body.len()
+                                        );
+                                        let _ = sock.write_all(resp.as_bytes()).await;
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => warn!("[telemetry] bind {} failed: {}", bind_addr, e),
+                }
+            });
+        }
+
+        tel
+    }
+
+    pub fn record_trade(&self, rec: TradeLogRecord) {
+        if rec.hedge_ok {
+            let mut dq = self.fill_to_hedge_ms.lock();
+            if dq.len() >= 500 {
+                dq.pop_front();
+            }
+            dq.push_back(rec.fill_to_hedge_done_ms);
+        }
+        let _ = self.writer_tx.send(TelemetryMsg::Trade(rec));
+    }
+
+    pub fn record_equity(&self, rec: EquityLogRecord) {
+        self.set_gauge("arb_total_equity_usd", rec.total_equity_usd);
+        self.set_gauge("arb_pnl_delta_usd", rec.delta_from_start_usd);
+        let _ = self.writer_tx.send(TelemetryMsg::Equity(rec));
+    }
+
+    pub fn register_markout(
+        &self,
+        symbol: String,
+        maker_venue: VenueId,
+        side: Side,
+        qty: f64,
+        fill_px: f64,
+        hedge_mid_at_fill: f64,
+    ) {
+        if hedge_mid_at_fill <= 0.0 || fill_px <= 0.0 {
+            return;
+        }
+        let mut p = self.pending_markouts.lock();
+        if p.len() >= 512 {
+            p.remove(0);
+        }
+        p.push(PendingMarkout {
+            ts_us: now_us(),
+            symbol,
+            maker_venue,
+            side,
+            qty,
+            fill_px,
+            hedge_mid_at_fill,
+            m1s: None,
+            m5s: None,
+            m30s: None,
+        });
+    }
+
+    /// Called periodically (e.g. every 250ms) with a lookup closure for the symbol's current hedge mid.
+    pub fn step_markouts<F>(&self, lookup_mid: F, idle_halflife_sec: f64)
+    where
+        F: Fn(&str) -> Option<f64>,
+    {
+        let now = now_us();
+        let mut pending = self.pending_markouts.lock();
+        let mut completed = Vec::new();
+        let mut keep = Vec::with_capacity(pending.len());
+
+        for mut item in pending.drain(..) {
+            let age_ms = (now - item.ts_us) / 1000;
+            if let Some(cur_mid) = lookup_mid(&item.symbol) {
+                // Positive markout means market moved IN OUR FAVOR after our fill
+                let raw_move_bps = (cur_mid / item.hedge_mid_at_fill - 1.0) * 1e4 * item.side.sign();
+                if item.m1s.is_none() && age_ms >= 1000 {
+                    item.m1s = Some(raw_move_bps);
+                    self.side_markouts
+                        .write()
+                        .entry((item.symbol.clone(), item.side))
+                        .or_default()
+                        .update(raw_move_bps, now, idle_halflife_sec);
+                }
+                if item.m5s.is_none() && age_ms >= 5000 {
+                    item.m5s = Some(raw_move_bps);
+                    let mut map = self.rolling_5s_markout.write();
+                    let dq = map.entry(item.symbol.clone()).or_insert_with(|| VecDeque::with_capacity(32));
+                    if dq.len() >= 25 {
+                        dq.pop_front();
+                    }
+                    dq.push_back(raw_move_bps);
+                }
+                if item.m30s.is_none() && age_ms >= 30_000 {
+                    item.m30s = Some(raw_move_bps);
+                }
+            }
+            if item.m30s.is_some() || age_ms > 45_000 {
+                completed.push(item);
+            } else {
+                keep.push(item);
+            }
+        }
+        *pending = keep;
+        drop(pending);
+
+        for c in completed {
+            let _ = self.writer_tx.send(TelemetryMsg::Markout(MarkoutLogRecord {
+                ts_us: c.ts_us,
+                symbol: c.symbol,
+                maker_venue: c.maker_venue,
+                side: c.side,
+                qty: c.qty,
+                fill_px: c.fill_px,
+                hedge_mid_at_fill: c.hedge_mid_at_fill,
+                markout_1s_bps: c.m1s,
+                markout_5s_bps: c.m5s,
+                markout_30s_bps: c.m30s,
+            }));
+        }
+    }
+
+    /// Independent per-side adaptive toxic widen `(bid_widen_bps, ask_widen_bps)` with idle decay.
+    pub fn per_side_markout_widen(
+        &self,
+        symbol: &str,
+        now_ts_us: i64,
+        scale: f64,
+        cap_bps: f64,
+        idle_halflife_sec: f64,
+    ) -> (f64, f64) {
+        let map = self.side_markouts.read();
+        let bid_w = map
+            .get(&(symbol.to_string(), Side::Buy))
+            .map(|e| e.decayed_widen_bps(now_ts_us, scale, cap_bps, idle_halflife_sec))
+            .unwrap_or(0.0);
+        let ask_w = map
+            .get(&(symbol.to_string(), Side::Sell))
+            .map(|e| e.decayed_widen_bps(now_ts_us, scale, cap_bps, idle_halflife_sec))
+            .unwrap_or(0.0);
+        (bid_w, ask_w)
+    }
+
+    pub fn rolling_5s_markout(&self, symbol: &str) -> (usize, f64) {
+        let map = self.rolling_5s_markout.read();
+        match map.get(symbol) {
+            Some(dq) if !dq.is_empty() => {
+                let sum: f64 = dq.iter().sum();
+                (dq.len(), sum / dq.len() as f64)
+            }
+            _ => (0, 0.0),
+        }
+    }
+
+    pub fn latency_percentiles_ms(&self) -> (f64, f64, usize) {
+        let dq = self.fill_to_hedge_ms.lock();
+        if dq.is_empty() {
+            return (0.0, 0.0, 0);
+        }
+        let mut v: Vec<f64> = dq.iter().copied().collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let n = v.len();
+        let p50 = v[n / 2];
+        let p95 = v[((n as f64 * 0.95) as usize).min(n - 1)];
+        (p50, p95, n)
+    }
+
+    pub fn set_gauge(&self, name: &str, val: f64) {
+        self.gauges.write().insert(name.to_string(), val);
+    }
+
+    pub fn notify_telegram(&self, text: String) {
+        if let Some((client, tok, chat)) = &self.tg_client {
+            let client = client.clone();
+            let url = format!("https://api.telegram.org/bot{tok}/sendMessage");
+            let chat = chat.clone();
+            tokio::spawn(async move {
+                let _ = client
+                    .post(url)
+                    .json(&serde_json::json!({"chat_id": chat, "text": text}))
+                    .send()
+                    .await;
+            });
+        }
+    }
+
+    pub fn render_prometheus(&self) -> String {
+        let c = &self.counters;
+        let (p50, p95, nlat) = self.latency_percentiles_ms();
+        let mut out = String::with_capacity(1024);
+        out.push_str(&format!("arb_maker_places_total {}\n", c.maker_places.load(Ordering::Relaxed)));
+        out.push_str(&format!("arb_maker_modifies_total {}\n", c.maker_modifies.load(Ordering::Relaxed)));
+        out.push_str(&format!("arb_maker_cancels_total {}\n", c.maker_cancels.load(Ordering::Relaxed)));
+        out.push_str(&format!("arb_maker_would_cross_total {}\n", c.maker_would_cross.load(Ordering::Relaxed)));
+        out.push_str(&format!("arb_maker_fills_total {}\n", c.maker_fills.load(Ordering::Relaxed)));
+        out.push_str(&format!("arb_hedge_sends_total {}\n", c.hedge_sends.load(Ordering::Relaxed)));
+        out.push_str(&format!("arb_hedge_ok_total {}\n", c.hedge_ok.load(Ordering::Relaxed)));
+        out.push_str(&format!("arb_hedge_fail_total {}\n", c.hedge_fail.load(Ordering::Relaxed)));
+        out.push_str(&format!("arb_toxic_defenses_total {}\n", c.toxic_defenses.load(Ordering::Relaxed)));
+        out.push_str(&format!("arb_halted {}\n", if c.halted.load(Ordering::Relaxed) { 1 } else { 0 }));
+        out.push_str(&format!("arb_fill_to_hedge_p50_ms {:.3}\n", p50));
+        out.push_str(&format!("arb_fill_to_hedge_p95_ms {:.3}\n", p95));
+        out.push_str(&format!("arb_fill_to_hedge_samples {}\n", nlat));
+        for (k, v) in self.gauges.read().iter() {
+            out.push_str(&format!("{k} {v:.6}\n"));
+        }
+        out
+    }
+
+    pub fn render_health_json(&self) -> String {
+        let (p50, p95, nlat) = self.latency_percentiles_ms();
+        let c = &self.counters;
+        serde_json::json!({
+            "halted": c.halted.load(Ordering::Relaxed),
+            "maker_places": c.maker_places.load(Ordering::Relaxed),
+            "maker_modifies": c.maker_modifies.load(Ordering::Relaxed),
+            "maker_fills": c.maker_fills.load(Ordering::Relaxed),
+            "hedge_ok": c.hedge_ok.load(Ordering::Relaxed),
+            "hedge_fail": c.hedge_fail.load(Ordering::Relaxed),
+            "toxic_defenses": c.toxic_defenses.load(Ordering::Relaxed),
+            "fill_to_hedge_p50_ms": p50,
+            "fill_to_hedge_p95_ms": p95,
+            "fill_to_hedge_samples": nlat,
+            "gauges": *self.gauges.read(),
+        })
+        .to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_per_side_markout_ewma_and_idle_decay() {
+        let mut bid = SideMarkoutEwma::default();
+        let ask = SideMarkoutEwma::default();
+
+        // Toxic -10bp fill on Bid at t=0 -> 6.0bp widen at scale=0.6, Ask remains 0.0bp
+        bid.update(-10.0, 0, 600.0);
+        let w0 = bid.decayed_widen_bps(0, 0.6, 10.0, 600.0);
+        assert!((w0 - 6.0).abs() < 1e-6);
+        assert_eq!(ask.decayed_widen_bps(0, 0.6, 10.0, 600.0), 0.0);
+
+        // After 1 idle half-life (600s) with no fills, Bid penalty decays by exactly 50% -> 3.0bp
+        let w_half = bid.decayed_widen_bps(600_000_000, 0.6, 10.0, 600.0);
+        assert!((w_half - 3.0).abs() < 1e-6);
+
+        // Positive +8bp fill does not add widen
+        let mut good = SideMarkoutEwma::default();
+        good.update(8.0, 0, 600.0);
+        assert_eq!(good.decayed_widen_bps(0, 0.6, 10.0, 600.0), 0.0);
+    }
+}

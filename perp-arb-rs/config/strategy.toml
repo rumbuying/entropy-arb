@@ -1,0 +1,303 @@
+# perp-arb-rs — Multi-Perp Event-Driven Maker-Taker Configuration (22 Vetted Pairs)
+# Venues: Arcus (Maker: 0bp US Equities / 1.50bp Crypto) + Entropy hl:io (Maker 0.30bp) -> Lighter-RH (Taker 0bp)
+# Focus: USDG FX Stripping + Entry-Basis Hard Floor + Equity Cross-Venue Hard-Pull + Regular-Session Wide-Basis Mean-Reversion
+
+[general]
+lighter_signer_so = "vendor/lighter/lighter-signer-linux-amd64.so"
+reconcile_sec = 15
+reconcile_grace_sec = 5
+funding_poll_sec = 30
+book_stale_ms = 20000
+# Strictly ignore pre-existing manual positions on Arcus (do not touch!)
+ignored_symbols = ["NEAR"]
+
+[risk]
+min_free_margin_ratio = 0.25
+max_net_exposure_usd = 120.0
+max_global_exposure_usd = 320.0
+daily_loss_limit_usd = 20.0
+# Lighter-RH ceiling ~40/min: hard cap 34/min with 12/min reserved for hedges
+lighter_rpm_hard = 34
+lighter_rpm_hedge_reserve = 12
+max_hedge_failures = 3
+markout_halt_bps = -6.0
+markout_min_fills = 8
+symbol_cooldown_sec = 300
+
+[maker]
+default_edge_bps = 6.0
+hedge_slippage_bps = 45.0
+requote_bps = 3.5
+modify_debounce_ms = 1200
+max_quote_age_sec = 120
+fast_basis_halflife_sec = 600.0
+slow_basis_halflife_sec = 3600.0
+trend_widen_mult = 0.5
+vol_widen_k = 1.0
+vol_widen_cap_bps = 12.0
+inv_skew_bps = 8.0
+inv_floor_frac = 0.35
+inv_skew_convexity = 1.5
+toxic_jump_bps = 1.5
+toxic_widen_bps = 6.0
+leader_alpha_weight = 0.75
+leader_alpha_halflife_ms = 400.0
+markout_widen_scale = 0.6
+markout_widen_cap_bps = 10.0
+markout_idle_halflife_sec = 600.0
+funding_horizon_hours = 4.0
+min_roundtrip_profit_bps = 4.0
+equity_jump_pull_bps = 4.5
+equity_extended_edge_mult = 2.0
+equity_extended_size_mult = 0.6
+equity_extended_reduce_only = true
+equity_closed_reduce_only = true
+dust_flush_ms = 3000
+
+[telemetry]
+log_dir = "logs"
+metrics_bind = "127.0.0.1:9100"
+telegram_enabled = false
+
+# ==================== CRYPTO MAJORS (6 Pairs — Reduce-Only: 1.50bp Arcus fee vs 300ms Lighter speed-bump is negative-EV) ====================
+[[symbols]]
+symbol = "BTC"
+asset_class = "crypto"
+enabled = true
+reduce_only = true
+maker_venues = ["arcus"]
+primary_hedge = "lighter-rh"
+leader_venue = "binance-f"
+quote_notional_usd = 28.0
+max_position_usd = 55.0
+edge_bps = 2.0
+
+[[symbols]]
+symbol = "ETH"
+asset_class = "crypto"
+enabled = true
+reduce_only = true
+maker_venues = ["arcus"]
+primary_hedge = "lighter-rh"
+leader_venue = "binance-f"
+quote_notional_usd = 28.0
+max_position_usd = 55.0
+edge_bps = 2.0
+
+[[symbols]]
+symbol = "SOL"
+asset_class = "crypto"
+enabled = true
+reduce_only = true
+maker_venues = ["arcus"]
+primary_hedge = "lighter-rh"
+leader_venue = "binance-f"
+quote_notional_usd = 28.0
+max_position_usd = 55.0
+edge_bps = 2.0
+
+[[symbols]]
+symbol = "XRP"
+asset_class = "crypto"
+enabled = true
+reduce_only = true
+maker_venues = ["arcus"]
+primary_hedge = "lighter-rh"
+leader_venue = "binance-f"
+quote_notional_usd = 28.0
+max_position_usd = 55.0
+edge_bps = 2.0
+
+[[symbols]]
+symbol = "HYPE"
+asset_class = "crypto"
+enabled = true
+reduce_only = true
+maker_venues = ["arcus"]
+primary_hedge = "lighter-rh"
+leader_venue = "binance-f"
+quote_notional_usd = 28.0
+max_position_usd = 55.0
+edge_bps = 2.5
+
+[[symbols]]
+symbol = "ZEC"
+asset_class = "crypto"
+enabled = true
+reduce_only = true
+maker_venues = ["arcus"]
+primary_hedge = "lighter-rh"
+leader_venue = "binance-f"
+quote_notional_usd = 28.0
+max_position_usd = 55.0
+edge_bps = 2.5
+
+# ==================== TRIPLE-VENUE US EQUITIES (7 Pairs — Arcus 0bp Maker -> Lighter-RH 0bp; Entropy hl:io kept as fallback_hedge & book signal to protect HL cumulative request quota) ====================
+[[symbols]]
+symbol = "MU"
+asset_class = "us-equity"
+enabled = true
+maker_venues = ["arcus"]
+primary_hedge = "lighter-rh"
+fallback_hedge = "entropy-io"
+quote_notional_usd = 30.0
+max_position_usd = 60.0
+edge_bps = 6.0
+
+[[symbols]]
+symbol = "META"
+asset_class = "us-equity"
+enabled = true
+maker_venues = ["arcus"]
+primary_hedge = "lighter-rh"
+fallback_hedge = "entropy-io"
+quote_notional_usd = 30.0
+max_position_usd = 60.0
+edge_bps = 8.0
+
+[[symbols]]
+symbol = "GOOGL"
+asset_class = "us-equity"
+enabled = true
+maker_venues = ["arcus"]
+primary_hedge = "lighter-rh"
+fallback_hedge = "entropy-io"
+quote_notional_usd = 30.0
+max_position_usd = 60.0
+edge_bps = 6.0
+
+[[symbols]]
+symbol = "INTC"
+asset_class = "us-equity"
+enabled = true
+maker_venues = ["arcus"]
+primary_hedge = "lighter-rh"
+fallback_hedge = "entropy-io"
+quote_notional_usd = 30.0
+max_position_usd = 60.0
+edge_bps = 6.0
+
+[[symbols]]
+symbol = "NVDA"
+asset_class = "us-equity"
+enabled = true
+maker_venues = ["arcus"]
+primary_hedge = "lighter-rh"
+fallback_hedge = "entropy-io"
+quote_notional_usd = 30.0
+max_position_usd = 60.0
+edge_bps = 6.0
+
+[[symbols]]
+symbol = "AAPL"
+asset_class = "us-equity"
+enabled = true
+maker_venues = ["arcus"]
+primary_hedge = "lighter-rh"
+fallback_hedge = "entropy-io"
+quote_notional_usd = 30.0
+max_position_usd = 60.0
+edge_bps = 6.0
+
+[[symbols]]
+symbol = "CRCL"
+asset_class = "us-equity"
+enabled = true
+maker_venues = ["arcus"]
+primary_hedge = "lighter-rh"
+fallback_hedge = "entropy-io"
+quote_notional_usd = 30.0
+max_position_usd = 60.0
+edge_bps = 8.0
+
+# ==================== DUAL-VENUE 0/0bp US EQUITIES & ETFs (8 Pairs — Arcus -> Lighter-RH) ====================
+[[symbols]]
+symbol = "AMD"
+asset_class = "us-equity"
+enabled = true
+maker_venues = ["arcus"]
+primary_hedge = "lighter-rh"
+quote_notional_usd = 30.0
+max_position_usd = 60.0
+edge_bps = 6.0
+
+[[symbols]]
+symbol = "TSLA"
+asset_class = "us-equity"
+enabled = true
+maker_venues = ["arcus"]
+primary_hedge = "lighter-rh"
+quote_notional_usd = 30.0
+max_position_usd = 60.0
+edge_bps = 8.0
+
+[[symbols]]
+symbol = "MSFT"
+asset_class = "us-equity"
+enabled = true
+maker_venues = ["arcus"]
+primary_hedge = "lighter-rh"
+quote_notional_usd = 30.0
+max_position_usd = 60.0
+edge_bps = 6.0
+
+[[symbols]]
+symbol = "AMZN"
+asset_class = "us-equity"
+enabled = true
+maker_venues = ["arcus"]
+primary_hedge = "lighter-rh"
+quote_notional_usd = 30.0
+max_position_usd = 60.0
+edge_bps = 6.0
+
+[[symbols]]
+symbol = "PLTR"
+asset_class = "us-equity"
+enabled = true
+maker_venues = ["arcus"]
+primary_hedge = "lighter-rh"
+quote_notional_usd = 30.0
+max_position_usd = 60.0
+edge_bps = 6.0
+
+[[symbols]]
+symbol = "COIN"
+asset_class = "us-equity"
+enabled = true
+maker_venues = ["arcus"]
+primary_hedge = "lighter-rh"
+quote_notional_usd = 30.0
+max_position_usd = 60.0
+edge_bps = 6.0
+
+[[symbols]]
+symbol = "QQQ"
+asset_class = "us-equity"
+enabled = true
+maker_venues = ["arcus"]
+primary_hedge = "lighter-rh"
+quote_notional_usd = 30.0
+max_position_usd = 60.0
+edge_bps = 6.0
+
+[[symbols]]
+symbol = "SPY"
+asset_class = "us-equity"
+enabled = true
+maker_venues = ["arcus"]
+primary_hedge = "lighter-rh"
+quote_notional_usd = 30.0
+max_position_usd = 60.0
+edge_bps = 6.0
+
+# ==================== ENTROPY-ONLY 0/0bp US ETF (Disabled: 3x leveraged SOXL had -11.8bp toxic vol) ====================
+[[symbols]]
+symbol = "SOXL"
+asset_class = "us-equity"
+enabled = false
+maker_venues = ["entropy-io"]
+primary_hedge = "lighter-rh"
+quote_notional_usd = 30.0
+max_position_usd = 60.0
+edge_bps = 4.0
