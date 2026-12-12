@@ -1,0 +1,1884 @@
+use crate::risk::RiskManager;
+use arb_core::{
+    now_ms, now_us, CarryCandidateConfig, CarryStrategyConfig, InstrumentSpec, Side, VenueId,
+};
+use arb_telemetry::{Telemetry, TradeLogRecord};
+use arb_venues::arcus::ARCUS_REST_URL;
+use arb_venues::hyperliquid::HL_API_URL;
+use arb_venues::lighter::LIGHTER_RH_REST_URL;
+use arb_venues::{ExchangeAdapter, SharedBooks, SharedSpecs, TakerOrderReq};
+use parking_lot::Mutex;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+use tracing::{debug, error, info, warn};
+
+const HOURS_PER_YEAR: f64 = 8760.0;
+const HIST_CACHE_TTL_US: i64 = 15 * 60 * 1_000_000; // 15 min historical funding cache
+
+/// Live + historical funding snapshot for a single (venue, symbol).
+#[derive(Debug, Clone, Default)]
+pub struct VenueFundingData {
+    pub live_apr_pct: f64,
+    pub avg24_apr_pct: f64,
+    pub avg72_apr_pct: f64,
+    pub vol_24h_usd: Option<f64>,
+    pub has_hist: bool,
+}
+
+/// Active Delta-neutral Carry position persisted in `logs/carry_state.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CarryPosition {
+    pub symbol: String,
+    pub short_venue: VenueId,
+    pub long_venue: VenueId,
+    pub qty: f64,
+    pub notional_usd: f64,
+    pub short_entry_px: f64,
+    pub long_entry_px: f64,
+    pub entry_basis_bps: f64,
+    pub roundtrip_fee_bps: f64,
+    pub opened_ts_us: i64,
+    pub last_update_ts_us: i64,
+    pub last_live_apr_pct: f64,
+    pub last_hist24_apr_pct: f64,
+    pub last_hist72_apr_pct: f64,
+    pub last_exit_basis_bps: f64,
+    pub est_cum_funding_usd: f64,
+}
+
+/// Scanned candidate summary surfaced to logs and the read-only dashboard.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CarryCandidateQuote {
+    pub symbol: String,
+    pub short_venue: VenueId,
+    pub long_venue: VenueId,
+    pub live_apr_pct: f64,
+    pub hist24_apr_pct: f64,
+    pub hist72_apr_pct: f64,
+    pub hist_apr_pct: f64,
+    pub composite_apr_pct: f64,
+    pub score_apr_pct: f64,
+    pub entry_basis_bps: f64,
+    pub roundtrip_fee_bps: f64,
+    pub payback_hours: f64,
+    pub short_spread_bps: f64,
+    pub long_spread_bps: f64,
+    pub short_bid_depth_usd: f64,
+    pub long_ask_depth_usd: f64,
+    pub min_vol_usd: Option<f64>,
+    pub eligible: bool,
+    pub reason: String,
+}
+
+/// Persisted portfolio + scanner snapshot (`logs/carry_state.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CarryStateFile {
+    pub updated_ts_us: i64,
+    pub enabled: bool,
+    pub rebalance_interval_sec: u64,
+    pub max_active_positions: usize,
+    pub position_notional_usd: f64,
+    pub portfolio_notional_usd: f64,
+    pub weighted_live_apr_pct: f64,
+    pub weighted_hist_apr_pct: f64,
+    pub est_daily_usd: f64,
+    pub total_est_accrued_usd: f64,
+    pub active_positions: Vec<CarryPosition>,
+    pub top_candidates: Vec<CarryCandidateQuote>,
+    /// Compact rolling observations for Arcus funding (epoch_sec, apr_pct)
+    #[serde(default)]
+    pub arcus_history: HashMap<String, Vec<(i64, f64)>>,
+}
+
+/// Summary metrics for `ArbEngine::log_status`.
+#[derive(Debug, Clone, Default)]
+pub struct CarryStatusSummary {
+    pub active_count: usize,
+    pub notional_usd: f64,
+    pub weighted_apr_pct: f64,
+    pub est_daily_usd: f64,
+    pub total_accrued_usd: f64,
+}
+
+#[derive(Debug, Clone)]
+struct HistCacheEntry {
+    avg24_apr_pct: f64,
+    avg72_apr_pct: f64,
+    fetched_ts_us: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExitDecision {
+    Hold,
+    Exit(&'static str),
+}
+
+/// Pure scoring function for a `(short_venue, long_venue)` Carry pair (unit-testable).
+#[allow(clippy::too_many_arguments)]
+pub fn score_carry_pair(
+    cfg: &CarryStrategyConfig,
+    symbol: &str,
+    short_venue: VenueId,
+    long_venue: VenueId,
+    short_f: &VenueFundingData,
+    long_f: &VenueFundingData,
+    short_bid: f64,
+    long_ask: f64,
+    short_spread_bps: f64,
+    long_spread_bps: f64,
+    short_bid_depth_usd: f64,
+    long_ask_depth_usd: f64,
+    short_taker_fee_bps: f64,
+    long_taker_fee_bps: f64,
+) -> CarryCandidateQuote {
+    let live_apr = short_f.live_apr_pct - long_f.live_apr_pct;
+    let hist24 = short_f.avg24_apr_pct - long_f.avg24_apr_pct;
+    let hist72 = short_f.avg72_apr_pct - long_f.avg72_apr_pct;
+    let hist_apr = 0.65 * hist24 + 0.35 * hist72;
+    let composite_apr = 0.5 * live_apr + 0.5 * hist_apr;
+
+    let entry_basis_bps = if short_bid > 0.0 && long_ask > 0.0 {
+        (short_bid / long_ask - 1.0) * 1e4
+    } else {
+        -999.0
+    };
+    let roundtrip_fee_bps = 2.0 * (short_taker_fee_bps + long_taker_fee_bps);
+    let est_cost_bps = (roundtrip_fee_bps - entry_basis_bps).max(0.0);
+    let hourly_carry_bps = composite_apr.max(0.0) * 100.0 / HOURS_PER_YEAR;
+    let payback_hours = if hourly_carry_bps > 1e-6 {
+        est_cost_bps / hourly_carry_bps
+    } else {
+        9999.0
+    };
+    // Fee- and basis-adjusted 7-day annualized ranking score
+    let net_7d_drag_apr =
+        (roundtrip_fee_bps - entry_basis_bps.clamp(-20.0, 20.0)) / 100.0 * (365.0 / 7.0);
+    let score_apr = composite_apr - net_7d_drag_apr;
+
+    let min_vol_usd = match (short_f.vol_24h_usd, long_f.vol_24h_usd) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let req_depth = cfg.position_notional_usd * 1.25;
+    let mut reason = "ok".to_string();
+    let mut eligible = true;
+
+    if live_apr < cfg.min_entry_apr_pct {
+        eligible = false;
+        reason = format!("live_apr<{:.0}%", cfg.min_entry_apr_pct);
+    } else if hist_apr < cfg.min_hist_apr_pct {
+        eligible = false;
+        reason = format!("hist_apr<{:.0}%", cfg.min_hist_apr_pct);
+    } else if entry_basis_bps < -cfg.max_entry_adverse_basis_bps {
+        eligible = false;
+        reason = format!("basis<{:.0}bp", -cfg.max_entry_adverse_basis_bps);
+    } else if payback_hours > cfg.max_payback_hours {
+        eligible = false;
+        reason = format!("payback>{:.0}h", cfg.max_payback_hours);
+    } else if short_spread_bps > cfg.max_leg_spread_bps || long_spread_bps > cfg.max_leg_spread_bps
+    {
+        eligible = false;
+        reason = format!("spread>{:.0}bp", cfg.max_leg_spread_bps);
+    } else if short_bid_depth_usd < req_depth || long_ask_depth_usd < req_depth {
+        eligible = false;
+        reason = format!("depth<${:.0}", req_depth);
+    } else if let Some(v) = min_vol_usd {
+        if v < cfg.min_24h_vol_usd {
+            eligible = false;
+            reason = format!("vol<${:.0}k", cfg.min_24h_vol_usd / 1000.0);
+        }
+    }
+
+    CarryCandidateQuote {
+        symbol: symbol.to_string(),
+        short_venue,
+        long_venue,
+        live_apr_pct: live_apr,
+        hist24_apr_pct: hist24,
+        hist72_apr_pct: hist72,
+        hist_apr_pct: hist_apr,
+        composite_apr_pct: composite_apr,
+        score_apr_pct: score_apr,
+        entry_basis_bps,
+        roundtrip_fee_bps,
+        payback_hours,
+        short_spread_bps,
+        long_spread_bps,
+        short_bid_depth_usd,
+        long_ask_depth_usd,
+        min_vol_usd,
+        eligible,
+        reason,
+    }
+}
+
+/// Pure exit decision evaluator (unit-testable).
+pub fn evaluate_carry_exit(
+    cfg: &CarryStrategyConfig,
+    pos: &CarryPosition,
+    now_us_val: i64,
+    live_spread_apr: f64,
+    hist24_spread_apr: f64,
+    exit_basis_bps: f64,
+    best_alt_score_apr: Option<f64>,
+    portfolio_full: bool,
+) -> ExitDecision {
+    let held_hours = (now_us_val - pos.opened_ts_us).max(0) as f64 / 3_600_000_000.0;
+
+    // 1. Immediate hard flip exit: funding inverted sharply and 24h average is already negative
+    if live_spread_apr <= cfg.flip_exit_apr_pct && hist24_spread_apr < 0.0 {
+        return ExitDecision::Exit("funding_flip");
+    }
+
+    // 2. Basis windfall take-profit when funding has softened below 12% APR
+    let net_basis_pnl_bps = (pos.entry_basis_bps + exit_basis_bps) - pos.roundtrip_fee_bps;
+    if net_basis_pnl_bps >= cfg.take_profit_basis_bps && live_spread_apr < 12.0 {
+        return ExitDecision::Exit("basis_take_profit");
+    }
+
+    // 3. Soft decay exit (respects minimum hold period so fees are amortized first)
+    if held_hours >= cfg.min_hold_hours
+        && live_spread_apr < cfg.exit_apr_pct
+        && hist24_spread_apr < cfg.exit_apr_pct
+    {
+        return ExitDecision::Exit("apr_decay");
+    }
+
+    // 4. Smart rotation when portfolio is full and a dramatically better opportunity appears
+    if portfolio_full && held_hours >= (cfg.min_hold_hours * 2.0).max(16.0) {
+        if let Some(best_alt) = best_alt_score_apr {
+            if best_alt >= live_spread_apr.max(hist24_spread_apr) + 35.0 {
+                return ExitDecision::Exit("smart_rotation");
+            }
+        }
+    }
+
+    ExitDecision::Hold
+}
+
+/// Compute exact common base quantity compatible with BOTH venues' step sizes & min bounds.
+pub fn compute_common_qty(
+    notional_usd: f64,
+    ref_px: f64,
+    spec_a: &InstrumentSpec,
+    spec_b: &InstrumentSpec,
+) -> Option<f64> {
+    if notional_usd <= 0.0 || ref_px <= 0.0 {
+        return None;
+    }
+    let step_a = if spec_a.step_size > 0.0 {
+        spec_a.step_size
+    } else {
+        10f64.powi(-(spec_a.size_decimals as i32))
+    };
+    let step_b = if spec_b.step_size > 0.0 {
+        spec_b.step_size
+    } else {
+        10f64.powi(-(spec_b.size_decimals as i32))
+    };
+    let coarse = step_a.max(step_b);
+    if coarse <= 0.0 {
+        return None;
+    }
+    let raw = notional_usd / ref_px;
+    let lots = (raw / coarse + 1e-9).floor();
+    let dec = spec_a.size_decimals.min(spec_b.size_decimals).min(8) as i32;
+    let f = 10f64.powi(dec);
+    let qty = ((lots * coarse) * f).round() / f;
+    let min_b = spec_a.min_base.max(spec_b.min_base);
+    let min_n = spec_a.min_notional.max(spec_b.min_notional).max(11.0);
+    if qty < min_b || qty * ref_px < min_n {
+        None
+    } else {
+        Some(qty)
+    }
+}
+
+/// Mode A — 24/7 Cross-Venue Funding-Rate + Basis Carry Allocator.
+pub struct FundingCarryEngine {
+    cfg: CarryStrategyConfig,
+    book_stale_ms: i64,
+    shadow_mode: bool,
+    state_path: String,
+    excluded_symbols: HashSet<String>,
+    http: Client,
+    books: SharedBooks,
+    specs: SharedSpecs,
+    adapters: HashMap<VenueId, Arc<dyn ExchangeAdapter>>,
+    risk: Arc<Mutex<RiskManager>>,
+    telemetry: Arc<Telemetry>,
+    state: Arc<Mutex<CarryStateFile>>,
+    hist_cache: Mutex<HashMap<(VenueId, String), HistCacheEntry>>,
+    cloid_seq: AtomicU64,
+}
+
+impl FundingCarryEngine {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cfg: CarryStrategyConfig,
+        book_stale_ms: i64,
+        shadow_mode: bool,
+        log_dir: &str,
+        excluded_symbols: HashSet<String>,
+        books: SharedBooks,
+        specs: SharedSpecs,
+        adapters: HashMap<VenueId, Arc<dyn ExchangeAdapter>>,
+        risk: Arc<Mutex<RiskManager>>,
+        telemetry: Arc<Telemetry>,
+    ) -> Arc<Self> {
+        let state_path = format!("{}/carry_state.json", log_dir);
+        let mut loaded = Self::load_state(&state_path);
+        loaded.enabled = cfg.enabled;
+        loaded.rebalance_interval_sec = cfg.rebalance_interval_sec;
+        loaded.max_active_positions = cfg.max_active_positions;
+        loaded.position_notional_usd = cfg.position_notional_usd;
+
+        let http = Client::builder()
+            .pool_idle_timeout(Duration::from_secs(75))
+            .timeout(Duration::from_secs(10))
+            .user_agent("perp-arb-rs-carry/0.2")
+            .build()
+            .expect("carry reqwest client");
+
+        Arc::new(Self {
+            cfg,
+            book_stale_ms,
+            shadow_mode,
+            state_path,
+            excluded_symbols,
+            http,
+            books,
+            specs,
+            adapters,
+            risk,
+            telemetry,
+            state: Arc::new(Mutex::new(loaded)),
+            hist_cache: Mutex::new(HashMap::new()),
+            cloid_seq: AtomicU64::new((now_us().max(1) as u64) & 0xFFFF_FFFF_FFFF),
+        })
+    }
+
+    fn load_state(path: &str) -> CarryStateFile {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            match serde_json::from_str::<CarryStateFile>(&raw) {
+                Ok(st) => {
+                    info!(
+                        "[CARRY] restored {} active position(s) from {}",
+                        st.active_positions.len(),
+                        path
+                    );
+                    return st;
+                }
+                Err(e) => warn!("[CARRY] failed to parse {}: {}", path, e),
+            }
+        }
+        CarryStateFile::default()
+    }
+
+    fn persist_state(&self) {
+        let snap = self.state.lock().clone();
+        if let Ok(json) = serde_json::to_string_pretty(&snap) {
+            if let Some(parent) = std::path::Path::new(&self.state_path).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = format!("{}.tmp", self.state_path);
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &self.state_path);
+            }
+        }
+    }
+
+    pub fn summary(&self) -> CarryStatusSummary {
+        let st = self.state.lock();
+        CarryStatusSummary {
+            active_count: st.active_positions.len(),
+            notional_usd: st.portfolio_notional_usd,
+            weighted_apr_pct: st.weighted_live_apr_pct,
+            est_daily_usd: st.est_daily_usd,
+            total_accrued_usd: st.total_est_accrued_usd,
+        }
+    }
+
+    fn next_cloid(&self, venue: VenueId) -> String {
+        let id = self.cloid_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        match venue {
+            VenueId::EntropyIo | VenueId::HlMain => format!("0x{:032x}", id),
+            _ => format!("carry-{id}"),
+        }
+    }
+
+    /// Background task spawned by `ArbEngine::run`. Runs initial scan shortly after boot,
+    /// then scans & rebalances every `rebalance_interval_sec` without ever blocking Mode B!
+    pub fn spawn(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            // Brief startup warm-up so WS L2 books & initial account snapshots settle
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(8)) => {}
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() { return; }
+                }
+            }
+            let cadence = Duration::from_secs(this.cfg.rebalance_interval_sec.max(60));
+            let mut iv = tokio::time::interval(cadence);
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            info!("[CARRY] shutdown received — persisting state and stopping");
+                            this.persist_state();
+                            break;
+                        }
+                    }
+                    _ = iv.tick() => {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                        if let Err(e) = this.step_once().await {
+                            warn!("[CARRY] scan cycle error: {}", e);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    async fn step_once(&self) -> anyhow::Result<()> {
+        let now = now_us();
+        let live_map = self.fetch_bulk_live_funding().await;
+        if live_map.is_empty() {
+            warn!("[CARRY] bulk live funding fetch returned empty — skipping cycle");
+            return Ok(());
+        }
+
+        // Update Arcus rolling history cache with fresh live rates
+        {
+            let now_s = now / 1_000_000;
+            let cutoff_s = now_s - 72 * 3600;
+            let mut st = self.state.lock();
+            for ((v, sym), data) in &live_map {
+                if *v == VenueId::Arcus {
+                    let hist = st.arcus_history.entry(sym.clone()).or_default();
+                    let push = hist.last().map(|&(t, _)| now_s - t >= 240).unwrap_or(true);
+                    if push {
+                        hist.push((now_s, data.live_apr_pct));
+                    }
+                    hist.retain(|&(t, _)| t >= cutoff_s);
+                }
+            }
+        }
+
+        // Gather active symbols + promising candidates that need 24h/72h history
+        let mut need_hist: HashSet<(VenueId, String)> = HashSet::new();
+        {
+            let st = self.state.lock();
+            for p in &st.active_positions {
+                need_hist.insert((p.short_venue, p.symbol.clone()));
+                need_hist.insert((p.long_venue, p.symbol.clone()));
+            }
+        }
+        for c in &self.cfg.candidates {
+            if self.excluded_symbols.contains(&c.symbol.to_uppercase()) {
+                continue;
+            }
+            // Fetch history if ANY pair on this candidate has live spread >= 12%
+            let mut rates = Vec::new();
+            for &v in &c.venues {
+                if let Some(d) = live_map.get(&(v, c.symbol.clone())) {
+                    rates.push((v, d.live_apr_pct));
+                }
+            }
+            if rates.len() >= 2 {
+                let min_r = rates.iter().map(|x| x.1).fold(f64::INFINITY, f64::min);
+                let max_r = rates.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
+                if max_r - min_r >= 10.0 {
+                    for (v, _) in rates {
+                        need_hist.insert((v, c.symbol.clone()));
+                    }
+                }
+            }
+        }
+
+        // Populate 24h/72h history for needed (venue, symbol) pairs (cached 15 min)
+        let enriched = self.enrich_with_history(live_map, &need_hist, now).await;
+
+        // Score all candidate pairs across live WS orderbooks
+        let mut all_quotes: Vec<CarryCandidateQuote> = Vec::new();
+        for c in &self.cfg.candidates {
+            if self.excluded_symbols.contains(&c.symbol.to_uppercase()) {
+                continue;
+            }
+            if let Some(best) = self.best_pair_for_candidate(c, &enriched) {
+                all_quotes.push(best);
+            }
+        }
+        all_quotes.sort_by(|a, b| {
+            b.eligible
+                .cmp(&a.eligible)
+                .then_with(|| {
+                    b.score_apr_pct
+                        .partial_cmp(&a.score_apr_pct)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+
+        // 1. Reconcile active positions against live chain inventory & evaluate exits FIRST!
+        self.reconcile_and_process_exits(&enriched, &all_quotes, now)
+            .await;
+
+        // 2. Open new top-ranked eligible Carry positions up to max_active_positions
+        if !self.shadow_mode && !self.risk.lock().global_halted {
+            let mut opened_this_cycle = 0usize;
+            for q in &all_quotes {
+                if !q.eligible {
+                    continue;
+                }
+                let (cur_count, already_held) = {
+                    let st = self.state.lock();
+                    let held = st.active_positions.iter().any(|p| p.symbol == q.symbol);
+                    (st.active_positions.len(), held)
+                };
+                if cur_count >= self.cfg.max_active_positions {
+                    break;
+                }
+                if already_held {
+                    continue;
+                }
+                // Check risk gate (unified HL + Lighter RPM + free margin ratio)
+                let lrh_rpm_ok = self
+                    .adapters
+                    .get(&VenueId::LighterRh)
+                    .map(|a| a.rate_limit_hedge_ok())
+                    .unwrap_or(true);
+                let gate = self.risk.lock().can_open_carry(
+                    q.short_venue,
+                    q.long_venue,
+                    &q.symbol,
+                    self.cfg.position_notional_usd,
+                    lrh_rpm_ok,
+                );
+                if let Err(why) = gate {
+                    debug!("[CARRY] skip open {} ({}->{}) risk={}", q.symbol, q.short_venue, q.long_venue, why);
+                    continue;
+                }
+
+                // Space sequential entries cleanly to respect HL / Arcus 1/10s drip pools
+                if opened_this_cycle > 0 && self.cfg.entry_spacing_sec > 0 {
+                    tokio::time::sleep(Duration::from_secs(self.cfg.entry_spacing_sec)).await;
+                }
+
+                if self.open_carry_position(q).await {
+                    opened_this_cycle += 1;
+                }
+            }
+        }
+
+        // 3. Recompute portfolio KPIs & persist `logs/carry_state.json`
+        self.refresh_kpis_and_persist(&all_quotes, now);
+        Ok(())
+    }
+
+    async fn fetch_bulk_live_funding(&self) -> HashMap<(VenueId, String), VenueFundingData> {
+        let mut out: HashMap<(VenueId, String), VenueFundingData> = HashMap::new();
+        let need_hl = self.adapters.contains_key(&VenueId::HlMain);
+        let need_io = self.adapters.contains_key(&VenueId::EntropyIo);
+        let need_lrh = self.adapters.contains_key(&VenueId::LighterRh);
+        let need_arc = self.adapters.contains_key(&VenueId::Arcus);
+
+        let f_hl = async {
+            if !need_hl {
+                return None;
+            }
+            self.http
+                .post(format!("{HL_API_URL}/info"))
+                .json(&json!({"type": "metaAndAssetCtxs"}))
+                .send()
+                .await
+                .ok()?
+                .json::<Value>()
+                .await
+                .ok()
+        };
+        let f_io = async {
+            if !need_io {
+                return None;
+            }
+            self.http
+                .post(format!("{HL_API_URL}/info"))
+                .json(&json!({"type": "metaAndAssetCtxs", "dex": "io"}))
+                .send()
+                .await
+                .ok()?
+                .json::<Value>()
+                .await
+                .ok()
+        };
+        let f_lrh = async {
+            if !need_lrh {
+                return None;
+            }
+            self.http
+                .get(format!("{LIGHTER_RH_REST_URL}/api/v1/funding-rates"))
+                .send()
+                .await
+                .ok()?
+                .json::<Value>()
+                .await
+                .ok()
+        };
+        let f_arc = async {
+            if !need_arc {
+                return None;
+            }
+            self.http
+                .get(format!("{ARCUS_REST_URL}/v1/markets"))
+                .send()
+                .await
+                .ok()?
+                .json::<Value>()
+                .await
+                .ok()
+        };
+
+        let (r_hl, r_io, r_lrh, r_arc) = tokio::join!(f_hl, f_io, f_lrh, f_arc);
+
+        // Parse HL Main
+        if let Some(arr) = r_hl.as_ref().and_then(|v| v.as_array()) {
+            if arr.len() >= 2 {
+                if let (Some(uni), Some(ctxs)) = (
+                    arr[0].get("universe").and_then(|u| u.as_array()),
+                    arr[1].as_array(),
+                ) {
+                    for (a, c) in uni.iter().zip(ctxs.iter()) {
+                        if a.get("isDelisted").and_then(|x| x.as_bool()).unwrap_or(false) {
+                            continue;
+                        }
+                        let sym = a.get("name").and_then(|x| x.as_str()).unwrap_or("").to_uppercase();
+                        let fr = c
+                            .get("funding")
+                            .and_then(|x| x.as_str())
+                            .and_then(|s| s.parse::<f64>().ok());
+                        let vol = c
+                            .get("dayNtlVlm")
+                            .and_then(|x| x.as_str())
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.0);
+                        if let Some(hourly) = fr {
+                            let apr = hourly * HOURS_PER_YEAR * 100.0;
+                            out.insert(
+                                (VenueId::HlMain, sym),
+                                VenueFundingData {
+                                    live_apr_pct: apr,
+                                    avg24_apr_pct: apr,
+                                    avg72_apr_pct: apr,
+                                    vol_24h_usd: Some(vol),
+                                    has_hist: false,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Parse Entropy hl:io
+        if let Some(arr) = r_io.as_ref().and_then(|v| v.as_array()) {
+            if arr.len() >= 2 {
+                if let (Some(uni), Some(ctxs)) = (
+                    arr[0].get("universe").and_then(|u| u.as_array()),
+                    arr[1].as_array(),
+                ) {
+                    for (a, c) in uni.iter().zip(ctxs.iter()) {
+                        if a.get("isDelisted").and_then(|x| x.as_bool()).unwrap_or(false) {
+                            continue;
+                        }
+                        let raw = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                        let sym = raw.split(':').last().unwrap_or(raw).to_uppercase();
+                        let fr = c
+                            .get("funding")
+                            .and_then(|x| x.as_str())
+                            .and_then(|s| s.parse::<f64>().ok());
+                        let vol = c
+                            .get("dayNtlVlm")
+                            .and_then(|x| x.as_str())
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.0);
+                        if let Some(hourly) = fr {
+                            let apr = hourly * HOURS_PER_YEAR * 100.0;
+                            out.insert(
+                                (VenueId::EntropyIo, sym),
+                                VenueFundingData {
+                                    live_apr_pct: apr,
+                                    avg24_apr_pct: apr,
+                                    avg72_apr_pct: apr,
+                                    vol_24h_usd: Some(vol),
+                                    has_hist: false,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Parse Lighter-RH (/api/v1/funding-rates reports 8-hour rate!)
+        if let Some(list) = r_lrh
+            .as_ref()
+            .and_then(|v| v.get("funding_rates"))
+            .and_then(|x| x.as_array())
+        {
+            for item in list {
+                if item.get("exchange").and_then(|x| x.as_str()) != Some("lighter") {
+                    continue;
+                }
+                let sym = item
+                    .get("symbol")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_uppercase();
+                if sym.is_empty() || sym.contains('/') {
+                    continue;
+                }
+                let rate_8h = item
+                    .get("rate")
+                    .and_then(|x| {
+                        x.as_f64()
+                            .or_else(|| x.as_str().and_then(|s| s.parse::<f64>().ok()))
+                    })
+                    .unwrap_or(0.0);
+                let apr = (rate_8h / 8.0) * HOURS_PER_YEAR * 100.0;
+                out.insert(
+                    (VenueId::LighterRh, sym),
+                    VenueFundingData {
+                        live_apr_pct: apr,
+                        avg24_apr_pct: apr,
+                        avg72_apr_pct: apr,
+                        vol_24h_usd: None,
+                        has_hist: false,
+                    },
+                );
+            }
+        }
+
+        // Parse Arcus (/v1/markets: fundingRate = current 1h, nextFundingRate = next 1h)
+        if let Some(val) = r_arc.as_ref() {
+            let list = val
+                .as_array()
+                .or_else(|| val.get("data").and_then(|x| x.as_array()))
+                .or_else(|| val.get("markets").and_then(|x| x.as_array()));
+            if let Some(arr) = list {
+                for m in arr {
+                    let st = m.get("status").and_then(|x| x.as_str()).unwrap_or("");
+                    if !st.eq_ignore_ascii_case("ONLINE") {
+                        continue;
+                    }
+                    let sym = m
+                        .get("baseAsset")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_uppercase();
+                    if sym.is_empty() {
+                        continue;
+                    }
+                    let parse_f = |k: &str| -> Option<f64> {
+                        m.get(k).and_then(|x| {
+                            x.as_f64()
+                                .or_else(|| x.as_str().and_then(|s| s.parse::<f64>().ok()))
+                        })
+                    };
+                    let cur_fr = parse_f("fundingRate");
+                    let nxt_fr = parse_f("nextFundingRate");
+                    let live_hr = nxt_fr.or(cur_fr);
+                    let settled_hr = cur_fr.or(nxt_fr);
+                    let vol = parse_f("volume24hNotional").unwrap_or(0.0);
+                    if let (Some(l_hr), Some(s_hr)) = (live_hr, settled_hr) {
+                        let live_apr = l_hr * HOURS_PER_YEAR * 100.0;
+                        let blended = 0.5 * (l_hr + s_hr) * HOURS_PER_YEAR * 100.0;
+                        out.insert(
+                            (VenueId::Arcus, sym),
+                            VenueFundingData {
+                                live_apr_pct: live_apr,
+                                avg24_apr_pct: blended,
+                                avg72_apr_pct: blended,
+                                vol_24h_usd: Some(vol),
+                                has_hist: true,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    async fn enrich_with_history(
+        &self,
+        mut map: HashMap<(VenueId, String), VenueFundingData>,
+        needed: &HashSet<(VenueId, String)>,
+        now: i64,
+    ) -> HashMap<(VenueId, String), VenueFundingData> {
+        // First apply Arcus persisted rolling history
+        {
+            let now_s = now / 1_000_000;
+            let st = self.state.lock();
+            for ((v, sym), data) in map.iter_mut() {
+                if *v == VenueId::Arcus {
+                    if let Some(pts) = st.arcus_history.get(sym) {
+                        if pts.len() >= 3 {
+                            let cut24 = now_s - 24 * 3600;
+                            let v24: Vec<f64> =
+                                pts.iter().filter(|&&(t, _)| t >= cut24).map(|x| x.1).collect();
+                            let v72: Vec<f64> = pts.iter().map(|x| x.1).collect();
+                            if !v24.is_empty() {
+                                data.avg24_apr_pct = v24.iter().sum::<f64>() / v24.len() as f64;
+                            }
+                            if !v72.is_empty() {
+                                data.avg72_apr_pct = v72.iter().sum::<f64>() / v72.len() as f64;
+                            }
+                            data.has_hist = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fetch HL Main, EntropyIo, and LighterRh 72h histories if stale/missing in cache
+        let mut to_fetch = Vec::new();
+        {
+            let cache = self.hist_cache.lock();
+            for key in needed {
+                if key.0 == VenueId::Arcus {
+                    continue;
+                }
+                if let Some(ent) = cache.get(key) {
+                    if now - ent.fetched_ts_us < HIST_CACHE_TTL_US {
+                        if let Some(d) = map.get_mut(key) {
+                            d.avg24_apr_pct = ent.avg24_apr_pct;
+                            d.avg72_apr_pct = ent.avg72_apr_pct;
+                            d.has_hist = true;
+                        }
+                        continue;
+                    }
+                }
+                to_fetch.push(key.clone());
+            }
+        }
+
+        let start_ms_72h = now_ms() - 72 * 3600 * 1000;
+        let now_s = now / 1_000_000;
+        let start_s_72h = now_s - 72 * 3600;
+
+        for (venue, sym) in to_fetch {
+            let spec = self.specs.read().get(&(venue, sym.clone())).cloned();
+            let fetched: Option<(f64, f64)> = match venue {
+                VenueId::HlMain | VenueId::EntropyIo => {
+                    let coin = spec
+                        .as_ref()
+                        .map(|s| s.venue_symbol.clone())
+                        .unwrap_or_else(|| {
+                            if venue == VenueId::EntropyIo {
+                                format!("io:{sym}")
+                            } else {
+                                sym.clone()
+                            }
+                        });
+                    self.fetch_hl_history(&coin, start_ms_72h).await
+                }
+                VenueId::LighterRh => {
+                    if let Some(sp) = spec {
+                        self.fetch_lighter_history(sp.market_id, start_s_72h, now_s)
+                            .await
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some((a24, a72)) = fetched {
+                self.hist_cache.lock().insert(
+                    (venue, sym.clone()),
+                    HistCacheEntry {
+                        avg24_apr_pct: a24,
+                        avg72_apr_pct: a72,
+                        fetched_ts_us: now,
+                    },
+                );
+                if let Some(d) = map.get_mut(&(venue, sym)) {
+                    d.avg24_apr_pct = a24;
+                    d.avg72_apr_pct = a72;
+                    d.has_hist = true;
+                }
+            }
+        }
+
+        map
+    }
+
+    async fn fetch_hl_history(&self, coin: &str, start_ms: i64) -> Option<(f64, f64)> {
+        let resp = self
+            .http
+            .post(format!("{HL_API_URL}/info"))
+            .json(&json!({
+                "type": "fundingHistory",
+                "coin": coin,
+                "startTime": start_ms
+            }))
+            .send()
+            .await
+            .ok()?
+            .json::<Value>()
+            .await
+            .ok()?;
+        let arr = resp.as_array()?;
+        if arr.is_empty() {
+            return None;
+        }
+        let vals: Vec<f64> = arr
+            .iter()
+            .filter_map(|p| {
+                p.get("fundingRate")
+                    .and_then(|x| x.as_str())
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .map(|r| r * HOURS_PER_YEAR * 100.0)
+            })
+            .collect();
+        if vals.is_empty() {
+            return None;
+        }
+        let avg72 = vals.iter().sum::<f64>() / vals.len() as f64;
+        let tail = if vals.len() > 24 {
+            &vals[vals.len() - 24..]
+        } else {
+            &vals[..]
+        };
+        let avg24 = tail.iter().sum::<f64>() / tail.len() as f64;
+        Some((avg24, avg72))
+    }
+
+    async fn fetch_lighter_history(
+        &self,
+        market_id: i64,
+        start_s: i64,
+        end_s: i64,
+    ) -> Option<(f64, f64)> {
+        let url = format!(
+            "{LIGHTER_RH_REST_URL}/api/v1/fundings?market_id={market_id}&resolution=1h&start_timestamp={start_s}&end_timestamp={end_s}&count_back=72"
+        );
+        let resp = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .ok()?
+            .json::<Value>()
+            .await
+            .ok()?;
+        let arr = resp.get("fundings").and_then(|x| x.as_array())?;
+        if arr.is_empty() {
+            return None;
+        }
+        let vals: Vec<f64> = arr
+            .iter()
+            .filter_map(|p| {
+                let raw = p
+                    .get("rate")
+                    .and_then(|x| {
+                        x.as_f64()
+                            .or_else(|| x.as_str().and_then(|s| s.parse::<f64>().ok()))
+                    })?;
+                let frac = raw.abs() / 100.0;
+                let signed = if p.get("direction").and_then(|x| x.as_str()) == Some("short") {
+                    -frac
+                } else {
+                    frac
+                };
+                Some(signed * HOURS_PER_YEAR * 100.0)
+            })
+            .collect();
+        if vals.is_empty() {
+            return None;
+        }
+        let avg72 = vals.iter().sum::<f64>() / vals.len() as f64;
+        let tail = if vals.len() > 24 {
+            &vals[vals.len() - 24..]
+        } else {
+            &vals[..]
+        };
+        let avg24 = tail.iter().sum::<f64>() / tail.len() as f64;
+        Some((avg24, avg72))
+    }
+
+    fn best_pair_for_candidate(
+        &self,
+        cand: &CarryCandidateConfig,
+        funding: &HashMap<(VenueId, String), VenueFundingData>,
+    ) -> Option<CarryCandidateQuote> {
+        let mut best: Option<CarryCandidateQuote> = None;
+        let books = self.books.read();
+        let specs = self.specs.read();
+
+        for i in 0..cand.venues.len() {
+            for j in (i + 1)..cand.venues.len() {
+                let v1 = cand.venues[i];
+                let v2 = cand.venues[j];
+                if !self.adapters.contains_key(&v1) || !self.adapters.contains_key(&v2) {
+                    continue;
+                }
+                let (Some(f1), Some(f2)) = (
+                    funding.get(&(v1, cand.symbol.clone())),
+                    funding.get(&(v2, cand.symbol.clone())),
+                ) else {
+                    continue;
+                };
+                let (Some(s1), Some(s2)) = (
+                    specs.get(&(v1, cand.symbol.clone())),
+                    specs.get(&(v2, cand.symbol.clone())),
+                ) else {
+                    continue;
+                };
+                let (Some(b1), Some(b2)) = (
+                    books
+                        .get(&(v1, cand.symbol.clone()))
+                        .filter(|b| b.is_fresh(self.book_stale_ms)),
+                    books
+                        .get(&(v2, cand.symbol.clone()))
+                        .filter(|b| b.is_fresh(self.book_stale_ms)),
+                ) else {
+                    continue;
+                };
+                let (Some(bbo1), Some(bbo2)) = (b1.bbo(), b2.bbo()) else {
+                    continue;
+                };
+
+                // Pick higher live APR as short_venue (collects funding when positive; pays less when negative)
+                let (sv, lv, sf, lf, sb, lb, sbbo, lbbo, ss, ls) =
+                    if f1.live_apr_pct >= f2.live_apr_pct {
+                        (v1, v2, f1, f2, b1, b2, bbo1, bbo2, s1, s2)
+                    } else {
+                        (v2, v1, f2, f1, b2, b1, bbo2, bbo1, s2, s1)
+                    };
+
+                // Top-3 L2 depth in USD on the execution sides (selling into short bids, buying into long asks)
+                let s_depth = sb.top_bid_depth_usd(3);
+                let l_depth = lb.top_ask_depth_usd(3);
+
+                let q = score_carry_pair(
+                    &self.cfg,
+                    &cand.symbol,
+                    sv,
+                    lv,
+                    sf,
+                    lf,
+                    sbbo.bid_px,
+                    lbbo.ask_px,
+                    sbbo.spread_bps,
+                    lbbo.spread_bps,
+                    s_depth,
+                    l_depth,
+                    ss.taker_fee_bps,
+                    ls.taker_fee_bps,
+                );
+
+                let better = match &best {
+                    None => true,
+                    Some(prev) => {
+                        (q.eligible, q.score_apr_pct) > (prev.eligible, prev.score_apr_pct)
+                    }
+                };
+                if better {
+                    best = Some(q);
+                }
+            }
+        }
+        best
+    }
+
+    async fn reconcile_and_process_exits(
+        &self,
+        funding: &HashMap<(VenueId, String), VenueFundingData>,
+        quotes: &[CarryCandidateQuote],
+        now: i64,
+    ) {
+        let active_snapshot: Vec<CarryPosition> = self.state.lock().active_positions.clone();
+        if active_snapshot.is_empty() {
+            return;
+        }
+        let held_syms: HashSet<String> = active_snapshot.iter().map(|p| p.symbol.clone()).collect();
+        let best_alt_score = quotes
+            .iter()
+            .find(|q| q.eligible && !held_syms.contains(&q.symbol))
+            .map(|q| q.score_apr_pct);
+        let portfolio_full = active_snapshot.len() >= self.cfg.max_active_positions;
+
+        let mut to_prune: Vec<String> = Vec::new();
+        let mut to_exit: Vec<(CarryPosition, &'static str, f64, f64)> = Vec::new();
+
+        for mut pos in active_snapshot {
+            // 1. Check live chain inventory (only prune after 45s post-open so reconcile has run)
+            let age_s = (now - pos.opened_ts_us) / 1_000_000;
+            if age_s >= 45 {
+                let (s_pos, l_pos) = {
+                    let rm = self.risk.lock();
+                    (
+                        rm.position(pos.short_venue, &pos.symbol),
+                        rm.position(pos.long_venue, &pos.symbol),
+                    )
+                };
+                let min_b = self
+                    .specs
+                    .read()
+                    .get(&(pos.short_venue, pos.symbol.clone()))
+                    .map(|s| s.min_base)
+                    .unwrap_or(1e-6);
+                if s_pos.abs() < min_b * 0.5 && l_pos.abs() < min_b * 0.5 {
+                    info!("[CARRY] {} already flat on-chain — pruning from state", pos.symbol);
+                    to_prune.push(pos.symbol.clone());
+                    continue;
+                }
+            }
+
+            // 2. Update live funding & accrued estimate
+            let (live_spr, h24_spr, h72_spr) = match (
+                funding.get(&(pos.short_venue, pos.symbol.clone())),
+                funding.get(&(pos.long_venue, pos.symbol.clone())),
+            ) {
+                (Some(sf), Some(lf)) => (
+                    sf.live_apr_pct - lf.live_apr_pct,
+                    sf.avg24_apr_pct - lf.avg24_apr_pct,
+                    sf.avg72_apr_pct - lf.avg72_apr_pct,
+                ),
+                _ => (
+                    pos.last_live_apr_pct,
+                    pos.last_hist24_apr_pct,
+                    pos.last_hist72_apr_pct,
+                ),
+            };
+            let dt_hours =
+                ((now - pos.last_update_ts_us).max(0) as f64 / 3_600_000_000.0).min(1.0);
+            pos.est_cum_funding_usd += pos.notional_usd * (live_spr / 100.0) * (dt_hours / HOURS_PER_YEAR);
+            pos.last_live_apr_pct = live_spr;
+            pos.last_hist24_apr_pct = h24_spr;
+            pos.last_hist72_apr_pct = h72_spr;
+            pos.last_update_ts_us = now;
+
+            // Current exit basis if closed right now: BUY short_venue @ ask, SELL long_venue @ bid
+            let exit_basis_bps = {
+                let books = self.books.read();
+                let sb = books
+                    .get(&(pos.short_venue, pos.symbol.clone()))
+                    .and_then(|b| b.bbo());
+                let lb = books
+                    .get(&(pos.long_venue, pos.symbol.clone()))
+                    .and_then(|b| b.bbo());
+                match (sb, lb) {
+                    (Some(s), Some(l)) if s.ask_px > 0.0 => (l.bid_px / s.ask_px - 1.0) * 1e4,
+                    _ => -pos.entry_basis_bps,
+                }
+            };
+            pos.last_exit_basis_bps = exit_basis_bps;
+
+            // Save updated accrual & live metrics back to state
+            {
+                let mut st = self.state.lock();
+                if let Some(p) = st.active_positions.iter_mut().find(|x| x.symbol == pos.symbol) {
+                    *p = pos.clone();
+                }
+            }
+
+            if let ExitDecision::Exit(reason) = evaluate_carry_exit(
+                &self.cfg,
+                &pos,
+                now,
+                live_spr,
+                h24_spr,
+                exit_basis_bps,
+                best_alt_score,
+                portfolio_full,
+            ) {
+                to_exit.push((pos, reason, live_spr, h24_spr));
+            }
+        }
+
+        if !to_prune.is_empty() {
+            let mut st = self.state.lock();
+            st.active_positions
+                .retain(|p| !to_prune.contains(&p.symbol));
+        }
+
+        for (pos, reason, live_spr, h24_spr) in to_exit {
+            if self.shadow_mode {
+                info!(
+                    "[CARRY-SHADOW-EXIT] {} reason={} live={:+.1}% h24={:+.1}%",
+                    pos.symbol, reason, live_spr, h24_spr
+                );
+                continue;
+            }
+            info!(
+                "[CARRY-EXIT-TRIG] {} ({} S / {} L) reason={} live={:+.1}% h24={:+.1}% accrued=${:+.3}",
+                pos.symbol, pos.short_venue, pos.long_venue, reason, live_spr, h24_spr, pos.est_cum_funding_usd
+            );
+            self.close_carry_position(&pos, reason).await;
+        }
+    }
+
+    /// Execute paired IOC entry: non-Lighter leg FIRST -> Lighter / second leg IMMEDIATELY for exact filled qty.
+    async fn open_carry_position(&self, q: &CarryCandidateQuote) -> bool {
+        let (Some(adp_s), Some(adp_l)) = (
+            self.adapters.get(&q.short_venue).cloned(),
+            self.adapters.get(&q.long_venue).cloned(),
+        ) else {
+            return false;
+        };
+        if !adp_s.is_ready_to_trade() || !adp_l.is_ready_to_trade() {
+            debug!(
+                "[CARRY] adapters not ready for {} ({}/{})",
+                q.symbol, q.short_venue, q.long_venue
+            );
+            return false;
+        }
+        let (Some(spec_s), Some(spec_l)) = (
+            self.specs.read().get(&(q.short_venue, q.symbol.clone())).cloned(),
+            self.specs.read().get(&(q.long_venue, q.symbol.clone())).cloned(),
+        ) else {
+            return false;
+        };
+        let (Some(bbo_s), Some(bbo_l)) = (
+            self.books
+                .read()
+                .get(&(q.short_venue, q.symbol.clone()))
+                .filter(|b| b.is_fresh(self.book_stale_ms))
+                .and_then(|b| b.bbo()),
+            self.books
+                .read()
+                .get(&(q.long_venue, q.symbol.clone()))
+                .filter(|b| b.is_fresh(self.book_stale_ms))
+                .and_then(|b| b.bbo()),
+        ) else {
+            return false;
+        };
+
+        let ref_px = 0.5 * (bbo_s.mid + bbo_l.mid);
+        let Some(qty) = compute_common_qty(self.cfg.position_notional_usd, ref_px, &spec_s, &spec_l)
+        else {
+            warn!("[CARRY] {} unable to compute valid common qty", q.symbol);
+            return false;
+        };
+
+        // Always execute non-Lighter leg FIRST (fast 6-20ms deterministic fill; if rate-limited, leg2 is never sent!)
+        let short_first = q.short_venue != VenueId::LighterRh;
+        let (v1, side1, adp1, spec1, px1_ref, v2, side2, adp2, spec2, px2_ref) = if short_first {
+            (
+                q.short_venue,
+                Side::Sell,
+                adp_s,
+                spec_s,
+                bbo_s.bid_px,
+                q.long_venue,
+                Side::Buy,
+                adp_l,
+                spec_l,
+                bbo_l.ask_px,
+            )
+        } else {
+            (
+                q.long_venue,
+                Side::Buy,
+                adp_l,
+                spec_l,
+                bbo_l.ask_px,
+                q.short_venue,
+                Side::Sell,
+                adp_s,
+                spec_s,
+                bbo_s.bid_px,
+            )
+        };
+
+        let slip = self.cfg.slippage_bps / 1e4;
+        let lim1 = match side1 {
+            Side::Buy => spec1.round_price(px1_ref * (1.0 + slip), true),
+            Side::Sell => spec1.round_price(px1_ref * (1.0 - slip), false),
+        };
+
+        info!(
+            "[CARRY-OPEN-START] {} qty={:.6} (~${:.0}/leg) | SHORT {} / LONG {} | live={:+.1}% hist={:+.1}% basis={:+.1}bp score={:+.1}%",
+            q.symbol,
+            qty,
+            qty * ref_px,
+            q.short_venue,
+            q.long_venue,
+            q.live_apr_pct,
+            q.hist_apr_pct,
+            q.entry_basis_bps,
+            q.score_apr_pct
+        );
+
+        let out1 = adp1
+            .send_taker_ioc(TakerOrderReq {
+                symbol: q.symbol.clone(),
+                side: side1,
+                qty,
+                limit_px: lim1,
+                reduce_only: false,
+                client_order_id: self.next_cloid(v1),
+                is_hedge_priority: false,
+            })
+            .await;
+
+        if out1.filled_qty <= 1e-12 || out1.unresolved {
+            warn!(
+                "[CARRY-OPEN-ABORT] {} leg1 {} {} failed/unfilled (filled={:.6} unres={} err={:?})",
+                q.symbol, v1, side1, out1.filled_qty, out1.unresolved, out1.err
+            );
+            return false;
+        }
+
+        // Immediately execute Leg 2 for exact matched qty
+        let qty2 = spec2.floor_qty(out1.filled_qty);
+        let lim2 = match side2 {
+            Side::Buy => spec2.round_price(px2_ref * (1.0 + slip * 1.5), true),
+            Side::Sell => spec2.round_price(px2_ref * (1.0 - slip * 1.5), false),
+        };
+        let out2 = adp2
+            .send_taker_ioc(TakerOrderReq {
+                symbol: q.symbol.clone(),
+                side: side2,
+                qty: qty2,
+                limit_px: lim2,
+                reduce_only: false,
+                client_order_id: self.next_cloid(v2),
+                is_hedge_priority: true,
+            })
+            .await;
+
+        if out2.filled_qty <= 1e-12 {
+            if out2.unresolved {
+                error!(
+                    "[CARRY-UNRESOLVED] {} leg2 {} {} timed out after leg1 filled {:.6} — deferring to chain reconcile!",
+                    q.symbol, v2, side2, out1.filled_qty
+                );
+                return false;
+            }
+            // Safe atomic rollback of Leg 1!
+            error!(
+                "[CARRY-ROLLBACK] {} leg2 {} {} rejected ({:?}) — rolling back leg1 {:.6} on {}!",
+                q.symbol, v2, side2, out2.err, out1.filled_qty, v1
+            );
+            let rb_side = side1.opposite();
+            let rb_lim = match rb_side {
+                Side::Buy => spec1.round_price(px1_ref * (1.0 + slip * 2.5), true),
+                Side::Sell => spec1.round_price(px1_ref * (1.0 - slip * 2.5), false),
+            };
+            let rb = adp1
+                .send_taker_ioc(TakerOrderReq {
+                    symbol: q.symbol.clone(),
+                    side: rb_side,
+                    qty: spec1.floor_qty(out1.filled_qty),
+                    limit_px: rb_lim,
+                    reduce_only: true,
+                    client_order_id: self.next_cloid(v1),
+                    is_hedge_priority: true,
+                })
+                .await;
+            warn!(
+                "[CARRY-ROLLBACK-DONE] {} rollback {} filled={:.6} err={:?}",
+                q.symbol, v1, rb.filled_qty, rb.err
+            );
+            self.risk.lock().pause_symbol(&q.symbol, 600);
+            return false;
+        }
+
+        let matched_qty = out1.filled_qty.min(out2.filled_qty);
+        let px1 = out1.avg_px.unwrap_or(px1_ref);
+        let px2 = out2.avg_px.unwrap_or(px2_ref);
+        let (short_px, long_px) = if short_first { (px1, px2) } else { (px2, px1) };
+        let actual_basis_bps = (short_px / long_px - 1.0) * 1e4;
+        let notional = matched_qty * 0.5 * (short_px + long_px);
+        let now = now_us();
+
+        // Record trade telemetry
+        let fee1 = out1.filled_qty * px1 * (spec1.taker_fee_bps / 1e4);
+        let fee2 = out2.filled_qty * px2 * (spec2.taker_fee_bps / 1e4);
+        let net_entry_bps = actual_basis_bps - (spec1.taker_fee_bps + spec2.taker_fee_bps);
+        self.telemetry.record_trade(TradeLogRecord {
+            ts_us: now,
+            symbol: q.symbol.clone(),
+            maker_venue: q.short_venue,
+            hedge_venue: q.long_venue,
+            maker_side: Side::Sell,
+            hedge_side: Side::Buy,
+            qty: matched_qty,
+            maker_px: short_px,
+            hedge_px: Some(long_px),
+            maker_fee_usd: if short_first { fee1 } else { fee2 },
+            hedge_fee_usd: if short_first { fee2 } else { fee1 },
+            gross_edge_bps: Some(actual_basis_bps),
+            net_edge_bps: Some(net_entry_bps),
+            fill_recv_to_hedge_send_ms: ((out2.send_ts_us - out1.fill_ts_us).max(0) as f64) / 1000.0,
+            fill_to_hedge_ack_ms: ((out2.ack_ts_us - out1.fill_ts_us).max(0) as f64) / 1000.0,
+            fill_to_hedge_done_ms: ((out2.fill_ts_us - out1.fill_ts_us).max(0) as f64) / 1000.0,
+            hedge_ok: true,
+            hedge_err: Some(format!("CARRY_OPEN apr={:+.1}%", q.live_apr_pct)),
+        });
+
+        let pos = CarryPosition {
+            symbol: q.symbol.clone(),
+            short_venue: q.short_venue,
+            long_venue: q.long_venue,
+            qty: matched_qty,
+            notional_usd: notional,
+            short_entry_px: short_px,
+            long_entry_px: long_px,
+            entry_basis_bps: actual_basis_bps,
+            roundtrip_fee_bps: q.roundtrip_fee_bps,
+            opened_ts_us: now,
+            last_update_ts_us: now,
+            last_live_apr_pct: q.live_apr_pct,
+            last_hist24_apr_pct: q.hist24_apr_pct,
+            last_hist72_apr_pct: q.hist72_apr_pct,
+            last_exit_basis_bps: -actual_basis_bps,
+            est_cum_funding_usd: 0.0,
+        };
+        {
+            let mut st = self.state.lock();
+            st.active_positions.retain(|p| p.symbol != q.symbol);
+            st.active_positions.push(pos);
+        }
+        info!(
+            "[CARRY-OPEN-OK] {} qty={:.6} (${:.1}/leg) | SHORT {} @ {:.5} / LONG {} @ {:.5} | entry_basis={:+.2}bp | live_apr={:+.1}%",
+            q.symbol, matched_qty, notional, q.short_venue, short_px, q.long_venue, long_px, actual_basis_bps, q.live_apr_pct
+        );
+        true
+    }
+
+    async fn close_carry_position(&self, pos: &CarryPosition, reason: &str) {
+        let (Some(adp_s), Some(adp_l)) = (
+            self.adapters.get(&pos.short_venue).cloned(),
+            self.adapters.get(&pos.long_venue).cloned(),
+        ) else {
+            return;
+        };
+        let (Some(spec_s), Some(spec_l)) = (
+            self.specs.read().get(&(pos.short_venue, pos.symbol.clone())).cloned(),
+            self.specs.read().get(&(pos.long_venue, pos.symbol.clone())).cloned(),
+        ) else {
+            return;
+        };
+        let (Some(bbo_s), Some(bbo_l)) = (
+            self.books
+                .read()
+                .get(&(pos.short_venue, pos.symbol.clone()))
+                .and_then(|b| b.bbo()),
+            self.books
+                .read()
+                .get(&(pos.long_venue, pos.symbol.clone()))
+                .and_then(|b| b.bbo()),
+        ) else {
+            warn!("[CARRY-CLOSE] {} book blind — deferring exit", pos.symbol);
+            return;
+        };
+
+        // Close actual live matched on-chain quantity
+        let (s_live, l_live) = {
+            let rm = self.risk.lock();
+            (
+                rm.position(pos.short_venue, &pos.symbol),
+                rm.position(pos.long_venue, &pos.symbol),
+            )
+        };
+        let target_qty = if s_live < 0.0 && l_live > 0.0 {
+            s_live.abs().min(l_live.abs())
+        } else {
+            pos.qty
+        };
+        let qty = spec_s.floor_qty(target_qty).min(spec_l.floor_qty(target_qty));
+        if qty <= 1e-12 {
+            self.state
+                .lock()
+                .active_positions
+                .retain(|p| p.symbol != pos.symbol);
+            return;
+        }
+
+        // Close non-Lighter leg first (reduce_only = true), then close partner leg
+        let short_first = pos.short_venue != VenueId::LighterRh;
+        let (v1, side1, adp1, spec1, px1_ref, v2, side2, adp2, spec2, px2_ref) = if short_first {
+            (
+                pos.short_venue,
+                Side::Buy, // buy back short
+                adp_s,
+                spec_s,
+                bbo_s.ask_px,
+                pos.long_venue,
+                Side::Sell, // sell long
+                adp_l,
+                spec_l,
+                bbo_l.bid_px,
+            )
+        } else {
+            (
+                pos.long_venue,
+                Side::Sell,
+                adp_l,
+                spec_l,
+                bbo_l.bid_px,
+                pos.short_venue,
+                Side::Buy,
+                adp_s,
+                spec_s,
+                bbo_s.ask_px,
+            )
+        };
+
+        let slip = (self.cfg.slippage_bps * 1.5) / 1e4;
+        let lim1 = match side1 {
+            Side::Buy => spec1.round_price(px1_ref * (1.0 + slip), true),
+            Side::Sell => spec1.round_price(px1_ref * (1.0 - slip), false),
+        };
+        let out1 = adp1
+            .send_taker_ioc(TakerOrderReq {
+                symbol: pos.symbol.clone(),
+                side: side1,
+                qty,
+                limit_px: lim1,
+                reduce_only: true,
+                client_order_id: self.next_cloid(v1),
+                is_hedge_priority: true,
+            })
+            .await;
+
+        if out1.filled_qty <= 1e-12 {
+            warn!(
+                "[CARRY-CLOSE-RETRY] {} leg1 {} {} unfilled (err={:?}) — will retry next scan",
+                pos.symbol, v1, side1, out1.err
+            );
+            return;
+        }
+
+        let qty2 = spec2.floor_qty(out1.filled_qty);
+        let lim2 = match side2 {
+            Side::Buy => spec2.round_price(px2_ref * (1.0 + slip * 1.5), true),
+            Side::Sell => spec2.round_price(px2_ref * (1.0 - slip * 1.5), false),
+        };
+        let out2 = adp2
+            .send_taker_ioc(TakerOrderReq {
+                symbol: pos.symbol.clone(),
+                side: side2,
+                qty: qty2,
+                limit_px: lim2,
+                reduce_only: true,
+                client_order_id: self.next_cloid(v2),
+                is_hedge_priority: true,
+            })
+            .await;
+
+        let px1 = out1.avg_px.unwrap_or(px1_ref);
+        let px2 = out2.avg_px.unwrap_or(px2_ref);
+        let (short_close_px, long_close_px) = if short_first { (px1, px2) } else { (px2, px1) };
+        let exit_basis_bps = (long_close_px / short_close_px - 1.0) * 1e4;
+        let net_rt_bps = (pos.entry_basis_bps + exit_basis_bps) - pos.roundtrip_fee_bps;
+
+        self.telemetry.record_trade(TradeLogRecord {
+            ts_us: now_us(),
+            symbol: pos.symbol.clone(),
+            maker_venue: pos.short_venue,
+            hedge_venue: pos.long_venue,
+            maker_side: Side::Buy,
+            hedge_side: Side::Sell,
+            qty: out1.filled_qty.min(out2.filled_qty),
+            maker_px: short_close_px,
+            hedge_px: Some(long_close_px),
+            maker_fee_usd: out1.filled_qty * px1 * (spec1.taker_fee_bps / 1e4),
+            hedge_fee_usd: out2.filled_qty * px2 * (spec2.taker_fee_bps / 1e4),
+            gross_edge_bps: Some(pos.entry_basis_bps + exit_basis_bps),
+            net_edge_bps: Some(net_rt_bps),
+            fill_recv_to_hedge_send_ms: ((out2.send_ts_us - out1.fill_ts_us).max(0) as f64) / 1000.0,
+            fill_to_hedge_ack_ms: ((out2.ack_ts_us - out1.fill_ts_us).max(0) as f64) / 1000.0,
+            fill_to_hedge_done_ms: ((out2.fill_ts_us - out1.fill_ts_us).max(0) as f64) / 1000.0,
+            hedge_ok: out2.filled_qty > 1e-12,
+            hedge_err: Some(format!("CARRY_CLOSE({})", reason)),
+        });
+
+        {
+            let mut st = self.state.lock();
+            st.active_positions.retain(|p| p.symbol != pos.symbol);
+        }
+        info!(
+            "[CARRY-CLOSE-OK] {} reason={} qty={:.6}/{:.6} | rt_basis_net={:+.2}bp | est_funding=${:+.3}",
+            pos.symbol,
+            reason,
+            out1.filled_qty,
+            out2.filled_qty,
+            net_rt_bps,
+            pos.est_cum_funding_usd
+        );
+    }
+
+    fn refresh_kpis_and_persist(&self, quotes: &[CarryCandidateQuote], now: i64) {
+        let (cnt, tot_ntl, w_live, w_hist, est_daily, top_log) = {
+            let mut st = self.state.lock();
+            st.updated_ts_us = now;
+            st.enabled = self.cfg.enabled;
+            st.rebalance_interval_sec = self.cfg.rebalance_interval_sec;
+            st.max_active_positions = self.cfg.max_active_positions;
+            st.position_notional_usd = self.cfg.position_notional_usd;
+
+            let tot_ntl: f64 = st.active_positions.iter().map(|p| p.notional_usd).sum();
+            let (w_live, w_hist) = if tot_ntl > 1e-6 {
+                let wl = st
+                    .active_positions
+                    .iter()
+                    .map(|p| p.notional_usd * p.last_live_apr_pct)
+                    .sum::<f64>()
+                    / tot_ntl;
+                let wh = st
+                    .active_positions
+                    .iter()
+                    .map(|p| {
+                        p.notional_usd * (0.65 * p.last_hist24_apr_pct + 0.35 * p.last_hist72_apr_pct)
+                    })
+                    .sum::<f64>()
+                    / tot_ntl;
+                (wl, wh)
+            } else {
+                (0.0, 0.0)
+            };
+            let est_daily = tot_ntl * (w_live / 100.0) / 365.0;
+            let accrued: f64 = st.active_positions.iter().map(|p| p.est_cum_funding_usd).sum();
+
+            st.portfolio_notional_usd = tot_ntl;
+            st.weighted_live_apr_pct = w_live;
+            st.weighted_hist_apr_pct = w_hist;
+            st.est_daily_usd = est_daily;
+            st.total_est_accrued_usd = accrued;
+            st.top_candidates = quotes.iter().take(12).cloned().collect();
+
+            let top_str: Vec<String> = quotes
+                .iter()
+                .take(4)
+                .map(|q| {
+                    format!(
+                        "{}({}->{} {:+.0}%/{:+.0}% ok={})",
+                        q.symbol,
+                        q.short_venue.as_str(),
+                        q.long_venue.as_str(),
+                        q.live_apr_pct,
+                        q.hist_apr_pct,
+                        q.eligible
+                    )
+                })
+                .collect();
+            (
+                st.active_positions.len(),
+                tot_ntl,
+                w_live,
+                w_hist,
+                est_daily,
+                top_str.join(", "),
+            )
+        };
+
+        self.persist_state();
+        info!(
+            "[CARRY-SCAN] active={}/{} notional=${:.0}/leg w_apr={:+.1}% (hist={:+.1}%) est_day=${:+.2} | top=[{}]",
+            cnt,
+            self.cfg.max_active_positions,
+            tot_ntl,
+            w_live,
+            w_hist,
+            est_daily,
+            top_log
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cfg() -> CarryStrategyConfig {
+        CarryStrategyConfig {
+            enabled: true,
+            min_entry_apr_pct: 20.0,
+            min_hist_apr_pct: 15.0,
+            exit_apr_pct: 6.0,
+            flip_exit_apr_pct: -10.0,
+            min_hold_hours: 8.0,
+            max_entry_adverse_basis_bps: 15.0,
+            max_payback_hours: 48.0,
+            min_24h_vol_usd: 50_000.0,
+            max_leg_spread_bps: 15.0,
+            position_notional_usd: 180.0,
+            take_profit_basis_bps: 25.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_carry_scoring_filters_spikes_and_rewards_zero_fee_lighter() {
+        let cfg = test_cfg();
+
+        // 1. Persistent XMR spread: HL (+10.9%) vs LRH (-200% live, -160% hist) => eligible & tiny payback!
+        let hl = VenueFundingData {
+            live_apr_pct: 10.9,
+            avg24_apr_pct: -20.0,
+            avg72_apr_pct: 0.0,
+            vol_24h_usd: Some(20_000_000.0),
+            has_hist: true,
+        };
+        let lrh = VenueFundingData {
+            live_apr_pct: -200.0,
+            avg24_apr_pct: -180.0,
+            avg72_apr_pct: -120.0,
+            vol_24h_usd: None,
+            has_hist: true,
+        };
+        let q = score_carry_pair(
+            &cfg,
+            "XMR",
+            VenueId::HlMain,
+            VenueId::LighterRh,
+            &hl,
+            &lrh,
+            334.30,
+            334.40,
+            4.0,
+            4.2,
+            2000.0,
+            1500.0,
+            4.5,
+            0.0,
+        );
+        assert!(q.eligible, "expected XMR eligible, got {}", q.reason);
+        assert!((q.roundtrip_fee_bps - 9.0).abs() < 1e-6);
+        assert!(q.payback_hours < 8.0);
+        assert!(q.score_apr_pct > 150.0);
+
+        // 2. Fleeting 1h spike (live +40% but 24h/72h avg +2%) MUST be rejected by hist_apr filter!
+        let spike_s = VenueFundingData {
+            live_apr_pct: 45.0,
+            avg24_apr_pct: 5.0,
+            avg72_apr_pct: 5.0,
+            vol_24h_usd: Some(1_000_000.0),
+            has_hist: true,
+        };
+        let spike_l = VenueFundingData {
+            live_apr_pct: 5.0,
+            avg24_apr_pct: 3.0,
+            avg72_apr_pct: 3.0,
+            vol_24h_usd: Some(1_000_000.0),
+            has_hist: true,
+        };
+        let q_spike = score_carry_pair(
+            &cfg,
+            "SPIKE",
+            VenueId::Arcus,
+            VenueId::HlMain,
+            &spike_s,
+            &spike_l,
+            100.0,
+            100.0,
+            2.0,
+            2.0,
+            5000.0,
+            5000.0,
+            4.5,
+            4.5,
+        );
+        assert!(!q_spike.eligible);
+        assert!(q_spike.reason.contains("hist_apr"));
+    }
+
+    #[test]
+    fn test_carry_exit_rules_hold_flip_decay_and_take_profit() {
+        let cfg = test_cfg();
+        let opened = 1_000_000_000_000i64;
+        let pos = CarryPosition {
+            symbol: "AAVE".into(),
+            short_venue: VenueId::Arcus,
+            long_venue: VenueId::LighterRh,
+            qty: 2.0,
+            notional_usd: 180.0,
+            short_entry_px: 90.05,
+            long_entry_px: 90.00,
+            entry_basis_bps: 5.5,
+            roundtrip_fee_bps: 9.0,
+            opened_ts_us: opened,
+            last_update_ts_us: opened,
+            last_live_apr_pct: 55.0,
+            last_hist24_apr_pct: 40.0,
+            last_hist72_apr_pct: 25.0,
+            last_exit_basis_bps: -5.5,
+            est_cum_funding_usd: 0.0,
+        };
+
+        // 1. After 2 hours (< min_hold 8h) soft decay to +4% should HOLD (don't churn fees!)
+        let t_2h = opened + 2 * 3_600_000_000;
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &pos, t_2h, 4.0, 4.0, -5.0, None, false),
+            ExitDecision::Hold
+        );
+
+        // 2. Hard funding flip (-15% live & -5% 24h) exits IMMEDIATELY even at 2h!
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &pos, t_2h, -15.0, -5.0, -5.0, None, false),
+            ExitDecision::Exit("funding_flip")
+        );
+
+        // 3. Basis take-profit (+35bp exit => net 5.5 + 35 - 9 = +31.5bp >= 25bp) while live < 12%
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &pos, t_2h, 8.0, 15.0, 35.0, None, false),
+            ExitDecision::Exit("basis_take_profit")
+        );
+
+        // 4. After 9 hours (>= min_hold 8h) soft decay below 6% exits cleanly
+        let t_9h = opened + 9 * 3_600_000_000;
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &pos, t_9h, 4.0, 4.5, -5.0, None, false),
+            ExitDecision::Exit("apr_decay")
+        );
+
+        // 5. After 20 hours, full portfolio + +80% alt vs +25% current => smart rotation!
+        let t_20h = opened + 20 * 3_600_000_000;
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &pos, t_20h, 25.0, 22.0, -5.0, Some(80.0), true),
+            ExitDecision::Exit("smart_rotation")
+        );
+    }
+
+    #[test]
+    fn test_common_qty_respects_coarsest_step() {
+        let mk_spec = |step: f64, dec: u32| InstrumentSpec {
+            venue: VenueId::HlMain,
+            symbol: "AAVE".into(),
+            venue_symbol: "AAVE".into(),
+            market_id: 1,
+            price_decimals: 2,
+            size_decimals: dec,
+            tick_size: 0.01,
+            step_size: step,
+            min_base: step,
+            min_notional: 10.0,
+            maker_fee_bps: 1.5,
+            taker_fee_bps: 4.5,
+            max_leverage: 10.0,
+            use_hl_sigfig: true,
+        };
+        let s1 = mk_spec(0.01, 2);
+        let s2 = mk_spec(0.001, 3);
+        let q = compute_common_qty(180.0, 88.0, &s1, &s2).unwrap();
+        // 180 / 88 = 2.0454 -> floored to 0.01 = 2.04
+        assert!((q - 2.04).abs() < 1e-9);
+    }
+}

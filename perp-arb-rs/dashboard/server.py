@@ -30,11 +30,31 @@ BIND_PORT = int(os.environ.get("ARB_WEB_PORT", "9101"))
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 POS_RE = re.compile(r"pos=\[(.*?)\]")
-POS_ITEM_RE = re.compile(r"([A-Z0-9]+)\(A:([^ ]+) E:([^ ]+) L:([^ ]+) net:([^)]+)\)")
+POS_ITEM_RE = re.compile(
+    r"([A-Z0-9]+)\((?:H:([^ ]+) )?A:([^ ]+) E:([^ ]+) L:([^ ]+) net:([^)]+)\)"
+)
 ET_TZ = ZoneInfo("America/New_York")
 CST_TZ = ZoneInfo("Asia/Shanghai")
 BASELINES_PATH = LOGS_DIR / "daily_baselines.json"
+CARRY_STATE_PATH = LOGS_DIR / "carry_state.json"
 _DAILY_CACHE: dict = {"ts": 0.0, "date": "", "data": None}
+
+
+def collapse_venues(raw_venues: dict) -> dict[str, float]:
+    """Unify Hyperliquid (`hl-main` + `entropy-io`) into single `entropy-io` bucket."""
+    out: dict[str, float] = {}
+    hl_sum = 0.0
+    has_hl = False
+    for k, v in (raw_venues or {}).items():
+        val = float(v or 0.0)
+        if k in ("entropy-io", "hl-main"):
+            hl_sum += val
+            has_hl = True
+        else:
+            out[k] = val
+    if has_hl:
+        out["entropy-io"] = hl_sum
+    return out
 
 
 def strip_ansi(s: str) -> str:
@@ -46,9 +66,9 @@ def us_equity_session() -> str:
     if et.weekday() >= 5:
         return "closed"
     mins = et.hour * 60 + et.minute
-    if 9 * 60 + 30 <= mins < 16 * 60:
+    if 9 * 60 + 30 <= mins < 15 * 60 + 50:
         return "regular"
-    if (4 * 60 <= mins < 9 * 60 + 30) or (16 * 60 <= mins < 20 * 60):
+    if (4 * 60 <= mins < 9 * 60 + 30) or (15 * 60 + 50 <= mins < 20 * 60):
         return "extended"
     return "closed"
 
@@ -199,9 +219,9 @@ def parse_equity() -> dict:
         if dd > max_dd:
             max_dd = dd
 
-    # Per-venue breakdown
-    v_first = first.get("venues") or {}
-    v_last = last.get("venues") or {}
+    # Per-venue breakdown (unifying hl-main + entropy-io into HL Unified!)
+    v_first = collapse_venues(first.get("venues") or {})
+    v_last = collapse_venues(last.get("venues") or {})
     venues = {}
     for k in sorted(set(v_first.keys()) | set(v_last.keys())):
         s0 = float(v_first.get(k) or 0.0)
@@ -296,7 +316,7 @@ def parse_daily_summary(current_equity: dict) -> dict:
                     continue
                 if datetime.fromtimestamp(float(ts_us) / 1e6, tz=CST_TZ).strftime("%Y-%m-%d") != today_str:
                     continue
-                venues = r.get("venues") or {}
+                venues = collapse_venues(r.get("venues") or {})
                 tot = float(r.get("total_equity_usd") or 0.0)
                 # Filter partial-venue snapshots or single-venue 429 drops (< $50)
                 if len(venues) < 3 or tot <= 100.0 or any(float(v or 0.0) < 50.0 for v in venues.values()):
@@ -311,7 +331,7 @@ def parse_daily_summary(current_equity: dict) -> dict:
             first = eq_rows[0]
             first_ts = float(first.get("ts_us") or 0.0) / 1e6
             first_tot = float(first.get("total_equity_usd") or 0.0)
-            first_venues = {k: float(v) for k, v in (first.get("venues") or {}).items()}
+            first_venues = collapse_venues(first.get("venues") or {})
             if base is None or first_ts < float(base.get("open_ts", 1e18)):
                 base = {
                     "open_ts": round(first_ts, 3),
@@ -528,13 +548,35 @@ def read_log_tail_and_positions(limit: int = 45) -> tuple[list[str], dict]:
                 inner = m.group(1).strip()
                 for pm in POS_ITEM_RE.finditer(inner):
                     positions[pm.group(1)] = {
-                        "arcus": float(pm.group(2)),
-                        "entropy": float(pm.group(3)),
-                        "lighter_rh": float(pm.group(4)),
-                        "net": float(pm.group(5)),
+                        "hl_main": float(pm.group(2)) if pm.group(2) else 0.0,
+                        "arcus": float(pm.group(3)),
+                        "entropy": float(pm.group(4)),
+                        "lighter_rh": float(pm.group(5)),
+                        "net": float(pm.group(6)),
                     }
             break
     return clean[-limit:], positions
+
+
+def read_carry_state() -> dict:
+    if not CARRY_STATE_PATH.exists():
+        return {
+            "enabled": False,
+            "active_positions": [],
+            "top_candidates": [],
+            "portfolio_notional_usd": 0.0,
+            "weighted_live_apr_pct": 0.0,
+            "weighted_hist_apr_pct": 0.0,
+            "est_daily_usd": 0.0,
+            "total_est_accrued_usd": 0.0,
+        }
+    try:
+        data = json.loads(CARRY_STATE_PATH.read_text("utf-8"))
+        # Strip bulky arcus_history before sending over HTTP API
+        data.pop("arcus_history", None)
+        return data
+    except Exception:
+        return {"enabled": False, "active_positions": [], "top_candidates": []}
 
 
 def build_state() -> dict:
@@ -545,6 +587,7 @@ def build_state() -> dict:
     trades, markouts, sym_stats = parse_trades_and_markouts()
     cfg = read_config()
     logs_tail, live_pos = read_log_tail_and_positions(45)
+    carry = read_carry_state()
 
     # Merge config symbols with live positions & stats
     eq_sess = us_equity_session()
@@ -582,6 +625,8 @@ def build_state() -> dict:
         "health": health,
         "risk_cfg": cfg.get("risk", {}),
         "maker_cfg": cfg.get("maker", {}),
+        "carry_cfg": cfg.get("carry", {}),
+        "carry": carry,
         "equity": equity,
         "daily": daily,
         "trades": trades,

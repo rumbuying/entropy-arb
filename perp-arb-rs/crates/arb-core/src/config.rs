@@ -6,8 +6,101 @@ pub struct BotConfig {
     pub general: GeneralConfig,
     pub risk: RiskConfig,
     pub maker: MakerStrategyConfig,
+    #[serde(default)]
+    pub carry: CarryStrategyConfig,
     pub telemetry: TelemetryConfig,
     pub symbols: Vec<SymbolConfig>,
+}
+
+/// Mode A — 24/7 Cross-Venue Funding-Rate + Basis Carry Allocator configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CarryStrategyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Scan & rebalance cadence in seconds (default 300s = 5 min; ultra-low write rate)
+    #[serde(default = "default_carry_rebalance_sec")]
+    pub rebalance_interval_sec: u64,
+    /// Maximum simultaneous Delta-neutral Carry pairs held
+    #[serde(default = "default_carry_max_positions")]
+    pub max_active_positions: usize,
+    /// Target per-leg notional in USD (e.g. $180/leg => 4 positions = $720/side)
+    #[serde(default = "default_carry_notional_usd")]
+    pub position_notional_usd: f64,
+    /// Minimum live annualized funding spread (%) to enter a new Carry position
+    #[serde(default = "default_carry_min_entry_apr")]
+    pub min_entry_apr_pct: f64,
+    /// Minimum 24h/72h persistent annualized funding spread (%) to filter fleeting 1h spikes
+    #[serde(default = "default_carry_min_hist_apr")]
+    pub min_hist_apr_pct: f64,
+    /// Exit when BOTH live and historical APR decay below this threshold (after min_hold_hours)
+    #[serde(default = "default_carry_exit_apr")]
+    pub exit_apr_pct: f64,
+    /// Immediate flip-exit threshold (even before min_hold_hours) when live APR turns sharply negative
+    #[serde(default = "default_carry_flip_exit_apr")]
+    pub flip_exit_apr_pct: f64,
+    /// Minimum hours to hold before rotating on soft APR decay (prevents fee churn)
+    #[serde(default = "default_carry_min_hold_hours")]
+    pub min_hold_hours: f64,
+    /// Maximum adverse crossing basis (bps) tolerated at entry (short_bid / long_ask - 1 >= -max)
+    #[serde(default = "default_carry_max_adverse_basis_bps")]
+    pub max_entry_adverse_basis_bps: f64,
+    /// Maximum fee + basis payback horizon in hours to enter
+    #[serde(default = "default_carry_max_payback_hours")]
+    pub max_payback_hours: f64,
+    /// Minimum 24h notional volume (USD) required on venues reporting volume (HL/Arcus/IO)
+    #[serde(default = "default_carry_min_vol_usd")]
+    pub min_24h_vol_usd: f64,
+    /// Maximum L1 bid-ask spread (bps) allowed on either leg at entry
+    #[serde(default = "default_carry_max_leg_spread_bps")]
+    pub max_leg_spread_bps: f64,
+    /// IOC taker slippage buffer (bps) for Carry entries & exits
+    #[serde(default = "default_carry_slippage_bps")]
+    pub slippage_bps: f64,
+    /// Seconds to wait between sequential Carry entries (respects HL/Arcus 1/10s drip pools)
+    #[serde(default = "default_carry_entry_spacing_sec")]
+    pub entry_spacing_sec: u64,
+    /// Lock in basis take-profit (bps net of fees) if live funding also softens below 12% APR
+    #[serde(default = "default_carry_tp_basis_bps")]
+    pub take_profit_basis_bps: f64,
+    /// Curated liquid Carry universe (strictly disjoint from Mode B & ignored_symbols)
+    #[serde(default)]
+    pub candidates: Vec<CarryCandidateConfig>,
+}
+
+impl Default for CarryStrategyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rebalance_interval_sec: default_carry_rebalance_sec(),
+            max_active_positions: default_carry_max_positions(),
+            position_notional_usd: default_carry_notional_usd(),
+            min_entry_apr_pct: default_carry_min_entry_apr(),
+            min_hist_apr_pct: default_carry_min_hist_apr(),
+            exit_apr_pct: default_carry_exit_apr(),
+            flip_exit_apr_pct: default_carry_flip_exit_apr(),
+            min_hold_hours: default_carry_min_hold_hours(),
+            max_entry_adverse_basis_bps: default_carry_max_adverse_basis_bps(),
+            max_payback_hours: default_carry_max_payback_hours(),
+            min_24h_vol_usd: default_carry_min_vol_usd(),
+            max_leg_spread_bps: default_carry_max_leg_spread_bps(),
+            slippage_bps: default_carry_slippage_bps(),
+            entry_spacing_sec: default_carry_entry_spacing_sec(),
+            take_profit_basis_bps: default_carry_tp_basis_bps(),
+            candidates: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CarryCandidateConfig {
+    pub symbol: String,
+    pub venues: Vec<VenueId>,
+    #[serde(default)]
+    pub lighter_symbol: Option<String>,
+    #[serde(default)]
+    pub arcus_symbol: Option<String>,
+    #[serde(default)]
+    pub entropy_symbol: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,5 +317,20 @@ fn default_ext_edge_mult() -> f64 { 1.8 }
 fn default_ext_size_mult() -> f64 { 0.5 }
 fn default_true() -> bool { true }
 fn default_dust_flush_ms() -> u64 { 3000 }
+fn default_carry_rebalance_sec() -> u64 { 300 }
+fn default_carry_max_positions() -> usize { 4 }
+fn default_carry_notional_usd() -> f64 { 180.0 }
+fn default_carry_min_entry_apr() -> f64 { 20.0 }
+fn default_carry_min_hist_apr() -> f64 { 15.0 }
+fn default_carry_exit_apr() -> f64 { 6.0 }
+fn default_carry_flip_exit_apr() -> f64 { -10.0 }
+fn default_carry_min_hold_hours() -> f64 { 8.0 }
+fn default_carry_max_adverse_basis_bps() -> f64 { 15.0 }
+fn default_carry_max_payback_hours() -> f64 { 48.0 }
+fn default_carry_min_vol_usd() -> f64 { 100_000.0 }
+fn default_carry_max_leg_spread_bps() -> f64 { 15.0 }
+fn default_carry_slippage_bps() -> f64 { 35.0 }
+fn default_carry_entry_spacing_sec() -> u64 { 12 }
+fn default_carry_tp_basis_bps() -> f64 { 25.0 }
 fn default_log_dir() -> String { "logs".into() }
 fn default_metrics_bind() -> String { "127.0.0.1:9100".into() }

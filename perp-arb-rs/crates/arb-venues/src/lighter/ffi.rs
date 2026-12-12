@@ -25,7 +25,7 @@ type FnCreateClient = unsafe extern "C" fn(*mut c_char, *mut c_char, c_int, c_in
 type FnCheckClient = unsafe extern "C" fn(c_int, c_longlong) -> *mut c_char;
 type FnCreateAuthToken = unsafe extern "C" fn(c_longlong, c_int, c_longlong) -> StrOrErr;
 type FnSignCreateOrder = unsafe extern "C" fn(
-    c_int,       // market_index
+    c_longlong,  // market_index (v1.0.16 supports int64 up to 2^48 - 1, incl. 4095+)
     c_longlong,  // client_order_index
     c_longlong,  // base_amount
     c_int,       // price
@@ -48,7 +48,7 @@ type FnSignCreateOrder = unsafe extern "C" fn(
 type FnSignCancelAllOrders = unsafe extern "C" fn(
     c_int,       // time_in_force
     c_longlong,  // time
-    c_int,       // cancel_all_market_index
+    c_longlong,  // cancel_all_market_index
     u8,          // skip_nonce
     c_longlong,  // nonce
     c_int,       // api_key_index
@@ -64,7 +64,7 @@ pub struct LighterSignedTx {
 }
 
 pub struct SignOrderParams {
-    pub market_index: i32,
+    pub market_index: i64,
     pub client_order_index: i64,
     pub base_amount: i64,
     pub price: i32,
@@ -86,7 +86,7 @@ enum SignerCmd {
         reply: oneshot::Sender<Result<LighterSignedTx>>,
     },
     SignCancelAll {
-        market_index: i32,
+        market_index: i64,
         nonce: i64,
         reply: oneshot::Sender<Result<LighterSignedTx>>,
     },
@@ -253,7 +253,7 @@ impl LighterFfiSigner {
         rx.await.map_err(|_| anyhow!("signer reply dropped"))?
     }
 
-    pub async fn sign_cancel_all(&self, market_index: i32, nonce: i64) -> Result<LighterSignedTx> {
+    pub async fn sign_cancel_all(&self, market_index: i64, nonce: i64) -> Result<LighterSignedTx> {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(SignerCmd::SignCancelAll {
@@ -322,6 +322,24 @@ mod tests {
 
         let tok = signer.create_auth_token(600).await.expect("CreateAuthToken");
         assert!(!tok.is_empty());
+
+        // Verify extended market_id >= 4095 (e.g. XMR=4098, AAVE=4097, SNDK=4110) signs cleanly!
+        let ext = signer
+            .sign_create_order(SignOrderParams {
+                market_index: 4098,
+                client_order_index: 9001,
+                base_amount: 500,
+                price: 33400,
+                is_ask: false,
+                order_type: 1,
+                time_in_force: 0,
+                reduce_only: false,
+                order_expiry: 0,
+                nonce: 99,
+            })
+            .await
+            .expect("SignCreateOrder extended market_index=4098");
+        assert!(ext.tx_info.contains("\"MarketIndex\":4098"), "got {}", ext.tx_info);
 
         for i in 0..50 {
             let signed = signer

@@ -1,3 +1,4 @@
+use crate::carry::FundingCarryEngine;
 use crate::oms::{OrderManager, QuoteSlotKey, SlotState};
 use crate::pricing::{compute_maker_quotes, DualEwmaBasis, LeaderToxicGuard, UsdgBasisTracker};
 use crate::risk::RiskManager;
@@ -11,7 +12,7 @@ use arb_venues::{
     SharedSpecs, TakerOrderReq,
 };
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -249,6 +250,8 @@ pub struct ArbEngine {
     reconcile_in_flight: AtomicBool,
     /// Shadow virtual quotes for dry-run telemetry
     shadow_last_log_us: Mutex<HashMap<String, i64>>,
+    /// Mode A — 24/7 Funding-Rate + Basis Carry Allocator (optional)
+    carry: Option<Arc<FundingCarryEngine>>,
 }
 
 impl ArbEngine {
@@ -269,6 +272,35 @@ impl ArbEngine {
         }
         let entry_basis_path = format!("{}/entry_basis.json", cfg.telemetry.log_dir);
         let entry_basis = EntryBasisStore::load(entry_basis_path);
+        let risk_arc = Arc::new(Mutex::new(risk));
+
+        // Mode A Carry engine: strictly disjoint from ignored_symbols AND Mode B symbols!
+        let carry = if cfg.carry.enabled {
+            let mut excluded: HashSet<String> = cfg
+                .general
+                .ignored_symbols
+                .iter()
+                .map(|s| s.to_uppercase())
+                .collect();
+            for s in sym_map.keys() {
+                excluded.insert(s.to_uppercase());
+            }
+            Some(FundingCarryEngine::new(
+                cfg.carry.clone(),
+                cfg.general.book_stale_ms,
+                shadow_mode,
+                &cfg.telemetry.log_dir,
+                excluded,
+                Arc::clone(&books),
+                Arc::clone(&specs),
+                adapters.clone(),
+                Arc::clone(&risk_arc),
+                Arc::clone(&telemetry),
+            ))
+        } else {
+            None
+        };
+
         Arc::new(Self {
             cfg,
             shadow_mode,
@@ -276,7 +308,7 @@ impl ArbEngine {
             specs,
             adapters,
             telemetry,
-            risk: Arc::new(Mutex::new(risk)),
+            risk: risk_arc,
             oms: Arc::new(Mutex::new(OrderManager::new())),
             basis: Mutex::new(HashMap::new()),
             usdg_tracker: Mutex::new(UsdgBasisTracker::default()),
@@ -292,11 +324,29 @@ impl ArbEngine {
             cloid_seq: AtomicU64::new((now_us().max(1) as u64) & 0xFFFF_FFFF_FFFF),
             reconcile_in_flight: AtomicBool::new(false),
             shadow_last_log_us: Mutex::new(HashMap::new()),
+            carry,
         })
     }
 
     fn tracked_symbols(&self) -> Vec<String> {
-        self.sym_map.keys().cloned().collect()
+        let mut set: HashSet<String> = self.sym_map.keys().cloned().collect();
+        if self.cfg.carry.enabled {
+            let rm = self.risk.lock();
+            for c in &self.cfg.carry.candidates {
+                if !rm.is_ignored(&c.symbol) {
+                    set.insert(c.symbol.clone());
+                }
+            }
+        }
+        let mut out: Vec<String> = set.into_iter().collect();
+        out.sort();
+        out
+    }
+
+    fn is_mode_b_maker_venue(&self, vid: VenueId) -> bool {
+        self.sym_map
+            .values()
+            .any(|sc| sc.maker_venues.contains(&vid))
     }
 
     fn hedge_lock(&self, symbol: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -316,21 +366,35 @@ impl ArbEngine {
     }
 
     fn lookup_hedge_mid(&self, symbol: &str) -> Option<f64> {
-        let sc = self.sym_map.get(symbol)?;
         let books = self.books.read();
-        books
-            .get(&(sc.primary_hedge, symbol.to_string()))
-            .and_then(|b| b.bbo())
-            .map(|b| b.mid)
+        if let Some(sc) = self.sym_map.get(symbol) {
+            if let Some(b) = books
+                .get(&(sc.primary_hedge, symbol.to_string()))
+                .and_then(|b| b.bbo())
+            {
+                return Some(b.mid);
+            }
+        }
+        for v in [
+            VenueId::HlMain,
+            VenueId::LighterRh,
+            VenueId::Arcus,
+            VenueId::EntropyIo,
+        ] {
+            if let Some(b) = books.get(&(v, symbol.to_string())).and_then(|b| b.bbo()) {
+                return Some(b.mid);
+            }
+        }
+        None
     }
 
     /// Initial account sync + cancel any stale leftover quotes before trading starts.
     pub async fn preflight_sync(&self) -> anyhow::Result<()> {
         let tracked = self.tracked_symbols();
         if !self.shadow_mode {
-            // Cancel any leftover open orders on maker venues before booting
+            // Cancel any leftover open orders ONLY on active Mode B maker venues before booting
             for (&vid, adp) in &self.adapters {
-                if adp.supports_maker() {
+                if adp.supports_maker() && self.is_mode_b_maker_venue(vid) {
                     if let Err(e) = adp.cancel_all(None).await {
                         warn!("[engine] startup cancel_all on {} warning: {}", vid, e);
                     }
@@ -366,6 +430,17 @@ impl ArbEngine {
         mut shutdown: watch::Receiver<bool>,
     ) {
         let tracked = self.tracked_symbols();
+
+        // Spawn Mode A 24/7 Funding Carry Allocator in background (never blocks Mode B hot loop!)
+        if let Some(carry) = &self.carry {
+            info!(
+                "[engine] spawning Mode A FundingCarryEngine (interval={}s max_pos={} notional=${:.0})",
+                self.cfg.carry.rebalance_interval_sec,
+                self.cfg.carry.max_active_positions,
+                self.cfg.carry.position_notional_usd
+            );
+            carry.spawn(shutdown.clone());
+        }
 
         // Background timers: reconcile (15s), markout/heartbeat/dust (250ms), status log (30s)
         let mut reconcile_iv =
@@ -441,8 +516,14 @@ impl ArbEngine {
     async fn handle_market_event(self: &Arc<Self>, ev: MarketEvent) {
         match ev {
             MarketEvent::StreamDown(vid) => {
-                if matches!(vid, VenueId::HlMain | VenueId::BinanceF) {
+                if vid == VenueId::BinanceF {
                     warn!("[engine] LEADER STREAM DOWN on {} — clearing stale leader alpha", vid);
+                    self.toxic_state.lock().clear();
+                    return;
+                }
+                if vid == VenueId::HlMain {
+                    warn!("[engine] HL-MAIN STREAM DOWN — setting HL-Main venue circuit & clearing leader alpha");
+                    self.risk.lock().set_venue_circuit(vid, true);
                     self.toxic_state.lock().clear();
                     return;
                 }
@@ -1169,7 +1250,13 @@ impl ArbEngine {
             let (maker_pos, total_usdc_pos, allow_bid_open, allow_ask_open) = {
                 let rm = self.risk.lock();
                 let mp = rm.position(mv, &sc.symbol);
-                let tup = rm.usdc_maker_inventory(&sc.symbol);
+                // Sum ONLY configured maker venues (supports both triangle self-netting [Arcus, Entropy]
+                // and Mode B [Arcus] -> Entropy hedge without canceling Arcus inventory against Entropy!)
+                let tup: f64 = sc
+                    .maker_venues
+                    .iter()
+                    .map(|&v| rm.position(v, &sc.symbol))
+                    .sum();
                 let b_ok = rm
                     .can_open_maker(
                         mv,
@@ -1714,7 +1801,7 @@ impl ArbEngine {
         warn!("[SAFETY] emergency_cancel_all_makers triggered ({})", reason);
         let mut futs = Vec::new();
         for (&vid, adp) in &self.adapters {
-            if adp.supports_maker() {
+            if adp.supports_maker() && self.is_mode_b_maker_venue(vid) {
                 let a = Arc::clone(adp);
                 futs.push(async move {
                     let r = a.cancel_all(None).await;
@@ -1829,8 +1916,11 @@ impl ArbEngine {
     async fn reconcile_once(&self, tracked: &[String]) {
         let mut futs = Vec::new();
         for (&vid, adp) in &self.adapters {
-            if matches!(vid, VenueId::HlMain | VenueId::BinanceF) {
-                continue; // read-only leader signal feeds have no separate trading account
+            if vid == VenueId::BinanceF {
+                continue; // read-only leader signal feed has no trading account
+            }
+            if vid == VenueId::HlMain && !self.cfg.carry.enabled {
+                continue; // read-only leader when Mode A Carry is disabled
             }
             let a = Arc::clone(adp);
             futs.push(async move { (vid, a.fetch_account_snapshot().await) });
@@ -1855,7 +1945,12 @@ impl ArbEngine {
             }
             let mut lp = HashMap::new();
             for sym in tracked {
-                for &v in &[VenueId::Arcus, VenueId::EntropyIo, VenueId::LighterRh] {
+                for &v in &[
+                    VenueId::Arcus,
+                    VenueId::EntropyIo,
+                    VenueId::HlMain,
+                    VenueId::LighterRh,
+                ] {
                     let q = rm.position(v, sym);
                     if q.abs() > 1e-9 {
                         lp.insert((v, sym.clone()), q);
@@ -1877,10 +1972,10 @@ impl ArbEngine {
                 venues: venue_map,
             });
         }
-        // Audit live open orders on maker venues every reconcile cycle and prune any orphans!
+        // Audit live open orders ONLY on active Mode B maker venues every reconcile cycle
         if !self.shadow_mode {
             for (&vid, adp) in &self.adapters {
-                if adp.supports_maker() {
+                if adp.supports_maker() && self.is_mode_b_maker_venue(vid) {
                     let tracked_ids = self.oms.lock().tracked_order_ids(vid);
                     let pruned = adp.audit_orphan_orders(&tracked_ids).await;
                     if pruned > 0 {
@@ -1907,15 +2002,30 @@ impl ArbEngine {
                 let net = rm.net_delta(sym);
                 let arc = rm.position(VenueId::Arcus, sym);
                 let ent = rm.position(VenueId::EntropyIo, sym);
+                let hlm = rm.position(VenueId::HlMain, sym);
                 let lrh = rm.position(VenueId::LighterRh, sym);
-                if arc.abs() + ent.abs() + lrh.abs() > 1e-9 {
-                    ps.push(format!("{sym}(A:{arc:+.4} E:{ent:+.4} L:{lrh:+.4} net:{net:+.4})"));
+                if arc.abs() + ent.abs() + hlm.abs() + lrh.abs() > 1e-9 {
+                    if hlm.abs() > 1e-9 {
+                        ps.push(format!("{sym}(H:{hlm:+.4} A:{arc:+.4} E:{ent:+.4} L:{lrh:+.4} net:{net:+.4})"));
+                    } else {
+                        ps.push(format!("{sym}(A:{arc:+.4} E:{ent:+.4} L:{lrh:+.4} net:{net:+.4})"));
+                    }
                 }
             }
             (rm.total_equity_usd(), rm.total_pnl_delta_usd(), ps.join(" "))
         };
+        let carry_str = match &self.carry {
+            Some(ce) => {
+                let s = ce.summary();
+                format!(
+                    " | carry={}({:.0}/leg {:+.1}% ${:+.2}/d)",
+                    s.active_count, s.notional_usd, s.weighted_apr_pct, s.est_daily_usd
+                )
+            }
+            None => String::new(),
+        };
         info!(
-            "[STATUS] eq=${:.2} ({:+.4}) | usdg_fx={:+.2}bp | lrh_rpm_rem={} | q_act={} places={} mods={} fills={} hdg={}/{} f2h={:.1}/{:.1}ms(n={}) tox={} | pos=[{}]",
+            "[STATUS] eq=${:.2} ({:+.4}) | usdg_fx={:+.2}bp | lrh_rpm_rem={} | q_act={} places={} mods={} fills={} hdg={}/{} f2h={:.1}/{:.1}ms(n={}) tox={}{} | pos=[{}]",
             tot_eq,
             pnl_d,
             usdg_bps,
@@ -1930,6 +2040,7 @@ impl ArbEngine {
             p95,
             nlat,
             c.toxic_defenses.load(Ordering::Relaxed),
+            carry_str,
             pos_summary
         );
     }

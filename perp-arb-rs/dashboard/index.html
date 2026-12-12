@@ -265,9 +265,24 @@
     text-align: center; color: var(--muted); font-size: 11.5px; margin-top: 20px;
   }
 
+  .carry-kpis {
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px;
+    margin-bottom: 14px;
+  }
+  .ckpi {
+    background: var(--panel-soft); border: 1px solid var(--border);
+    border-radius: 9px; padding: 10px 12px;
+  }
+  .ckpi .lbl { font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+  .ckpi .val { font-family: var(--mono); font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .sub-hd {
+    font-size: 11.5px; font-weight: 500; color: var(--muted);
+    margin: 14px 0 6px; display: flex; justify-content: space-between; align-items: center;
+  }
   @media (max-width: 1020px) {
     .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .grid-2 { grid-template-columns: 1fr; }
+    .carry-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   @media (max-width: 640px) {
     .grid-4 { grid-template-columns: 1fr; }
@@ -285,7 +300,7 @@
     <span class="mark"></span>
     <b>perp-arb-rs</b>
   </span>
-  <span class="sub">Arcus · Lighter-RH · Entropy</span>
+  <span class="sub">双模式 · 费率套利 (24/7) + 美股 20ms 狙击</span>
   <span class="pill" id="svc-pill"><span class="dot"></span><span id="svc-text">连接中…</span></span>
   <span class="spacer"></span>
   <span class="clock" id="clock">--:--:--</span>
@@ -391,10 +406,69 @@
     </div>
   </div>
 
-  <!-- Row 3: Symbols & Positions -->
+  <!-- Row 2.5: Mode A 24/7 Funding-Rate + Basis Carry Portfolio -->
+  <div class="card section" id="carry-section">
+    <div class="card-title">
+      <span>资金费率套利组合 · Mode A (24/7 Delta 中性)</span>
+      <span class="card-meta" id="carry-meta">等待扫描…</span>
+    </div>
+    <div class="carry-kpis">
+      <div class="ckpi"><div class="lbl">活跃仓位</div><div class="val" id="c-active">0 / 4</div></div>
+      <div class="ckpi"><div class="lbl">单边名义额</div><div class="val" id="c-notional">$0</div></div>
+      <div class="ckpi"><div class="lbl">加权实时 APR</div><div class="val pos" id="c-apr">+0.0%</div></div>
+      <div class="ckpi"><div class="lbl">预计日收 (费率)</div><div class="val pos" id="c-daily">+$0.00/d</div></div>
+      <div class="ckpi"><div class="lbl">本轮预估累计</div><div class="val" id="c-accrued">+$0.000</div></div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>标的</th>
+            <th>配对方向（做空收息 → 做多付/收）</th>
+            <th class="r">单边名义</th>
+            <th class="r">实时 APR</th>
+            <th class="r">24h / 72h APR</th>
+            <th class="r">入场基差</th>
+            <th class="r">持仓时长</th>
+            <th class="r">预计日收</th>
+            <th class="r">预估累计</th>
+          </tr>
+        </thead>
+        <tbody id="carry-pos-tbody">
+          <tr><td colspan="9" style="text-align:center;color:var(--muted);padding:14px;font-family:var(--sans)">等待首轮 4 所费率扫描建仓…</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="sub-hd">
+      <span>实时 4 所费率机会扫描榜（Top 8）</span>
+      <span class="mono" id="carry-rules">门槛: 实时≥20% · 历史≥15% · 回本≤48h</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>标的</th>
+            <th>最优配对 (Short → Long)</th>
+            <th class="r">实时 APR</th>
+            <th class="r">历史加权 APR</th>
+            <th class="r">入场基差</th>
+            <th class="r">双边费率</th>
+            <th class="r">回本耗时</th>
+            <th class="r">7d 净得分</th>
+            <th>状态</th>
+          </tr>
+        </thead>
+        <tbody id="carry-scan-tbody">
+          <tr><td colspan="9" style="text-align:center;color:var(--muted);padding:12px;font-family:var(--sans)">扫描数据加载中…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Row 3: Mode B US Equity 20ms Sniper -->
   <div class="card section">
     <div class="card-title">
-      <span>监控标的与实时仓位</span>
+      <span>美股正盘 20ms 狙击 · Mode B (Arcus 0bp → Entropy hl:io 0.90bp)</span>
       <span class="card-meta" id="sym-count">--</span>
     </div>
     <div class="table-wrap">
@@ -602,6 +676,8 @@
       const mk = d.markouts || {};
       const risk = d.risk_cfg || {};
       const mkr = d.maker_cfg || {};
+      const carry = d.carry || {};
+      const ccfg = d.carry_cfg || {};
 
       const pill = $("svc-pill");
       pill.className = "pill " + (h.halted ? "bad" : (svc.active ? "on" : "warn"));
@@ -702,6 +778,67 @@
       $("m-gross").textContent = fmtBps(tr.avg_gross_bps);
 
       const syms = d.symbols || [];
+      // Render Mode A Funding Carry Portfolio & Scanner
+      const cPos = carry.active_positions || [];
+      const cTop = (carry.top_candidates || []).slice(0, 8);
+      const cMax = carry.max_active_positions || ccfg.max_active_positions || 4;
+      $("c-active").textContent = `${cPos.length} / ${cMax}`;
+      $("c-notional").textContent = `$${Number(carry.portfolio_notional_usd || 0).toFixed(0)}`;
+      const cApr = Number(carry.weighted_live_apr_pct || 0);
+      $("c-apr").textContent = `${cApr >= 0 ? "+" : ""}${cApr.toFixed(1)}%`;
+      $("c-apr").className = "val " + clsSign(cApr);
+      const cDay = Number(carry.est_daily_usd || 0);
+      $("c-daily").textContent = `${cDay >= 0 ? "+" : "-"}$${Math.abs(cDay).toFixed(2)}/d`;
+      $("c-daily").className = "val " + clsSign(cDay);
+      const cAcc = Number(carry.total_est_accrued_usd || 0);
+      $("c-accrued").textContent = `${cAcc >= 0 ? "+" : "-"}$${Math.abs(cAcc).toFixed(3)}`;
+      $("c-accrued").className = "val " + clsSign(cAcc);
+      $("carry-meta").textContent = carry.updated_ts_us
+        ? `每 ${carry.rebalance_interval_sec || 300}s 轮询 · 更新于 ${fmtCst(carry.updated_ts_us / 1e6)}`
+        : "等待首轮扫描…";
+      if (ccfg.min_entry_apr_pct != null) {
+        $("carry-rules").textContent = `门槛: 实时≥${ccfg.min_entry_apr_pct}% · 历史≥${ccfg.min_hist_apr_pct}% · 单笔 $${ccfg.position_notional_usd || 180}/腿`;
+      }
+      if (cPos.length > 0) {
+        const nowUs = (d.server_ts || Date.now() / 1000) * 1e6;
+        $("carry-pos-tbody").innerHTML = cPos.map((p) => {
+          const heldH = Math.max(0, (nowUs - (p.opened_ts_us || nowUs)) / 3.6e9);
+          const dailyP = (p.notional_usd || 0) * ((p.last_live_apr_pct || 0) / 100) / 365;
+          return `<tr>
+            <td><b>${esc(p.symbol)}</b></td>
+            <td><span class="neg">SHORT</span> ${esc(p.short_venue)} → <span class="pos">LONG</span> ${esc(p.long_venue)}</td>
+            <td class="r">$${Number(p.notional_usd || 0).toFixed(1)}</td>
+            <td class="r ${clsSign(p.last_live_apr_pct)}">${p.last_live_apr_pct >= 0 ? "+" : ""}${Number(p.last_live_apr_pct || 0).toFixed(1)}%</td>
+            <td class="r">${Number(p.last_hist24_apr_pct || 0).toFixed(1)}% / ${Number(p.last_hist72_apr_pct || 0).toFixed(1)}%</td>
+            <td class="r ${clsSign(p.entry_basis_bps)}">${fmtBps(p.entry_basis_bps)}</td>
+            <td class="r">${heldH.toFixed(1)}h</td>
+            <td class="r ${clsSign(dailyP)}">${dailyP >= 0 ? "+" : "-"}$${Math.abs(dailyP).toFixed(2)}/d</td>
+            <td class="r ${clsSign(p.est_cum_funding_usd)}">${p.est_cum_funding_usd >= 0 ? "+" : "-"}$${Math.abs(p.est_cum_funding_usd || 0).toFixed(3)}</td>
+          </tr>`;
+        }).join("");
+      } else {
+        $("carry-pos-tbody").innerHTML = '<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:14px;font-family:var(--sans)">当前暂无活跃费率套利持仓（扫描器持续监控中）</td></tr>';
+      }
+      if (cTop.length > 0) {
+        $("carry-scan-tbody").innerHTML = cTop.map((q) => {
+          const pb = q.payback_hours > 500 ? ">500h" : `${Number(q.payback_hours).toFixed(1)}h`;
+          const stBadge = q.eligible
+            ? '<span class="badge reg">可建仓</span>'
+            : `<span class="badge cls">${esc(q.reason || "skip")}</span>`;
+          return `<tr>
+            <td><b>${esc(q.symbol)}</b></td>
+            <td>${esc(q.short_venue)} → ${esc(q.long_venue)}</td>
+            <td class="r ${clsSign(q.live_apr_pct)}">${q.live_apr_pct >= 0 ? "+" : ""}${Number(q.live_apr_pct).toFixed(1)}%</td>
+            <td class="r ${clsSign(q.hist_apr_pct)}">${q.hist_apr_pct >= 0 ? "+" : ""}${Number(q.hist_apr_pct).toFixed(1)}%</td>
+            <td class="r ${clsSign(q.entry_basis_bps)}">${fmtBps(q.entry_basis_bps)}</td>
+            <td class="r">${Number(q.roundtrip_fee_bps || 0).toFixed(1)} bp</td>
+            <td class="r">${pb}</td>
+            <td class="r ${clsSign(q.score_apr_pct)}">${q.score_apr_pct >= 0 ? "+" : ""}${Number(q.score_apr_pct).toFixed(1)}%</td>
+            <td>${stBadge}</td>
+          </tr>`;
+        }).join("");
+      }
+
       $("sym-count").textContent = `${syms.length} 个活跃标的`;
       $("sym-tbody").innerHTML = syms.map((s) => {
         const p = s.position || {};
@@ -751,7 +888,7 @@
 
       const logs = d.logs_tail || [];
       $("logs-box").innerHTML = logs.map((ln) => {
-        const cls = ln.includes("ERROR") ? "l-err" : (ln.includes("WARN") ? "l-warn" : (ln.includes("[FILL]") || ln.includes("[HEDGE-DONE]") ? "l-fill" : ""));
+        const cls = ln.includes("ERROR") ? "l-err" : (ln.includes("WARN") ? "l-warn" : (ln.includes("[FILL]") || ln.includes("[HEDGE-DONE]") || ln.includes("[CARRY-OPEN-OK]") || ln.includes("[CARRY-CLOSE-OK]") ? "l-fill" : ""));
         return `<div class="${cls}">${esc(ln)}</div>`;
       }).join("") || "暂无日志";
       $("last-refresh").textContent = `已更新 ${fmtCst(d.server_ts)} · 每 3s 自动刷新`;

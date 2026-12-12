@@ -77,10 +77,11 @@ impl RiskManager {
         self.position(VenueId::Arcus, symbol) + self.position(VenueId::EntropyIo, symbol)
     }
 
-    /// Net unhedged base delta across all 3 trading venues for a symbol.
+    /// Net unhedged base delta across all 4 trading venues for a symbol.
     pub fn net_delta(&self, symbol: &str) -> f64 {
         self.position(VenueId::Arcus, symbol)
             + self.position(VenueId::EntropyIo, symbol)
+            + self.position(VenueId::HlMain, symbol)
             + self.position(VenueId::LighterRh, symbol)
     }
 
@@ -107,7 +108,13 @@ impl RiskManager {
         acct.free_collateral_usd = snap.free_collateral_usd;
         acct.margin_used_usd = snap.margin_used_usd;
         acct.last_sync_us = snap.ts_us;
-        if acct.start_equity_usd.is_none() && snap.equity_usd > 0.0 {
+        // Note: on HL Unified Accounts, `HlMain` starts at $0.00 before its first position
+        // because all idle USDC lives in Spot (counted under `EntropyIo`). Setting `start_equity_usd`
+        // to `Some(0.0)` on first sync guarantees that shifting $40 margin from Spot (`EntropyIo` -$40)
+        // into `HlMain` (+$40) keeps `total_pnl_delta_usd()` strictly $0.00!
+        if acct.start_equity_usd.is_none()
+            && (snap.equity_usd > 0.0 || venue == VenueId::HlMain)
+        {
             acct.start_equity_usd = Some(snap.equity_usd);
         }
 
@@ -183,6 +190,92 @@ impl RiskManager {
         }
     }
 
+    /// Effective free margin ratio for a venue, unifying `HlMain` + `EntropyIo` collateral.
+    pub fn effective_free_margin_ratio(&self, venue: VenueId) -> Option<f64> {
+        if matches!(venue, VenueId::HlMain | VenueId::EntropyIo) {
+            let hl_m = self.accounts.get(&VenueId::HlMain);
+            let hl_i = self.accounts.get(&VenueId::EntropyIo);
+            if hl_m.is_none() && hl_i.is_none() {
+                return None;
+            }
+            let total_eq = hl_m.map(|a| a.equity_usd).unwrap_or(0.0)
+                + hl_i.map(|a| a.equity_usd).unwrap_or(0.0);
+            let free = hl_m
+                .map(|a| a.free_collateral_usd)
+                .unwrap_or(0.0)
+                .max(hl_i.map(|a| a.free_collateral_usd).unwrap_or(0.0));
+            if total_eq <= 1e-6 {
+                return Some(0.0);
+            }
+            return Some((free / total_eq).clamp(0.0, 1.0));
+        }
+        self.accounts.get(&venue).and_then(|a| {
+            if a.equity_usd > 1e-6 {
+                Some(a.free_margin_ratio())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Effective available free collateral (USD) for a venue, unifying `HlMain` + `EntropyIo`.
+    pub fn effective_free_collateral(&self, venue: VenueId) -> Option<f64> {
+        if matches!(venue, VenueId::HlMain | VenueId::EntropyIo) {
+            let hl_m = self.accounts.get(&VenueId::HlMain);
+            let hl_i = self.accounts.get(&VenueId::EntropyIo);
+            if hl_m.is_none() && hl_i.is_none() {
+                return None;
+            }
+            return Some(
+                hl_m.map(|a| a.free_collateral_usd)
+                    .unwrap_or(0.0)
+                    .max(hl_i.map(|a| a.free_collateral_usd).unwrap_or(0.0)),
+            );
+        }
+        self.accounts.get(&venue).map(|a| a.free_collateral_usd)
+    }
+
+    /// Pre-trade gate for Mode A Funding Carry: verifies breakers, free margin ratio, and collateral headroom.
+    pub fn can_open_carry(
+        &self,
+        short_venue: VenueId,
+        long_venue: VenueId,
+        symbol: &str,
+        notional_usd: f64,
+        lrh_rpm_ok: bool,
+    ) -> Result<(), &'static str> {
+        if self.global_halted {
+            return Err("global_halted");
+        }
+        if self.is_ignored(symbol) {
+            return Err("ignored_symbol");
+        }
+        if self.is_symbol_paused(symbol) {
+            return Err("symbol_paused");
+        }
+        if self.is_venue_circuit_open(short_venue) || self.is_venue_circuit_open(long_venue) {
+            return Err("venue_circuit_open");
+        }
+        if (short_venue == VenueId::LighterRh || long_venue == VenueId::LighterRh) && !lrh_rpm_ok {
+            return Err("lighter_rate_limit_reserve");
+        }
+        // Require free margin ratio >= min_free_margin_ratio AND >= notional / 2.5 free collateral per leg
+        let req_free = (notional_usd / 2.5).max(35.0);
+        for v in [short_venue, long_venue] {
+            if let Some(ratio) = self.effective_free_margin_ratio(v) {
+                if ratio < self.cfg.min_free_margin_ratio {
+                    return Err("low_free_margin");
+                }
+            }
+            if let Some(free) = self.effective_free_collateral(v) {
+                if free < req_free {
+                    return Err("low_free_collateral");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Pre-trade gate: can we post an OPENING maker quote on `maker_venue` hedged by `hedge_venue`?
     #[allow(clippy::too_many_arguments)]
     pub fn can_open_maker(
@@ -218,10 +311,10 @@ impl RiskManager {
         {
             return Err("negative_markout_breaker");
         }
-        // Check free margin ratio on both legs (if snapshots have loaded)
+        // Check free margin ratio on both legs (unifying HlMain + EntropyIo collateral!)
         for v in [maker_venue, hedge_venue] {
-            if let Some(a) = self.accounts.get(&v) {
-                if a.equity_usd > 0.0 && a.free_margin_ratio() < self.cfg.min_free_margin_ratio {
+            if let Some(ratio) = self.effective_free_margin_ratio(v) {
+                if ratio < self.cfg.min_free_margin_ratio {
                     return Err("low_free_margin");
                 }
             }
@@ -326,5 +419,70 @@ mod tests {
         assert!(!rm.record_hedge_result("MU", false));
         assert!(rm.record_hedge_result("MU", false));
         assert!(rm.is_symbol_paused("MU"));
+    }
+
+    #[test]
+    fn test_hl_unified_equity_invariance_and_carry_risk() {
+        let cfg = toml::from_str::<RiskConfig>("min_free_margin_ratio = 0.28").unwrap();
+        let mut rm = RiskManager::new(cfg, vec!["NEAR".into()]);
+        let tracked = vec!["XMR".to_string()];
+
+        // Initial boot: EntropyIo holds unified spot ($765), HlMain starts at $0 equity but sees $765 free
+        let snap_io_0 = AccountSnapshot {
+            venue: Some(VenueId::EntropyIo),
+            equity_usd: 765.0,
+            free_collateral_usd: 765.0,
+            margin_used_usd: 0.0,
+            positions: vec![],
+            ts_us: now_us(),
+        };
+        let snap_hl_0 = AccountSnapshot {
+            venue: Some(VenueId::HlMain),
+            equity_usd: 0.0,
+            free_collateral_usd: 765.0,
+            margin_used_usd: 0.0,
+            positions: vec![],
+            ts_us: now_us(),
+        };
+        let snap_lrh_0 = AccountSnapshot {
+            venue: Some(VenueId::LighterRh),
+            equity_usd: 420.0,
+            free_collateral_usd: 400.0,
+            margin_used_usd: 20.0,
+            positions: vec![],
+            ts_us: now_us(),
+        };
+        rm.adopt_snapshot(&snap_io_0, 5, &tracked);
+        rm.adopt_snapshot(&snap_hl_0, 5, &tracked);
+        rm.adopt_snapshot(&snap_lrh_0, 5, &tracked);
+        assert!((rm.total_equity_usd() - 1185.0).abs() < 1e-6);
+        assert!(rm.total_pnl_delta_usd().abs() < 1e-6);
+        // HlMain with $0 local equity MUST still pass can_open_carry using unified $765 free pool!
+        assert!(rm
+            .can_open_carry(VenueId::HlMain, VenueId::LighterRh, "XMR", 180.0, true)
+            .is_ok());
+
+        // After opening a $180 XMR carry (5x -> $36 margin shifts from Spot to HlMain):
+        // EntropyIo equity drops $765 -> $729, HlMain rises $0 -> $36 => total & PnL delta strictly invariant!
+        let snap_io_1 = AccountSnapshot {
+            equity_usd: 729.0,
+            free_collateral_usd: 729.0,
+            ..snap_io_0
+        };
+        let snap_hl_1 = AccountSnapshot {
+            equity_usd: 36.0,
+            free_collateral_usd: 729.0,
+            margin_used_usd: 36.0,
+            ..snap_hl_0
+        };
+        rm.adopt_snapshot(&snap_io_1, 5, &tracked);
+        rm.adopt_snapshot(&snap_hl_1, 5, &tracked);
+        assert!((rm.total_equity_usd() - 1185.0).abs() < 1e-6);
+        assert!(rm.total_pnl_delta_usd().abs() < 1e-6);
+
+        // Net delta includes HlMain
+        rm.apply_fill(VenueId::HlMain, "XMR", Side::Sell, 0.5);
+        rm.apply_fill(VenueId::LighterRh, "XMR", Side::Buy, 0.5);
+        assert!(rm.net_delta("XMR").abs() < 1e-9);
     }
 }

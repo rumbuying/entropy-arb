@@ -1,12 +1,14 @@
 # perp-arb-rs
 
-Lean, single-process, event-driven Rust multi-perp **Maker-Taker arbitrage engine** with a zero-dependency read-only web monitoring dashboard.
-
-Built for low-latency Tokyo deployment across **Arcus**, **Lighter-RH**, **Entropy (`hl:io`)**, and read-only **Binance USD-M Futures** (`bookTicker` price-discovery leader).
+Lean, single-process, event-driven Rust multi-perp **Dual-Mode arbitrage engine** with a zero-dependency read-only web monitoring dashboard:
+- **Mode A (Primary · 24/7)**: Cross-Venue **Funding-Rate + Basis Carry Allocator** (`FundingCarryEngine`) across **Hyperliquid Main (`hl-main`)**, **Lighter-RH** (upgraded `v1.0.16` `int64` `market_id >= 4095`), and **Arcus**, capturing persistent 24h/72h annualized funding spreads (`>= 20%` live / `>= 15%` hist APR) with fee-payback & basis guards.
+- **Mode B (Weekday Booster · Mon–Fri `09:30–15:50 ET`)**: Low-latency **20 ms USDC–USDC US Equity Sniper** (`Arcus 0.00 bp Maker → Entropy hl:io 0.90 bp Taker`) across the 5 deepest overlapping equities (`NVDA`, `AAPL`, `GOOGL`, `SNDK`, `MU`), strictly disjoint from Mode A symbols with a 10-minute pre-close MOC auction guard (`15:50–16:00 ET` reduce-only).
 
 ## Highlights
 
-- **Single-process Rust (`~30 MB` RAM, `< 0.5 ms` `fill_to_send`)**: Replaces multi-process polling loops with shared WebSocket feeds, fixed-point `BTreeMap` orderbooks, and non-blocking Tokio execution.
+- **Single-process Rust (`~22 MB` RAM, `< 0.5 ms` `fill_to_send`)**: Replaces multi-process polling loops with shared WebSocket feeds, fixed-point `BTreeMap` orderbooks, and non-blocking Tokio execution.
+- **24/7 Funding-Rate + Basis Carry Allocator (`carry.rs`)**: Polls live + 24h/72h historical funding across `HL Main`, `Lighter-RH`, `Arcus`, and `Entropy hl:io`, filters fleeting spikes, enforces top-3 L2 depth & payback horizon (`<= 48h`), executes non-Lighter leg first with atomic rollback, persists portfolio & scanner state to `logs/carry_state.json`, and supports exact **Hyperliquid Unified Account** equity invariance (`MAIN.accountValue + IO.accountValue + (SPOT.total - SPOT.hold)`).
+- **Lighter `v1.0.16` 64-bit `MarketIndex` FFI**: Supports extended `market_id >= 4095` (`XMR`, `AAVE`, `WLD`, `SNDK`, `BNB`, `DOGE`, `LINK`, `UNI`, `ENA`, `ZRO`) on 0-fee Lighter-RH.
 - **USDG/USDC FX Stripping**: Tracks cross-sectional implied `USDC/USDG` basis (`UsdgBasisTracker`) and evaluates opening profitability against USDC-equivalent hedge BBO so static USDG peg discounts never generate phantom opening edge.
 - **Persistent `Entry-Basis` Unwind Iron Floor**: Persists weighted-average entry basis per `(maker_venue, symbol)` to `logs/entry_basis.json` and strictly enforces `exit_basis >= entry_basis + rt_fees + min_roundtrip_profit_bps` on reducing legs (with dust-free full-position clean close).
 - **Multi-Layer Toxic-Flow Defense**:
@@ -22,11 +24,11 @@ Built for low-latency Tokyo deployment across **Arcus**, **Lighter-RH**, **Entro
 perp-arb-rs/
 ├── Cargo.toml                 # Workspace definition (LTO=thin, codegen-units=1)
 ├── .cargo/config.toml         # Build parallelism cap (jobs=2 for small VPS)
-├── bin/arb-bot/               # CLI entrypoint (--shadow | --probe | --live)
+├── bin/arb-bot/               # CLI entrypoint (--shadow | --probe | --live | --flatten-legacy)
 ├── crates/
-│   ├── arb-core/              # Types, config, fixed-point BTreeMap OrderBook, US equity session
-│   ├── arb-venues/            # ExchangeAdapter trait + Arcus, Lighter-RH (C FFI), Hyperliquid/Entropy, Binance-F
-│   ├── arb-engine/            # Pricing (USDG FX + Entry-Basis), OMS (CAS), Risk, Event-driven ArbEngine
+│   ├── arb-core/              # Types, config, fixed-point BTreeMap OrderBook, US equity session (15:50 ET MOC guard)
+│   ├── arb-venues/            # ExchangeAdapter trait + Arcus, Lighter-RH (v1.0.16 C FFI), Hyperliquid/Entropy, Binance-F
+│   ├── arb-engine/            # Mode A FundingCarryEngine, Mode B Pricing (USDG FX + Entry-Basis), OMS (CAS), Risk, ArbEngine
 │   └── arb-telemetry/         # Async JSONL writers (trades/equity/markouts), Prometheus /metrics, /health
 ├── config/strategy.toml       # Active strategy, risk, session, and symbol configuration
 ├── dashboard/                 # Read-only web monitor (server.py + index.html)
@@ -52,7 +54,7 @@ perp-arb-rs/
 ## Build & Test
 
 ```bash
-# Run full unit test suite (29 offline tests across all crates)
+# Run full unit test suite (34 offline tests across all crates)
 cargo test --offline --workspace
 
 # Build optimized release binary
@@ -68,8 +70,11 @@ cargo build --offline --release --bin arb-bot
 # 2. Small live connectivity probe
 ./target/release/arb-bot --probe --config config/strategy.toml --env-file ../.env
 
-# 3. Live trading (24h run)
-./target/release/arb-bot --live --duration-sec 86400 --config config/strategy.toml --env-file ../.env
+# 3. Live Dual-Mode trading (24/7 Carry + Mon-Fri US Regular Sniper)
+./target/release/arb-bot --live --config config/strategy.toml --env-file ../.env
+
+# 4. Clean reduce-only legacy position flattener (respects ignored_symbols)
+./target/release/arb-bot --flatten-legacy --config config/strategy.toml --env-file ../.env
 ```
 
 ### systemd Services & Web Dashboard

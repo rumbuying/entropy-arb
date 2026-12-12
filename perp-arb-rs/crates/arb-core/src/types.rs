@@ -318,8 +318,8 @@ pub struct AccountSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UsEquitySession {
-    Regular,  // Mon-Fri 09:30 - 16:00 ET
-    Extended, // Mon-Fri 04:00 - 09:30 & 16:00 - 20:00 ET
+    Regular,  // Mon-Fri 09:30 - 15:50 ET (10-min pre-close MOC auction guard)
+    Extended, // Mon-Fri 04:00 - 09:30 & 15:50 - 20:00 ET
     Closed,   // Overnight 20:00 - 04:00 ET or Weekend
 }
 
@@ -331,9 +331,9 @@ impl UsEquitySession {
             _ => {}
         }
         let mins = et.hour() * 60 + et.minute();
-        if (9 * 60 + 30..16 * 60).contains(&mins) {
+        if (9 * 60 + 30..15 * 60 + 50).contains(&mins) {
             UsEquitySession::Regular
-        } else if (4 * 60..9 * 60 + 30).contains(&mins) || (16 * 60..20 * 60).contains(&mins) {
+        } else if (4 * 60..9 * 60 + 30).contains(&mins) || (15 * 60 + 50..20 * 60).contains(&mins) {
             UsEquitySession::Extended
         } else {
             UsEquitySession::Closed
@@ -389,10 +389,12 @@ mod tests {
     fn test_us_equity_session() {
         // 2026-12-10 is Thursday (EST = UTC-5)
         let reg = Utc.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap(); // 10:00 ET
+        let moc = Utc.with_ymd_and_hms(2026, 12, 10, 20, 55, 0).unwrap(); // 15:55 ET (MOC guard)
         let ext = Utc.with_ymd_and_hms(2026, 12, 10, 13, 0, 0).unwrap(); // 08:00 ET
         let cls = Utc.with_ymd_and_hms(2026, 12, 10, 4, 0, 0).unwrap();  // 23:00 ET prev day
         let sat = Utc.with_ymd_and_hms(2026, 12, 12, 15, 0, 0).unwrap(); // Saturday
         assert_eq!(UsEquitySession::at(reg), UsEquitySession::Regular);
+        assert_eq!(UsEquitySession::at(moc), UsEquitySession::Extended);
         assert_eq!(UsEquitySession::at(ext), UsEquitySession::Extended);
         assert_eq!(UsEquitySession::at(cls), UsEquitySession::Closed);
         assert_eq!(UsEquitySession::at(sat), UsEquitySession::Closed);

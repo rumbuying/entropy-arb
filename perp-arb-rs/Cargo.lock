@@ -124,6 +124,7 @@ dependencies = [
  "chrono-tz",
  "futures-util",
  "parking_lot",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",

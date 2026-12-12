@@ -190,9 +190,9 @@ impl LighterRhAdapter {
             });
             if let Some(ob) = found {
                 let mid = ob["market_id"].as_i64().unwrap_or(-1);
-                if mid > 255 {
+                if mid < 0 || mid == 255 {
                     warn!(
-                        "[lighter-rh] skipping {} (market_id={} > 255 unsupported by current signer .so)",
+                        "[lighter-rh] skipping {} (invalid/nil market_id={})",
                         sym, mid
                     );
                     continue;
@@ -979,9 +979,9 @@ impl ExchangeAdapter for LighterRhAdapter {
                 .specs
                 .read()
                 .get(&(VenueId::LighterRh, s.to_string()))
-                .map(|sp| sp.market_id as i32)
-                .unwrap_or(-1),
-            None => -1,
+                .map(|sp| sp.market_id)
+                .unwrap_or(255),
+            None => 255,
         };
         let nonce = self.alloc_nonce().await.map_err(|e| e.to_string())?;
         let signed = signer
@@ -1089,7 +1089,7 @@ impl ExchangeAdapter for LighterRhAdapter {
                 let nonce = self.nonce.load(Ordering::SeqCst);
                 let signed = match signer
                     .sign_create_order(SignOrderParams {
-                        market_index: spec.market_id as i32,
+                        market_index: spec.market_id,
                         client_order_index: coi,
                         base_amount,
                         price: price_int,

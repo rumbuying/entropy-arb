@@ -39,6 +39,10 @@ struct Cli {
     #[arg(long)]
     live: bool,
 
+    /// Cleanly flatten all open positions across Arcus / Entropy / HL-Main / Lighter-RH (respecting ignored_symbols)
+    #[arg(long)]
+    flatten_legacy: bool,
+
     /// Optional auto-stop duration in seconds (for timed shadow or Stage-B validation runs)
     #[arg(long)]
     duration_sec: Option<u64>,
@@ -74,10 +78,11 @@ async fn main() -> Result<()> {
     init_logging();
     load_env(&cli.env_file);
 
-    let mode_count = (cli.shadow as u8) + (cli.probe as u8) + (cli.live as u8);
+    let mode_count =
+        (cli.shadow as u8) + (cli.probe as u8) + (cli.live as u8) + (cli.flatten_legacy as u8);
     if mode_count != 1 {
         return Err(anyhow!(
-            "specify exactly one mode: --shadow, --probe, or --live"
+            "specify exactly one mode: --shadow, --probe, --live, or --flatten-legacy"
         ));
     }
 
@@ -154,50 +159,23 @@ async fn main() -> Result<()> {
         None
     };
 
-    // Instantiate adapters
-    let arcus = Arc::new(ArcusAdapter::new(
-        arcus_signer,
-        Arc::clone(&books),
-        Arc::clone(&specs),
-    ));
-    let lighter = Arc::new(LighterRhAdapter::new(
-        lighter_signer,
-        Arc::clone(&books),
-        Arc::clone(&specs),
-        cfg.risk.lighter_rpm_hard,
-        cfg.risk.lighter_rpm_hedge_reserve,
-    ));
-    let entropy = Arc::new(HyperliquidAdapter::new(
-        VenueId::EntropyIo,
-        "io".into(),
-        hl_signer.clone(),
-        Arc::clone(&books),
-        Arc::clone(&specs),
-    ));
-    let hl_main = Arc::new(HyperliquidAdapter::new(
-        VenueId::HlMain,
-        "".into(),
-        None, // Read-only 5.8ms Leader signal feed!
-        Arc::clone(&books),
-        Arc::clone(&specs),
-    ));
-    let binance_f = Arc::new(BinanceFuturesLeader::new(
-        Arc::clone(&books),
-        Arc::clone(&specs),
-    ));
-
-    // Partition symbols by venue role
-    let mut arc_syms = Vec::new();
-    let mut lrh_syms = Vec::new();
-    let mut ent_syms = Vec::new();
-    let mut hl_leader_syms = Vec::new();
-    let mut bf_leader_syms = Vec::new();
+    // Partition symbols by venue role (Mode B Maker-Taker + Mode A Funding Carry)
+    let mut arc_syms: Vec<(String, Option<String>)> = Vec::new();
+    let mut lrh_syms: Vec<(String, Option<String>)> = Vec::new();
+    let mut ent_syms: Vec<(String, Option<String>)> = Vec::new();
+    let mut hl_main_syms: Vec<(String, Option<String>)> = Vec::new();
+    let mut bf_leader_syms: Vec<(String, Option<String>)> = Vec::new();
     let ignored: std::collections::HashSet<String> = cfg
         .general
         .ignored_symbols
         .iter()
         .map(|s| s.to_uppercase())
         .collect();
+    let push_uniq = |list: &mut Vec<(String, Option<String>)>, sym: &str, ov: Option<String>| {
+        if !list.iter().any(|(s, _)| s == sym) {
+            list.push((sym.to_string(), ov));
+        }
+    };
 
     for sc in &cfg.symbols {
         if !sc.enabled || ignored.contains(&sc.symbol.to_uppercase()) {
@@ -216,19 +194,123 @@ async fn main() -> Result<()> {
         let uses_bf = sc.leader_venue == Some(VenueId::BinanceF);
 
         if uses_arc {
-            arc_syms.push((sc.symbol.clone(), sc.arcus_symbol.clone()));
+            push_uniq(&mut arc_syms, &sc.symbol, sc.arcus_symbol.clone());
         }
         if uses_lrh {
-            lrh_syms.push((sc.symbol.clone(), sc.lighter_symbol.clone()));
+            push_uniq(&mut lrh_syms, &sc.symbol, sc.lighter_symbol.clone());
         }
         if uses_ent {
-            ent_syms.push((sc.symbol.clone(), sc.entropy_symbol.clone()));
+            push_uniq(&mut ent_syms, &sc.symbol, sc.entropy_symbol.clone());
         }
         if uses_hlm {
-            hl_leader_syms.push((sc.symbol.clone(), None));
+            push_uniq(&mut hl_main_syms, &sc.symbol, None);
         }
         if uses_bf {
-            bf_leader_syms.push((sc.symbol.clone(), None));
+            push_uniq(&mut bf_leader_syms, &sc.symbol, None);
+        }
+    }
+
+    let mut carry_uses_hl_main = false;
+    if cfg.carry.enabled {
+        for cc in &cfg.carry.candidates {
+            if ignored.contains(&cc.symbol.to_uppercase()) {
+                continue;
+            }
+            for &v in &cc.venues {
+                match v {
+                    VenueId::Arcus => push_uniq(&mut arc_syms, &cc.symbol, cc.arcus_symbol.clone()),
+                    VenueId::LighterRh => push_uniq(&mut lrh_syms, &cc.symbol, cc.lighter_symbol.clone()),
+                    VenueId::EntropyIo => push_uniq(&mut ent_syms, &cc.symbol, cc.entropy_symbol.clone()),
+                    VenueId::HlMain => {
+                        carry_uses_hl_main = true;
+                        push_uniq(&mut hl_main_syms, &cc.symbol, None);
+                    }
+                    VenueId::BinanceF => {}
+                }
+            }
+        }
+    }
+
+    // Instantiate adapters (unify HL spot equity strictly once across EntropyIo + HlMain!)
+    let arcus = Arc::new(ArcusAdapter::new(
+        arcus_signer,
+        Arc::clone(&books),
+        Arc::clone(&specs),
+    ));
+    let lighter = Arc::new(LighterRhAdapter::new(
+        lighter_signer,
+        Arc::clone(&books),
+        Arc::clone(&specs),
+        cfg.risk.lighter_rpm_hard,
+        cfg.risk.lighter_rpm_hedge_reserve,
+    ));
+    let has_entropy = !ent_syms.is_empty();
+    let entropy = Arc::new(
+        HyperliquidAdapter::new(
+            VenueId::EntropyIo,
+            "io".into(),
+            hl_signer.clone(),
+            Arc::clone(&books),
+            Arc::clone(&specs),
+        )
+        .with_spot_in_equity(true),
+    );
+    let hl_main = Arc::new(
+        HyperliquidAdapter::new(
+            VenueId::HlMain,
+            "".into(),
+            if carry_uses_hl_main || cli.flatten_legacy {
+                hl_signer.clone()
+            } else {
+                None
+            },
+            Arc::clone(&books),
+            Arc::clone(&specs),
+        )
+        // If EntropyIo is also active on the same HL unified account, ONLY EntropyIo includes
+        // (spot.total - spot.hold) in `equity_usd`, eliminating all double-counting!
+        .with_spot_in_equity(!has_entropy && !cli.flatten_legacy),
+    );
+    let binance_f = Arc::new(BinanceFuturesLeader::new(
+        Arc::clone(&books),
+        Arc::clone(&specs),
+    ));
+
+    // When --flatten-legacy is set, dynamically discover ALL open positions across venues (skipping ignored_symbols!)
+    if cli.flatten_legacy {
+        let (sa, sl, se, sh) = tokio::join!(
+            arcus.fetch_account_snapshot(),
+            lighter.fetch_account_snapshot(),
+            entropy.fetch_account_snapshot(),
+            hl_main.fetch_account_snapshot(),
+        );
+        if let Ok(s) = sa {
+            for p in s.positions {
+                if p.size.abs() > 1e-12 && !ignored.contains(&p.symbol.to_uppercase()) {
+                    push_uniq(&mut arc_syms, &p.symbol, None);
+                }
+            }
+        }
+        if let Ok(s) = sl {
+            for p in s.positions {
+                if p.size.abs() > 1e-12 && !ignored.contains(&p.symbol.to_uppercase()) {
+                    push_uniq(&mut lrh_syms, &p.symbol, None);
+                }
+            }
+        }
+        if let Ok(s) = se {
+            for p in s.positions {
+                if p.size.abs() > 1e-12 && !ignored.contains(&p.symbol.to_uppercase()) {
+                    push_uniq(&mut ent_syms, &p.symbol, None);
+                }
+            }
+        }
+        if let Ok(s) = sh {
+            for p in s.positions {
+                if p.size.abs() > 1e-12 && !ignored.contains(&p.symbol.to_uppercase()) {
+                    push_uniq(&mut hl_main_syms, &p.symbol, None);
+                }
+            }
         }
     }
 
@@ -237,7 +319,7 @@ async fn main() -> Result<()> {
         arcus.load_markets(&arc_syms),
         lighter.load_markets(&lrh_syms),
         entropy.load_markets(&ent_syms),
-        hl_main.load_markets(&hl_leader_syms),
+        hl_main.load_markets(&hl_main_syms),
         binance_f.load_markets(&bf_leader_syms),
     );
     r_arc?;
@@ -267,8 +349,9 @@ async fn main() -> Result<()> {
     if !ent_syms.is_empty() {
         entropy.spawn_ws(market_tx.clone(), ptx_opt.clone(), shutdown_rx.clone());
     }
-    if !hl_leader_syms.is_empty() {
-        hl_main.spawn_ws(market_tx.clone(), None, shutdown_rx.clone());
+    if !hl_main_syms.is_empty() {
+        let hlm_ptx = if carry_uses_hl_main { ptx_opt.clone() } else { None };
+        hl_main.spawn_ws(market_tx.clone(), hlm_ptx, shutdown_rx.clone());
     }
     if !bf_leader_syms.is_empty() {
         binance_f.spawn_ws(market_tx.clone(), shutdown_rx.clone());
@@ -282,6 +365,14 @@ async fn main() -> Result<()> {
         return res;
     }
 
+    // Mode 1b: Clean legacy position flattener (--flatten-legacy)
+    if cli.flatten_legacy {
+        let res = run_flatten_legacy(&books, &specs, &arcus, &entropy, &hl_main, &lighter, &ignored).await;
+        let _ = shutdown_tx.send(true);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        return res;
+    }
+
     // Mode 2 & 3: --shadow or --live
     let mut adapters: HashMap<VenueId, Arc<dyn ExchangeAdapter>> = HashMap::new();
     adapters.insert(VenueId::Arcus, arcus);
@@ -289,7 +380,7 @@ async fn main() -> Result<()> {
     if !ent_syms.is_empty() {
         adapters.insert(VenueId::EntropyIo, entropy);
     }
-    if !hl_leader_syms.is_empty() {
+    if !hl_main_syms.is_empty() {
         adapters.insert(VenueId::HlMain, hl_main);
     }
     if !bf_leader_syms.is_empty() {
@@ -553,5 +644,172 @@ async fn run_live_probe(
         eq_after,
         eq_after - eq_before
     );
+    Ok(())
+}
+
+/// Cleanly flatten all open positions across Arcus / Entropy / HL-Main / Lighter-RH
+/// using reduce-only IOC orders while strictly respecting `ignored_symbols` (e.g. NEAR).
+async fn run_flatten_legacy(
+    books: &SharedBooks,
+    specs: &SharedSpecs,
+    arcus: &Arc<ArcusAdapter>,
+    entropy: &Arc<HyperliquidAdapter>,
+    hl_main: &Arc<HyperliquidAdapter>,
+    lighter: &Arc<LighterRhAdapter>,
+    ignored: &std::collections::HashSet<String>,
+) -> Result<()> {
+    info!("=== FLATTEN LEGACY POSITIONS (REDUCE-ONLY IOC, IGNORING {:?}) ===", ignored);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    let _ = arcus.cancel_all(None).await;
+
+    let (sa, sl, se, sh) = tokio::join!(
+        arcus.fetch_account_snapshot(),
+        lighter.fetch_account_snapshot(),
+        entropy.fetch_account_snapshot(),
+        hl_main.fetch_account_snapshot(),
+    );
+    let sa = sa?;
+    let sl = sl?;
+    let se = se?;
+    let sh = sh?;
+    let eq_before = sa.equity_usd + sl.equity_usd + se.equity_usd + sh.equity_usd;
+    info!(
+        "[FLATTEN BEFORE] Arcus=${:.4} | Lighter-RH=${:.4} | Entropy/HL=${:.4} (HLMain=${:.4}) | SUM=${:.4}",
+        sa.equity_usd, sl.equity_usd, se.equity_usd, sh.equity_usd, eq_before
+    );
+
+    // Collect per-symbol map of venue -> signed_size
+    let mut by_sym: std::collections::BTreeMap<String, Vec<(VenueId, f64)>> =
+        std::collections::BTreeMap::new();
+    for (vid, snap) in [
+        (VenueId::EntropyIo, &se),
+        (VenueId::HlMain, &sh),
+        (VenueId::Arcus, &sa),
+        (VenueId::LighterRh, &sl),
+    ] {
+        for p in &snap.positions {
+            if p.size.abs() <= 1e-12 || ignored.contains(&p.symbol.to_uppercase()) {
+                continue;
+            }
+            by_sym.entry(p.symbol.clone()).or_default().push((vid, p.size));
+        }
+    }
+
+    let mut last_hl_us = 0i64;
+    let mut last_arc_us = 0i64;
+
+    for (sym, legs) in by_sym {
+        info!("[FLATTEN] processing {} legs={:?}", sym, legs);
+        for (vid, signed_sz) in legs {
+            let Some(spec) = specs.read().get(&(vid, sym.clone())).cloned() else {
+                warn!("[FLATTEN] missing spec for {} {} — skipping", vid, sym);
+                continue;
+            };
+            let Some(bbo) = books
+                .read()
+                .get(&(vid, sym.clone()))
+                .and_then(|b| b.bbo())
+            else {
+                warn!("[FLATTEN] missing book for {} {} — skipping", vid, sym);
+                continue;
+            };
+            let qty = spec.floor_qty(signed_sz.abs());
+            let ntl = qty * bbo.mid;
+            // Skip tiny exchange-sub-minimum dust (< min_base or < $1.50 on Lighter/Arcus)
+            if qty < spec.min_base || ntl < 1.5 {
+                info!(
+                    "[FLATTEN] skip sub-min dust {} {} qty={:.6} (${:.2})",
+                    vid, sym, signed_sz, ntl
+                );
+                continue;
+            }
+            // Space HL & Arcus writes cleanly by 11s so 1-per-10s drip pools never reject!
+            let now = now_us();
+            if matches!(vid, VenueId::EntropyIo | VenueId::HlMain) && last_hl_us > 0 {
+                let wait_ms = (11_000 - (now - last_hl_us) / 1000).max(0) as u64;
+                if wait_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                }
+            }
+            if vid == VenueId::Arcus && last_arc_us > 0 {
+                let wait_ms = (11_000 - (now - last_arc_us) / 1000).max(0) as u64;
+                if wait_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                }
+            }
+
+            let side = if signed_sz > 0.0 { Side::Sell } else { Side::Buy };
+            let slip = 0.008; // 80bp reduce-only IOC cap for deterministic weekend fill
+            let limit_px = match side {
+                Side::Buy => spec.round_price(bbo.ask_px * (1.0 + slip), true),
+                Side::Sell => spec.round_price(bbo.bid_px * (1.0 - slip), false),
+            };
+            let cloid = match vid {
+                VenueId::EntropyIo | VenueId::HlMain => format!("0x{:032x}", now_us() as u64),
+                _ => format!("flat-{}", now_us()),
+            };
+            let req = TakerOrderReq {
+                symbol: sym.clone(),
+                side,
+                qty,
+                limit_px,
+                reduce_only: true,
+                client_order_id: cloid,
+                is_hedge_priority: true,
+            };
+            let out = match vid {
+                VenueId::Arcus => {
+                    last_arc_us = now_us();
+                    arcus.send_taker_ioc(req).await
+                }
+                VenueId::EntropyIo => {
+                    last_hl_us = now_us();
+                    entropy.send_taker_ioc(req).await
+                }
+                VenueId::HlMain => {
+                    last_hl_us = now_us();
+                    hl_main.send_taker_ioc(req).await
+                }
+                VenueId::LighterRh => lighter.send_taker_ioc(req).await,
+                VenueId::BinanceF => continue,
+            };
+            info!(
+                "[FLATTEN-LEG] {} {} {} qty={:.6} (ntl=${:.2}) -> status={:?} filled={:.6} avg={:?} err={:?}",
+                vid, sym, side, qty, ntl, out.status, out.filled_qty, out.avg_px, out.err
+            );
+        }
+    }
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (sa2, sl2, se2, sh2) = tokio::join!(
+        arcus.fetch_account_snapshot(),
+        lighter.fetch_account_snapshot(),
+        entropy.fetch_account_snapshot(),
+        hl_main.fetch_account_snapshot(),
+    );
+    let sa2 = sa2?;
+    let sl2 = sl2?;
+    let se2 = se2?;
+    let sh2 = sh2?;
+    let eq_after = sa2.equity_usd + sl2.equity_usd + se2.equity_usd + sh2.equity_usd;
+    info!(
+        "[FLATTEN AFTER ] Arcus=${:.4} | Lighter-RH=${:.4} | Entropy/HL=${:.4} (HLMain=${:.4}) | SUM=${:.4} (delta=${:+.4})",
+        sa2.equity_usd, sl2.equity_usd, se2.equity_usd, sh2.equity_usd, eq_after, eq_after - eq_before
+    );
+    for (name, snap) in [
+        ("Arcus", &sa2),
+        ("Lighter-RH", &sl2),
+        ("Entropy", &se2),
+        ("HL-Main", &sh2),
+    ] {
+        let rem: Vec<String> = snap
+            .positions
+            .iter()
+            .filter(|p| p.size.abs() > 1e-12 && !ignored.contains(&p.symbol.to_uppercase()))
+            .map(|p| format!("{}:{:+.6}", p.symbol, p.size))
+            .collect();
+        info!("[FLATTEN REM   ] {} => {:?}", name, rem);
+    }
     Ok(())
 }

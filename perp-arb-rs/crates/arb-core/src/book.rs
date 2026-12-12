@@ -134,6 +134,25 @@ impl OrderBook {
         self.best_ask_cache
     }
 
+    /// Aggregate USD notional across the top `levels` bid levels.
+    pub fn top_bid_depth_usd(&self, levels: usize) -> f64 {
+        self.bids
+            .iter()
+            .rev()
+            .take(levels)
+            .map(|(p, q)| p.to_f64() * q.to_f64())
+            .sum()
+    }
+
+    /// Aggregate USD notional across the top `levels` ask levels.
+    pub fn top_ask_depth_usd(&self, levels: usize) -> f64 {
+        self.asks
+            .iter()
+            .take(levels)
+            .map(|(p, q)| p.to_f64() * q.to_f64())
+            .sum()
+    }
+
     #[inline]
     pub fn is_crossed(&self) -> bool {
         match (self.best_bid_cache, self.best_ask_cache) {

@@ -49,6 +49,10 @@ pub struct HyperliquidAdapter {
     private_ready: Arc<AtomicBool>,
     /// Track resting (asset_id, cloid) by symbol for fast cancel_all
     known_cloids: Arc<Mutex<HashMap<String, Vec<(u32, String)>>>>,
+    /// When BOTH `hl-main` and `entropy-io` run on the same HL Unified Account,
+    /// only ONE adapter (`entropy-io`) adds `(spot.total - spot.hold)` to `equity_usd`
+    /// so total equity is 100% invariant with zero double-counting!
+    include_spot_in_equity: bool,
 }
 
 impl HyperliquidAdapter {
@@ -81,7 +85,13 @@ impl HyperliquidAdapter {
             ws_ready: Arc::new(AtomicBool::new(false)),
             private_ready: Arc::new(AtomicBool::new(false)),
             known_cloids: Arc::new(Mutex::new(HashMap::new())),
+            include_spot_in_equity: true,
         }
+    }
+
+    pub fn with_spot_in_equity(mut self, include: bool) -> Self {
+        self.include_spot_in_equity = include;
+        self
     }
 
     async fn post_info(&self, payload: &Value) -> Result<Value> {
@@ -134,6 +144,32 @@ impl HyperliquidAdapter {
             .get("universe")
             .and_then(|v| v.as_array())
             .ok_or_else(|| anyhow!("HL meta missing universe"))?;
+
+        // Check HL cumulative request quota once (read-only /info) before deciding whether to run
+        // boot-time `updateLeverage` writes — never burn the 1/10s drip token when over quota!
+        let allow_boot_leverage = if let Some(signer) = &self.signer {
+            match self
+                .post_info(&json!({"type": "userRateLimit", "user": signer.query_address}))
+                .await
+            {
+                Ok(rl) => {
+                    let used = rl.get("nRequestsUsed").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let cap = rl.get("nRequestsCap").and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
+                    if used >= cap {
+                        info!(
+                            "[{}] quota deficit ({} >= {}) — skipping boot updateLeverage writes",
+                            self.venue, used, cap
+                        );
+                        false
+                    } else {
+                        true
+                    }
+                }
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
 
         let mut loaded = Vec::new();
         for (sym, ov) in symbols {
@@ -200,29 +236,24 @@ impl HyperliquidAdapter {
                     .or_insert_with(OrderBook::new);
                 self.coin_to_sym.write().insert(coin.clone(), sym.clone());
                 self.sym_to_coin.write().insert(sym.clone(), coin.clone());
-                // Enforce safe low leverage on boot so `onlyIsolated` HIP-3 assets never default to
-                // 15x-25x isolated margin (which liquidates on a tiny 3% intraday move!).
-                if self.signer.is_some() {
-                    let target_lev = if only_iso {
-                        3u32.min(max_lev as u32).max(1)
-                    } else {
-                        5u32.min(max_lev as u32).max(1)
-                    };
+                // Enforce safe low leverage on boot ONLY for `onlyIsolated` HIP-3 assets so they never
+                // default to 15x-25x isolated margin (which liquidates on a tiny 3% intraday move!).
+                // Cross-margin HL Main assets share the full unified USDC collateral pool (~0.25x/leg),
+                // so skipping bulk updateLeverage at boot saves 15+ HL cumulative request quota writes!
+                if allow_boot_leverage && only_iso {
+                    let target_lev = 3u32.min(max_lev as u32).max(1);
                     let act = HlUpdateLeverageAction {
                         kind: "updateLeverage",
                         asset: asset_id as u32,
-                        is_cross: !only_iso,
+                        is_cross: false,
                         leverage: target_lev,
                     };
                     match self.send_action(act).await {
                         Ok((body, _)) => {
                             if body.get("status").and_then(|s| s.as_str()) == Some("ok") {
                                 info!(
-                                    "[{}] set safe leverage {} -> {}x ({})",
-                                    self.venue,
-                                    coin,
-                                    target_lev,
-                                    if only_iso { "isolated" } else { "cross" }
+                                    "[{}] set safe leverage {} -> {}x (isolated)",
+                                    self.venue, coin, target_lev
                                 );
                             } else {
                                 debug!("[{}] updateLeverage {} note: {}", self.venue, coin, body);
@@ -1198,9 +1229,12 @@ impl ExchangeAdapter for HyperliquidAdapter {
         let user = &signer.query_address;
 
         // 1. Perp clearinghouse state for this dex (positions + margin used)
-        let ch = self
-            .post_info(&json!({"type": "clearinghouseState", "user": user, "dex": self.dex}))
-            .await?;
+        let ch_payload = if self.dex.is_empty() {
+            json!({"type": "clearinghouseState", "user": user})
+        } else {
+            json!({"type": "clearinghouseState", "user": user, "dex": self.dex})
+        };
+        let ch = self.post_info(&ch_payload).await?;
         let ms = ch.get("marginSummary");
         let ch_eq = ms
             .and_then(|m| m.get("accountValue"))
@@ -1276,12 +1310,17 @@ impl ExchangeAdapter for HyperliquidAdapter {
                         .and_then(|x| x.as_str())
                         .and_then(|s| s.parse::<f64>().ok())
                         .unwrap_or(0.0);
-                    // On HL unified accounts, ALL collateral allocated to `dex="io"` (both open-position
-                    // margin AND resting open-order margin) remains inside `spot.total` as `spot.hold`
-                    // while simultaneously appearing in `ch_eq` (`accountValue`). Deduct full `hold`
-                    // so equity is 100% invariant regardless of open orders or positions!
-                    equity += (tot - hold).max(0.0);
-                    free += (tot - hold).max(0.0);
+                    // On HL unified accounts, ALL collateral allocated to perp sub-accounts (`dex=""`
+                    // AND `dex="io"`) stays inside `spot.total` as `spot.hold` while simultaneously
+                    // appearing in each sub-account's `ch_eq` (`accountValue`).
+                    // Exact invariant: Total HL Equity = MAIN.accountValue + IO.accountValue + (SPOT.total - SPOT.hold).
+                    // Only the primary unified reporter (`include_spot_in_equity = true`) adds `(tot - hold)`
+                    // to `equity`, while BOTH sub-accounts add `(tot - hold)` to `free` collateral!
+                    let free_spot = (tot - hold).max(0.0);
+                    if self.include_spot_in_equity {
+                        equity += free_spot;
+                    }
+                    free += free_spot;
                     break;
                 }
             }
