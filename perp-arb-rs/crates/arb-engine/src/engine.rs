@@ -1374,7 +1374,12 @@ impl ArbEngine {
                     let ts = now_us();
                     match out.status {
                         OrderStatus::Open => {
-                            vbo.lock().remove(&venue);
+                            {
+                                let mut map = vbo.lock();
+                                if map.get(&venue).map(|&(until, _)| ts >= until).unwrap_or(false) {
+                                    map.remove(&venue);
+                                }
+                            }
                             let oid = out.order_id.unwrap_or_else(|| out.client_order_id.clone());
                             // Safety guard: if a hard-pull activated while place was in-flight, cancel immediately!
                             let pulled_now = tst
@@ -1522,10 +1527,10 @@ impl ArbEngine {
                     Side::Sell => (new_px / cur_px - 1.0) * 1e4,
                 };
                 let moving_safer = stale_adverse_bps > 0.0;
-                // Urgent defensive trigger: bypass 1200ms debounce whenever resting quote drifts >= 2.5bp underwater
-                // OR when toxic jump moves target >= 1.5bp safer!
-                let urgent_adverse = stale_adverse_bps >= 2.5
-                    || (is_toxic_urgent && moving_safer && diff_bps >= 1.5);
+                // Urgent defensive trigger: bypass debounce whenever resting quote drifts >= 4.0bp underwater
+                // OR when toxic jump moves target >= 2.0bp safer!
+                let urgent_adverse = stale_adverse_bps >= 4.0
+                    || (is_toxic_urgent && moving_safer && diff_bps >= 2.0);
                 // Conserve modify budget on non-adverse (extra-safe) drifts: require 1.5x requote_bps when moving more aggressive
                 let eff_requote_bps = if moving_safer {
                     self.cfg.maker.requote_bps
@@ -1548,9 +1553,9 @@ impl ArbEngine {
                     .unwrap_or(false);
                 let slot_ok = !in_backoff && adp.try_acquire_maker_slot(true);
                 if !slot_ok {
-                    // CRITICAL SAFETY VALVE: if the resting quote is >= 2.5bp underwater and modify pacer/backoff
+                    // CRITICAL SAFETY VALVE: if the resting quote is >= 4.0bp underwater and modify pacer/backoff
                     // cannot move it immediately, CANCEL it immediately rather than leaving a stale quote exposed!
-                    if stale_adverse_bps >= 2.5 {
+                    if stale_adverse_bps >= 4.0 {
                         self.oms.lock().set(
                             key.clone(),
                             SlotState::PendingCancel {
@@ -1636,7 +1641,10 @@ impl ArbEngine {
                             );
                         }
                     } else if out.status == OrderStatus::Open {
-                        vbo.lock().remove(&venue);
+                        let mut map = vbo.lock();
+                        if map.get(&venue).map(|&(until, _)| ts >= until).unwrap_or(false) {
+                            map.remove(&venue);
+                        }
                     }
                     match out.status {
                         OrderStatus::Open => {

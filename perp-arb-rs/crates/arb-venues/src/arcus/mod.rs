@@ -31,6 +31,29 @@ const ARCUS_ORDER_WINDOW_SEC: u64 = 10;
 const ARCUS_ORDER_MAX_10S: usize = 24;
 const ARCUS_MODIFY_MAX_10S: usize = 18;
 const ARCUS_MIN_SPACING_MS: u64 = 200;
+const ARCUS_DRIP_SPACING_MS: u64 = 10_500;
+const ARCUS_DRIP_DURATION_SEC: u64 = 300;
+
+struct ArcusPacer {
+    window: VecDeque<Instant>,
+    /// Timestamp of the most recently granted write slot (never pruned by the 10s window)
+    last_grant: Option<Instant>,
+    /// Exact server-mandated cooldown from HTTP 429 `retryAfterMs` (+350ms safety cushion)
+    cooldown_until: Option<Instant>,
+    /// When Arcus `account_empty` hits (1 write / 10s pool floor), pace smoothly at 1 write / 10.5s
+    drip_until: Option<Instant>,
+}
+
+impl ArcusPacer {
+    fn new() -> Self {
+        Self {
+            window: VecDeque::with_capacity(64),
+            last_grant: None,
+            cooldown_until: None,
+            drip_until: None,
+        }
+    }
+}
 
 pub struct ArcusSigner {
     pub address: String,
@@ -170,8 +193,8 @@ pub struct ArcusAdapter {
     coi_seq: AtomicU64,
     /// Strictly monotonic request timestamp (ns) preventing 401 "request timestamp already used" under concurrent multi-pair load
     last_ts_ns: AtomicI64,
-    /// Proactive 10-second sliding-window pacer for Arcus place/modify requests
-    order_window: Mutex<VecDeque<Instant>>,
+    /// Proactive 10-second sliding-window & adaptive 10.5s drip pacer for Arcus place/modify requests
+    order_pacer: Mutex<ArcusPacer>,
     /// Whether native `/v1/modifyOrder` works; auto-falls back to cancel+place if 404/405
     modify_supported: Arc<AtomicBool>,
 }
@@ -202,39 +225,85 @@ impl ArcusAdapter {
             taker_waiters: Arc::new(Mutex::new(HashMap::new())),
             coi_seq: AtomicU64::new(1),
             last_ts_ns: AtomicI64::new(0),
-            order_window: Mutex::new(VecDeque::with_capacity(64)),
+            order_pacer: Mutex::new(ArcusPacer::new()),
             modify_supported: Arc::new(AtomicBool::new(true)),
         }
     }
 
+    fn record_rate_limit_at(&self, now: Instant, val: &Value) {
+        let retry_ms = val
+            .get("retryAfterMs")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(10_000)
+            .clamp(500, 30_000) as u64;
+        let is_empty = val
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(|r| r == "account_empty")
+            .unwrap_or(false)
+            || retry_ms >= 5_000;
+        let mut p = self.order_pacer.lock();
+        let next_cd = now + Duration::from_millis(retry_ms + 350);
+        p.cooldown_until = Some(match p.cooldown_until {
+            Some(prev) if prev > next_cd => prev,
+            _ => next_cd,
+        });
+        if is_empty {
+            p.drip_until = Some(now + Duration::from_secs(ARCUS_DRIP_DURATION_SEC));
+            p.window.clear();
+            p.last_grant = None;
+        }
+    }
+
     fn acquire_order_slot_at(&self, now: Instant, is_modify: bool) -> bool {
-        let mut dq = self.order_window.lock();
+        let mut p = self.order_pacer.lock();
+        if let Some(cd) = p.cooldown_until {
+            if now < cd {
+                return false;
+            }
+            p.cooldown_until = None;
+        }
         let win = Duration::from_secs(ARCUS_ORDER_WINDOW_SEC);
-        while let Some(&front) = dq.front() {
+        while let Some(&front) = p.window.front() {
             if now.duration_since(front) >= win {
-                dq.pop_front();
+                p.window.pop_front();
             } else {
                 break;
             }
+        }
+        // In account_empty drip mode, allow at most 1 write per 10.5s globally so zero concurrent bursts hit 429!
+        if let Some(du) = p.drip_until {
+            if now < du {
+                if let Some(last) = p.last_grant {
+                    if now.duration_since(last) < Duration::from_millis(ARCUS_DRIP_SPACING_MS) {
+                        return false;
+                    }
+                }
+                p.window.push_back(now);
+                p.last_grant = Some(now);
+                return true;
+            }
+            p.drip_until = None;
         }
         let cap = if is_modify {
             ARCUS_MODIFY_MAX_10S
         } else {
             ARCUS_ORDER_MAX_10S
         };
-        if dq.len() >= cap {
+        if p.window.len() >= cap {
             return false;
         }
-        // Smooth burst recovery: require >=200ms spacing between consecutive modifies so 42 slots
+        // Smooth burst recovery: require >=200ms spacing between consecutive modifies so slots
         // never fire simultaneously and drain the 10-second window in 50ms!
         if is_modify {
-            if let Some(&last) = dq.back() {
+            if let Some(&last) = p.window.back() {
                 if now.duration_since(last) < Duration::from_millis(ARCUS_MIN_SPACING_MS) {
                     return false;
                 }
             }
         }
-        dq.push_back(now);
+        p.window.push_back(now);
+        p.last_grant = Some(now);
         true
     }
 
@@ -1087,6 +1156,7 @@ impl ArcusAdapter {
         match self.post_signed("/v1/placeOrder", &body, hdrs).await {
             Ok((status_code, val, rtt)) => {
                 if status_code == 429 {
+                    self.record_rate_limit_at(Instant::now(), &val);
                     return SubmitOutcome {
                         status: OrderStatus::Rejected,
                         order_id: None,
@@ -1311,6 +1381,9 @@ impl ExchangeAdapter for ArcusAdapter {
                             warn!("[arcus] /v1/modifyOrder returned HTTP 405 — switching to strict cancel+place fallback");
                             self.modify_supported.store(false, Ordering::SeqCst);
                         } else if st == 429 || val_low.contains("post_only") || val_low.contains("would_cross") || val_low.contains("would cross") {
+                            if st == 429 {
+                                self.record_rate_limit_at(Instant::now(), &val);
+                            }
                             return SubmitOutcome {
                                 status: OrderStatus::Unknown,
                                 order_id: Some(req.order_id),
@@ -2128,5 +2201,27 @@ mod tests {
         assert!(!adp.acquire_order_slot_at(t_full, false), "total 10s cap reached");
         // After 10s window expires past the last burst, slots recover cleanly!
         assert!(adp.acquire_order_slot_at(t_full + Duration::from_secs(11), true));
+    }
+
+    #[test]
+    fn test_arcus_account_empty_enforces_10s_drip_spacing() {
+        let books = Arc::new(RwLock::new(HashMap::new()));
+        let specs = Arc::new(RwLock::new(HashMap::new()));
+        let adp = ArcusAdapter::new(None, books, specs);
+        let t0 = Instant::now();
+        let err_val = json!({"error": "rate limited", "reason": "account_empty", "retryAfterMs": 10000});
+        adp.record_rate_limit_at(t0, &err_val);
+
+        // Strictly blocked during 10.35s server-mandated cooldown
+        assert!(!adp.acquire_order_slot_at(t0 + Duration::from_secs(5), false));
+        assert!(!adp.acquire_order_slot_at(t0 + Duration::from_millis(10_200), false));
+        // Exactly ONE slot allowed after cooldown expires
+        let t1 = t0 + Duration::from_millis(10_400);
+        assert!(adp.acquire_order_slot_at(t1, false));
+        // Immediately blocked for the next 10.5s (no concurrent burst into 429 wall!)
+        assert!(!adp.acquire_order_slot_at(t1 + Duration::from_millis(50), false));
+        assert!(!adp.acquire_order_slot_at(t1 + Duration::from_secs(10), true));
+        // Next single slot succeeds cleanly after 10.5s drip spacing
+        assert!(adp.acquire_order_slot_at(t1 + Duration::from_millis(10_600), false));
     }
 }
