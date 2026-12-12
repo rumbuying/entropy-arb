@@ -44,6 +44,10 @@ slippage_bps = 35.0
 # 16s spacing guarantees HL & Arcus 1/10s drip pools + 15s reconcile refresh between sequential entries
 entry_spacing_sec = 16
 take_profit_basis_bps = 25.0
+# Single-leg anti-liquidation auto-escape valve (evaluated every 15s with zero REST overhead)
+emergency_free_margin_ratio = 0.22
+max_adverse_move_pct = 45.0
+min_liq_distance_pct = 45.0
 
 [[carry.candidates]]
 symbol = "XMR"

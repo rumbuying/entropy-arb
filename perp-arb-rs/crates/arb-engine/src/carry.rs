@@ -50,6 +50,13 @@ pub struct CarryPosition {
     pub last_hist72_apr_pct: f64,
     pub last_exit_basis_bps: f64,
     pub est_cum_funding_usd: f64,
+    /// Live single-leg safety telemetry (defaulted for seamless restart compatibility)
+    #[serde(default)]
+    pub short_move_pct: f64,
+    #[serde(default)]
+    pub min_liq_dist_pct: Option<f64>,
+    #[serde(default)]
+    pub min_venue_free_ratio: Option<f64>,
 }
 
 /// Scanned candidate summary surfaced to logs and the read-only dashboard.
@@ -117,6 +124,106 @@ struct HistCacheEntry {
 pub enum ExitDecision {
     Hold,
     Exit(&'static str),
+}
+
+/// Live single-leg anti-liquidation telemetry computed for a Carry position.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SingleLegSafetySnapshot {
+    pub short_move_pct: f64,
+    pub long_move_pct: f64,
+    pub min_liq_dist_pct: Option<f64>,
+    pub min_venue_free_ratio: Option<f64>,
+    pub distressed_venue: Option<VenueId>,
+}
+
+/// Pure single-leg anti-liquidation guard evaluator (unit-testable, zero I/O).
+/// Catches cross-exchange margin exhaustion even when combined Delta-neutral PnL == $0!
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_single_leg_safety(
+    cfg: &CarryStrategyConfig,
+    pos: &CarryPosition,
+    short_mark_px: Option<f64>,
+    long_mark_px: Option<f64>,
+    short_liq_px: Option<f64>,
+    long_liq_px: Option<f64>,
+    short_free_ratio: Option<f64>,
+    long_free_ratio: Option<f64>,
+) -> (ExitDecision, SingleLegSafetySnapshot) {
+    let short_move_pct = match short_mark_px {
+        Some(m) if m > 0.0 && pos.short_entry_px > 0.0 => {
+            (m - pos.short_entry_px) / pos.short_entry_px * 100.0
+        }
+        _ => 0.0,
+    };
+    let long_move_pct = match long_mark_px {
+        Some(m) if m > 0.0 && pos.long_entry_px > 0.0 => {
+            (m - pos.long_entry_px) / pos.long_entry_px * 100.0
+        }
+        _ => 0.0,
+    };
+
+    let s_liq_dist = match (short_mark_px, short_liq_px) {
+        (Some(m), Some(lp)) if m > 0.0 && lp > 0.0 => Some(((lp - m) / m * 100.0).max(0.0)),
+        _ => None,
+    };
+    let l_liq_dist = match (long_mark_px, long_liq_px) {
+        (Some(m), Some(lp)) if m > 0.0 && lp > 0.0 => Some(((m - lp) / m * 100.0).max(0.0)),
+        _ => None,
+    };
+    let min_liq_dist_pct = match (s_liq_dist, l_liq_dist) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let (min_venue_free_ratio, distressed_venue) = match (short_free_ratio, long_free_ratio) {
+        (Some(a), Some(b)) => {
+            if a <= b {
+                (Some(a), if a < cfg.emergency_free_margin_ratio { Some(pos.short_venue) } else { None })
+            } else {
+                (Some(b), if b < cfg.emergency_free_margin_ratio { Some(pos.long_venue) } else { None })
+            }
+        }
+        (Some(a), None) => (
+            Some(a),
+            if a < cfg.emergency_free_margin_ratio { Some(pos.short_venue) } else { None },
+        ),
+        (None, Some(b)) => (
+            Some(b),
+            if b < cfg.emergency_free_margin_ratio { Some(pos.long_venue) } else { None },
+        ),
+        (None, None) => (None, None),
+    };
+
+    let snap = SingleLegSafetySnapshot {
+        short_move_pct,
+        long_move_pct,
+        min_liq_dist_pct,
+        min_venue_free_ratio,
+        distressed_venue,
+    };
+
+    // 1. Short-leg parabolic squeeze guard (caps short loss long before liquidation)
+    if cfg.max_adverse_move_pct > 0.0 && short_move_pct >= cfg.max_adverse_move_pct {
+        return (ExitDecision::Exit("short_squeeze_guard"), snap);
+    }
+    // 2. Long-leg crash guard
+    if cfg.max_adverse_move_pct > 0.0 && long_move_pct <= -cfg.max_adverse_move_pct {
+        return (ExitDecision::Exit("long_crash_guard"), snap);
+    }
+    // 3. Authoritative on-chain liquidation distance guard
+    if let Some(d) = min_liq_dist_pct {
+        if cfg.min_liq_distance_pct > 0.0 && d < cfg.min_liq_distance_pct {
+            return (ExitDecision::Exit("liq_distance_guard"), snap);
+        }
+    }
+    // 4. Venue free margin exhaustion guard
+    if distressed_venue.is_some() {
+        return (ExitDecision::Exit("low_venue_margin_guard"), snap);
+    }
+
+    (ExitDecision::Hold, snap)
 }
 
 /// Pure scoring function for a `(short_venue, long_venue)` Carry pair (unit-testable).
@@ -431,6 +538,10 @@ impl FundingCarryEngine {
             let cadence = Duration::from_secs(this.cfg.rebalance_interval_sec.max(60));
             let mut iv = tokio::time::interval(cadence);
             iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Fast 15s zero-REST local anti-liquidation safety loop (catches short squeezes immediately!)
+            let mut safety_iv = tokio::time::interval(Duration::from_secs(15));
+            safety_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            safety_iv.tick().await;
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => {
@@ -439,6 +550,12 @@ impl FundingCarryEngine {
                             this.persist_state();
                             break;
                         }
+                    }
+                    _ = safety_iv.tick() => {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                        this.check_emergency_liq_guards().await;
                     }
                     _ = iv.tick() => {
                         if *shutdown.borrow() {
@@ -451,6 +568,125 @@ impl FundingCarryEngine {
                 }
             }
         });
+    }
+
+    /// 15-second zero-REST single-leg anti-liquidation escape valve.
+    /// Reads ONLY local WS books + reconciled RiskManager margin/liq snapshots.
+    async fn check_emergency_liq_guards(&self) {
+        let active: Vec<CarryPosition> = self.state.lock().active_positions.clone();
+        if active.is_empty() {
+            return;
+        }
+
+        let mut immediate_exits: Vec<(CarryPosition, &'static str, SingleLegSafetySnapshot)> =
+            Vec::new();
+        // Group venue-margin-distressed exits by venue so we unwind only the single riskiest position
+        // per distressed venue per 15s cycle (avoiding needless liquidation of healthy positions!).
+        let mut margin_distressed: HashMap<VenueId, (f64, CarryPosition, SingleLegSafetySnapshot)> =
+            HashMap::new();
+        let mut telemetry_updates: Vec<(String, SingleLegSafetySnapshot)> = Vec::new();
+
+        for pos in active {
+            let (s_mark, l_mark) = {
+                let books = self.books.read();
+                let sm = books
+                    .get(&(pos.short_venue, pos.symbol.clone()))
+                    .and_then(|b| b.bbo())
+                    .map(|b| b.mid);
+                let lm = books
+                    .get(&(pos.long_venue, pos.symbol.clone()))
+                    .and_then(|b| b.bbo())
+                    .map(|b| b.mid);
+                (sm, lm)
+            };
+            let (s_liq, l_liq, s_free, l_free) = {
+                let rm = self.risk.lock();
+                (
+                    rm.liq_price(pos.short_venue, &pos.symbol),
+                    rm.liq_price(pos.long_venue, &pos.symbol),
+                    rm.effective_free_margin_ratio(pos.short_venue),
+                    rm.effective_free_margin_ratio(pos.long_venue),
+                )
+            };
+
+            let (dec, snap) = evaluate_single_leg_safety(
+                &self.cfg, &pos, s_mark, l_mark, s_liq, l_liq, s_free, l_free,
+            );
+            telemetry_updates.push((pos.symbol.clone(), snap));
+
+            match dec {
+                ExitDecision::Hold => {}
+                ExitDecision::Exit("low_venue_margin_guard") => {
+                    if let Some(dv) = snap.distressed_venue {
+                        // Score riskiest position on this venue: prefer the losing leg (short rising or long falling)
+                        let stress = if dv == pos.short_venue {
+                            snap.short_move_pct
+                        } else {
+                            -snap.long_move_pct
+                        };
+                        let replace = margin_distressed
+                            .get(&dv)
+                            .map(|(prev_s, _, _)| stress > *prev_s)
+                            .unwrap_or(true);
+                        if replace {
+                            margin_distressed.insert(dv, (stress, pos, snap));
+                        }
+                    }
+                }
+                ExitDecision::Exit(reason) => {
+                    immediate_exits.push((pos, reason, snap));
+                }
+            }
+        }
+
+        // Persist updated live safety metrics back into state (visible immediately in carry_state.json)
+        {
+            let mut st = self.state.lock();
+            for (sym, snap) in &telemetry_updates {
+                if let Some(p) = st.active_positions.iter_mut().find(|x| &x.symbol == sym) {
+                    p.short_move_pct = snap.short_move_pct;
+                    p.min_liq_dist_pct = snap.min_liq_dist_pct;
+                    p.min_venue_free_ratio = snap.min_venue_free_ratio;
+                }
+            }
+        }
+
+        for (_, (_, pos, snap)) in margin_distressed {
+            if !immediate_exits.iter().any(|(p, _, _)| p.symbol == pos.symbol) {
+                immediate_exits.push((pos, "low_venue_margin_guard", snap));
+            }
+        }
+
+        if immediate_exits.is_empty() {
+            // Persist fresh 15s safety telemetry so the read-only dashboard displays live liq distances
+            self.persist_state();
+            return;
+        }
+
+        for (pos, reason, snap) in immediate_exits {
+            warn!(
+                "[CARRY-SAFETY-EXIT] {} ({} S / {} L) TRIGGERED reason={} | short_move={:+.1}% long_move={:+.1}% min_liq_dist={:?}% min_free_margin={:?}%",
+                pos.symbol,
+                pos.short_venue,
+                pos.long_venue,
+                reason,
+                snap.short_move_pct,
+                snap.long_move_pct,
+                snap.min_liq_dist_pct.map(|x| (x * 10.0).round() / 10.0),
+                snap.min_venue_free_ratio.map(|x| (x * 1000.0).round() / 10.0),
+            );
+            if self.shadow_mode {
+                continue;
+            }
+            self.telemetry.notify_telegram(format!(
+                "[CARRY-SAFETY-EXIT] {} reason={} short_move={:+.1}% liq_dist={:?}%",
+                pos.symbol, reason, snap.short_move_pct, snap.min_liq_dist_pct
+            ));
+            self.close_carry_position(&pos, reason).await;
+            // Pause this symbol for 1 hour so we don't immediately re-enter the same volatile squeeze
+            self.risk.lock().pause_symbol(&pos.symbol, 3600);
+        }
+        self.persist_state();
     }
 
     async fn step_once(&self) -> anyhow::Result<()> {
@@ -1449,6 +1685,9 @@ impl FundingCarryEngine {
             last_hist72_apr_pct: q.hist72_apr_pct,
             last_exit_basis_bps: -actual_basis_bps,
             est_cum_funding_usd: 0.0,
+            short_move_pct: 0.0,
+            min_liq_dist_pct: None,
+            min_venue_free_ratio: None,
         };
         {
             let mut st = self.state.lock();
@@ -1821,6 +2060,9 @@ mod tests {
             last_hist72_apr_pct: 25.0,
             last_exit_basis_bps: -5.5,
             est_cum_funding_usd: 0.0,
+            short_move_pct: 0.0,
+            min_liq_dist_pct: None,
+            min_venue_free_ratio: None,
         };
 
         // 1. After 2 hours (< min_hold 8h) soft decay to +4% should HOLD (don't churn fees!)
@@ -1880,5 +2122,85 @@ mod tests {
         let q = compute_common_qty(180.0, 88.0, &s1, &s2).unwrap();
         // 180 / 88 = 2.0454 -> floored to 0.01 = 2.04
         assert!((q - 2.04).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_single_leg_anti_liquidation_escape_valve() {
+        let cfg = test_cfg();
+        let pos = CarryPosition {
+            symbol: "LIT".into(),
+            short_venue: VenueId::LighterRh,
+            long_venue: VenueId::Arcus,
+            qty: 94.1,
+            notional_usd: 180.0,
+            short_entry_px: 2.0,
+            long_entry_px: 2.0,
+            entry_basis_bps: 0.0,
+            roundtrip_fee_bps: 9.0,
+            opened_ts_us: 0,
+            last_update_ts_us: 0,
+            last_live_apr_pct: 35.0,
+            last_hist24_apr_pct: 30.0,
+            last_hist72_apr_pct: 25.0,
+            last_exit_basis_bps: 0.0,
+            est_cum_funding_usd: 0.0,
+            short_move_pct: 0.0,
+            min_liq_dist_pct: None,
+            min_venue_free_ratio: None,
+        };
+
+        // 1. Healthy normal move (+10%, liq at $5.6 -> +154% dist, free margin 56% / 86%) => HOLD
+        let (d0, s0) = evaluate_single_leg_safety(
+            &cfg,
+            &pos,
+            Some(2.20),
+            Some(2.20),
+            Some(5.60),
+            None,
+            Some(0.56),
+            Some(0.86),
+        );
+        assert_eq!(d0, ExitDecision::Hold);
+        assert!(s0.min_liq_dist_pct.unwrap() > 150.0);
+
+        // 2. Short squeeze (+48% >= +45% guard) => immediate dual-leg exit!
+        let (d1, _) = evaluate_single_leg_safety(
+            &cfg,
+            &pos,
+            Some(2.96),
+            Some(2.96),
+            Some(5.60),
+            None,
+            Some(0.35),
+            Some(0.90),
+        );
+        assert_eq!(d1, ExitDecision::Exit("short_squeeze_guard"));
+
+        // 3. On-chain liquidation distance drops to 38% (< 45% guard) => immediate exit!
+        let (d2, _) = evaluate_single_leg_safety(
+            &cfg,
+            &pos,
+            Some(2.50),
+            Some(2.50),
+            Some(3.45),
+            None,
+            Some(0.35),
+            Some(0.85),
+        );
+        assert_eq!(d2, ExitDecision::Exit("liq_distance_guard"));
+
+        // 4. Venue free margin ratio falls to 19% (< 22% guard) => low_venue_margin_guard!
+        let (d3, s3) = evaluate_single_leg_safety(
+            &cfg,
+            &pos,
+            Some(2.30),
+            Some(2.30),
+            Some(5.60),
+            None,
+            Some(0.19),
+            Some(0.85),
+        );
+        assert_eq!(d3, ExitDecision::Exit("low_venue_margin_guard"));
+        assert_eq!(s3.distressed_venue, Some(VenueId::LighterRh));
     }
 }

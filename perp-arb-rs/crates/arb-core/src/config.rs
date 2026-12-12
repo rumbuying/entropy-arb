@@ -62,6 +62,15 @@ pub struct CarryStrategyConfig {
     /// Lock in basis take-profit (bps net of fees) if live funding also softens below 12% APR
     #[serde(default = "default_carry_tp_basis_bps")]
     pub take_profit_basis_bps: f64,
+    /// Single-leg anti-liquidation valve: auto-close dual legs if either venue free margin ratio drops below this (e.g. 0.22 = 22%)
+    #[serde(default = "default_carry_emergency_margin_ratio")]
+    pub emergency_free_margin_ratio: f64,
+    /// Single-leg anti-liquidation valve: auto-close dual legs if short leg rises >= +pct% (or long drops <= -pct%) from entry
+    #[serde(default = "default_carry_max_adverse_move_pct")]
+    pub max_adverse_move_pct: f64,
+    /// Single-leg anti-liquidation valve: auto-close dual legs if on-chain liquidation distance drops below this % (e.g. 45%)
+    #[serde(default = "default_carry_min_liq_dist_pct")]
+    pub min_liq_distance_pct: f64,
     /// Curated liquid Carry universe (strictly disjoint from Mode B & ignored_symbols)
     #[serde(default)]
     pub candidates: Vec<CarryCandidateConfig>,
@@ -86,6 +95,9 @@ impl Default for CarryStrategyConfig {
             slippage_bps: default_carry_slippage_bps(),
             entry_spacing_sec: default_carry_entry_spacing_sec(),
             take_profit_basis_bps: default_carry_tp_basis_bps(),
+            emergency_free_margin_ratio: default_carry_emergency_margin_ratio(),
+            max_adverse_move_pct: default_carry_max_adverse_move_pct(),
+            min_liq_distance_pct: default_carry_min_liq_dist_pct(),
             candidates: Vec::new(),
         }
     }
@@ -332,5 +344,8 @@ fn default_carry_max_leg_spread_bps() -> f64 { 15.0 }
 fn default_carry_slippage_bps() -> f64 { 35.0 }
 fn default_carry_entry_spacing_sec() -> u64 { 12 }
 fn default_carry_tp_basis_bps() -> f64 { 25.0 }
+fn default_carry_emergency_margin_ratio() -> f64 { 0.22 }
+fn default_carry_max_adverse_move_pct() -> f64 { 45.0 }
+fn default_carry_min_liq_dist_pct() -> f64 { 45.0 }
 fn default_log_dir() -> String { "logs".into() }
 fn default_metrics_bind() -> String { "127.0.0.1:9100".into() }

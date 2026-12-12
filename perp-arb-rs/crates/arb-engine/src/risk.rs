@@ -26,6 +26,8 @@ pub struct RiskManager {
     pub ignored_symbols: HashSet<String>,
     /// (venue, symbol) -> signed base position
     positions: HashMap<(VenueId, String), f64>,
+    /// (venue, symbol) -> authoritative on-chain liquidation price (when reported > 0)
+    liq_prices: HashMap<(VenueId, String), f64>,
     /// (venue, symbol) -> last local fill timestamp (protects reconcile grace window)
     last_fill_us: HashMap<(VenueId, String), i64>,
     /// Per-venue account equity / free collateral
@@ -52,6 +54,7 @@ impl RiskManager {
             cfg,
             ignored_symbols,
             positions: HashMap::new(),
+            liq_prices: HashMap::new(),
             last_fill_us: HashMap::new(),
             accounts: HashMap::new(),
             hedge_failures: HashMap::new(),
@@ -70,6 +73,13 @@ impl RiskManager {
 
     pub fn position(&self, venue: VenueId, symbol: &str) -> f64 {
         *self.positions.get(&(venue, symbol.to_string())).unwrap_or(&0.0)
+    }
+
+    pub fn liq_price(&self, venue: VenueId, symbol: &str) -> Option<f64> {
+        self.liq_prices
+            .get(&(venue, symbol.to_string()))
+            .copied()
+            .filter(|&p| p > 0.0 && p.is_finite())
     }
 
     /// Total signed USDC-side maker inventory across Arcus + Entropy (for triangle self-netting!)
@@ -119,15 +129,26 @@ impl RiskManager {
         }
 
         let mut seen: HashMap<String, f64> = HashMap::new();
+        let mut seen_liq: HashMap<String, f64> = HashMap::new();
         for p in &snap.positions {
             if self.is_ignored(&p.symbol) {
                 continue;
             }
             seen.insert(p.symbol.clone(), p.size);
+            if let Some(lp) = p.liq_px {
+                if lp > 0.0 && lp.is_finite() {
+                    seen_liq.insert(p.symbol.clone(), lp);
+                }
+            }
         }
         for sym in tracked_symbols {
             if self.is_ignored(sym) {
                 continue;
+            }
+            if let Some(&lp) = seen_liq.get(sym) {
+                self.liq_prices.insert((venue, sym.clone()), lp);
+            } else {
+                self.liq_prices.remove(&(venue, sym.clone()));
             }
             let last_t = *self.last_fill_us.get(&(venue, sym.clone())).unwrap_or(&0);
             if now - last_t <= grace_us {

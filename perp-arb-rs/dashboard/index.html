@@ -429,13 +429,14 @@
             <th class="r">实时 APR</th>
             <th class="r">24h / 72h APR</th>
             <th class="r">入场基差</th>
+            <th class="r">空腿涨幅 / 距强平</th>
             <th class="r">持仓时长</th>
             <th class="r">预计日收</th>
             <th class="r">预估累计</th>
           </tr>
         </thead>
         <tbody id="carry-pos-tbody">
-          <tr><td colspan="9" style="text-align:center;color:var(--muted);padding:14px;font-family:var(--sans)">等待首轮 4 所费率扫描建仓…</td></tr>
+          <tr><td colspan="10" style="text-align:center;color:var(--muted);padding:14px;font-family:var(--sans)">等待首轮 4 所费率扫描建仓…</td></tr>
         </tbody>
       </table>
     </div>
@@ -797,13 +798,16 @@
         ? `每 ${carry.rebalance_interval_sec || 300}s 轮询 · 更新于 ${fmtCst(carry.updated_ts_us / 1e6)}`
         : "等待首轮扫描…";
       if (ccfg.min_entry_apr_pct != null) {
-        $("carry-rules").textContent = `门槛: 实时≥${ccfg.min_entry_apr_pct}% · 历史≥${ccfg.min_hist_apr_pct}% · 单笔 $${ccfg.position_notional_usd || 180}/腿`;
+        $("carry-rules").textContent = `门槛: 实时≥${ccfg.min_entry_apr_pct}% · 历史≥${ccfg.min_hist_apr_pct}% · 单笔 $${ccfg.position_notional_usd || 180}/腿 · 防爆: 涨≥${ccfg.max_adverse_move_pct || 45}% / 距强平<${ccfg.min_liq_distance_pct || 45}% / 保证金<${Math.round((ccfg.emergency_free_margin_ratio || 0.22) * 100)}%`;
       }
       if (cPos.length > 0) {
         const nowUs = (d.server_ts || Date.now() / 1000) * 1e6;
         $("carry-pos-tbody").innerHTML = cPos.map((p) => {
           const heldH = Math.max(0, (nowUs - (p.opened_ts_us || nowUs)) / 3.6e9);
           const dailyP = (p.notional_usd || 0) * ((p.last_live_apr_pct || 0) / 100) / 365;
+          const smv = Number(p.short_move_pct || 0);
+          const liqStr = p.min_liq_dist_pct != null ? `+${Number(p.min_liq_dist_pct).toFixed(0)}%` : "安全";
+          const liqCls = (p.min_liq_dist_pct != null && p.min_liq_dist_pct < 80) || smv >= 25 ? "neg" : "pos";
           return `<tr>
             <td><b>${esc(p.symbol)}</b></td>
             <td><span class="neg">SHORT</span> ${esc(p.short_venue)} → <span class="pos">LONG</span> ${esc(p.long_venue)}</td>
@@ -811,13 +815,14 @@
             <td class="r ${clsSign(p.last_live_apr_pct)}">${p.last_live_apr_pct >= 0 ? "+" : ""}${Number(p.last_live_apr_pct || 0).toFixed(1)}%</td>
             <td class="r">${Number(p.last_hist24_apr_pct || 0).toFixed(1)}% / ${Number(p.last_hist72_apr_pct || 0).toFixed(1)}%</td>
             <td class="r ${clsSign(p.entry_basis_bps)}">${fmtBps(p.entry_basis_bps)}</td>
+            <td class="r"><span class="${smv >= 25 ? "neg" : "neu"}">${smv >= 0 ? "+" : ""}${smv.toFixed(1)}%</span> / <span class="${liqCls}">${liqStr}</span></td>
             <td class="r">${heldH.toFixed(1)}h</td>
             <td class="r ${clsSign(dailyP)}">${dailyP >= 0 ? "+" : "-"}$${Math.abs(dailyP).toFixed(2)}/d</td>
             <td class="r ${clsSign(p.est_cum_funding_usd)}">${p.est_cum_funding_usd >= 0 ? "+" : "-"}$${Math.abs(p.est_cum_funding_usd || 0).toFixed(3)}</td>
           </tr>`;
         }).join("");
       } else {
-        $("carry-pos-tbody").innerHTML = '<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:14px;font-family:var(--sans)">当前暂无活跃费率套利持仓（扫描器持续监控中）</td></tr>';
+        $("carry-pos-tbody").innerHTML = '<tr><td colspan="10" style="text-align:center;color:var(--muted);padding:14px;font-family:var(--sans)">当前暂无活跃费率套利持仓（扫描器持续监控中）</td></tr>';
       }
       if (cTop.length > 0) {
         $("carry-scan-tbody").innerHTML = cTop.map((q) => {
@@ -888,7 +893,7 @@
 
       const logs = d.logs_tail || [];
       $("logs-box").innerHTML = logs.map((ln) => {
-        const cls = ln.includes("ERROR") ? "l-err" : (ln.includes("WARN") ? "l-warn" : (ln.includes("[FILL]") || ln.includes("[HEDGE-DONE]") || ln.includes("[CARRY-OPEN-OK]") || ln.includes("[CARRY-CLOSE-OK]") ? "l-fill" : ""));
+        const cls = ln.includes("ERROR") || ln.includes("CARRY-SAFETY-EXIT") ? "l-err" : (ln.includes("WARN") ? "l-warn" : (ln.includes("[FILL]") || ln.includes("[HEDGE-DONE]") || ln.includes("[CARRY-OPEN-OK]") || ln.includes("[CARRY-CLOSE-OK]") ? "l-fill" : ""));
         return `<div class="${cls}">${esc(ln)}</div>`;
       }).join("") || "暂无日志";
       $("last-refresh").textContent = `已更新 ${fmtCst(d.server_ts)} · 每 3s 自动刷新`;
