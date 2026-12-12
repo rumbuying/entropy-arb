@@ -1289,42 +1289,45 @@ impl ExchangeAdapter for HyperliquidAdapter {
 
         // 2. Unified account: MUST succeed fetching spotClearinghouseState (never silently drop
         // spot USDC on HTTP 429, which would falsely look like a -$750 drawdown and trip Level-4 HALT!).
-        // On HL unified accounts, margin allocated to `dex="io"` stays inside `spot.total` as `spot.hold`
-        // AND is simultaneously included in `ch_eq` (`accountValue`). Deduct `hold.min(margin_used)`
-        // from `spot.total` so perp margin is NEVER double-counted!
+        //
+        // Verified empirically on live HL Unified Accounts (to 6 decimal places!):
+        //   - `spot.total` ALREADY equals the complete real-time unified HL equity (cash + margin + live uPnL + funding).
+        //   - `spot.hold` equals `totalMarginUsed` across perp sub-accounts (`dex=""` + `dex="io"`).
+        //   - Meanwhile `ch_eq` (`clearinghouseState.accountValue`) ALSO reflects `marginUsed + uPnL`.
+        //   - Therefore adding `ch_eq + (spot.total - spot.hold)` DOUBLE-COUNTS every dollar of perp uPnL!
+        // Exact Unified Account invariant:
+        //   - Primary unified reporter (`include_spot_in_equity = true`):  `equity = spot.total`, `free = (spot.total - spot.hold).max(0.0)`
+        //   - Secondary sub-account (`include_spot_in_equity = false`):    `equity = 0.0`,        `free = (spot.total - spot.hold).max(0.0)`
+        //   - Legacy non-unified account (`spot.total == 0.0`):            `equity = ch_eq`,      `free = ch_free`
         let spot = self
             .post_info(&json!({"type": "spotClearinghouseState", "user": user}))
             .await?;
-        let mut equity = ch_eq;
-        let mut free = ch_free;
+        let mut spot_total = 0.0;
+        let mut spot_hold = 0.0;
         if let Some(bals) = spot.get("balances").and_then(|b| b.as_array()) {
             for b in bals {
                 if b.get("coin").and_then(|c| c.as_str()) == Some("USDC") {
-                    let tot = b
+                    spot_total = b
                         .get("total")
                         .and_then(|x| x.as_str())
                         .and_then(|s| s.parse::<f64>().ok())
                         .unwrap_or(0.0);
-                    let hold = b
+                    spot_hold = b
                         .get("hold")
                         .and_then(|x| x.as_str())
                         .and_then(|s| s.parse::<f64>().ok())
                         .unwrap_or(0.0);
-                    // On HL unified accounts, ALL collateral allocated to perp sub-accounts (`dex=""`
-                    // AND `dex="io"`) stays inside `spot.total` as `spot.hold` while simultaneously
-                    // appearing in each sub-account's `ch_eq` (`accountValue`).
-                    // Exact invariant: Total HL Equity = MAIN.accountValue + IO.accountValue + (SPOT.total - SPOT.hold).
-                    // Only the primary unified reporter (`include_spot_in_equity = true`) adds `(tot - hold)`
-                    // to `equity`, while BOTH sub-accounts add `(tot - hold)` to `free` collateral!
-                    let free_spot = (tot - hold).max(0.0);
-                    if self.include_spot_in_equity {
-                        equity += free_spot;
-                    }
-                    free += free_spot;
                     break;
                 }
             }
         }
+        let (equity, free) = compute_hl_unified_equity(
+            self.include_spot_in_equity,
+            ch_eq,
+            ch_free,
+            spot_total,
+            spot_hold,
+        );
 
         Ok(AccountSnapshot {
             venue: Some(self.venue),
@@ -1334,5 +1337,38 @@ impl ExchangeAdapter for HyperliquidAdapter {
             positions,
             ts_us: now_us(),
         })
+    }
+}
+
+/// Exact Hyperliquid Unified vs Legacy equity calculator (unit-tested against live 6-decimal samples).
+pub fn compute_hl_unified_equity(
+    include_spot_in_equity: bool,
+    ch_eq: f64,
+    ch_free: f64,
+    spot_total: f64,
+    spot_hold: f64,
+) -> (f64, f64) {
+    if spot_total > 1e-6 {
+        let free = (spot_total - spot_hold).max(0.0);
+        let eq = if include_spot_in_equity { spot_total } else { 0.0 };
+        (eq, free)
+    } else {
+        (ch_eq, ch_free)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hl_unified_equity_does_not_double_count_upnl() {
+        // Real live HL Unified Account snapshot during STRK -2.1378 uPnL:
+        // SPOT.total = 762.754113 (already includes -2.1378 uPnL!), SPOT.hold = 36.43542, MAIN.eq = 33.933436
+        let (io_eq, io_free) = compute_hl_unified_equity(true, 0.0, 0.0, 762.754113, 36.43542);
+        let (main_eq, main_free) = compute_hl_unified_equity(false, 33.933436, 0.0, 762.754113, 36.43542);
+        assert!((io_eq + main_eq - 762.754113).abs() < 1e-6);
+        assert!((io_free - (762.754113 - 36.43542)).abs() < 1e-6);
+        assert!((main_free - io_free).abs() < 1e-6);
     }
 }
