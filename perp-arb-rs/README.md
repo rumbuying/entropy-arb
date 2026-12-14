@@ -35,6 +35,7 @@ perp-arb-rs/
 ├── deploy/                    # systemd unit files & nginx reverse-proxy snippet
 ├── vendor/lighter/            # Lighter signer C header (place official .so binary here)
 ├── README.md                  # Quick-start and operational guide
+├── OPERATIONS.md              # Production runbook, maintenance SOP & capital scaling handbook (Chinese)
 └── ARCHITECTURE.md            # Detailed architecture, live production findings & lessons learned
 ```
 
@@ -87,4 +88,5 @@ Unit templates live in [deploy/](file:///root/code/entropy/perp-arb-rs/deploy):
 
 ## Further Reading
 
-See [ARCHITECTURE.md](file:///root/code/entropy/perp-arb-rs/ARCHITECTURE.md) for the complete system design, venue microstructure notes, and production debugging post-mortems.
+- See [OPERATIONS.md](file:///root/code/entropy/perp-arb-rs/OPERATIONS.md) for the live production status snapshot, strategy principles, daily maintenance SOP, and capital deposit/withdrawal & scaling runbook.
+- See [ARCHITECTURE.md](file:///root/code/entropy/perp-arb-rs/ARCHITECTURE.md) for the complete system design, venue microstructure notes, and production debugging post-mortems.
