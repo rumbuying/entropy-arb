@@ -87,12 +87,13 @@ impl RiskManager {
         self.position(VenueId::Arcus, symbol) + self.position(VenueId::EntropyIo, symbol)
     }
 
-    /// Net unhedged base delta across all 4 trading venues for a symbol.
+    /// Net unhedged base delta across all 5 trading venues for a symbol.
     pub fn net_delta(&self, symbol: &str) -> f64 {
         self.position(VenueId::Arcus, symbol)
             + self.position(VenueId::EntropyIo, symbol)
             + self.position(VenueId::HlMain, symbol)
             + self.position(VenueId::LighterRh, symbol)
+            + self.position(VenueId::LighterMain, symbol)
     }
 
     pub fn apply_fill(&mut self, venue: VenueId, symbol: &str, side: Side, qty: f64) {
@@ -277,7 +278,10 @@ impl RiskManager {
         if self.is_venue_circuit_open(short_venue) || self.is_venue_circuit_open(long_venue) {
             return Err("venue_circuit_open");
         }
-        if (short_venue == VenueId::LighterRh || long_venue == VenueId::LighterRh) && !lrh_rpm_ok {
+        if (matches!(short_venue, VenueId::LighterRh | VenueId::LighterMain)
+            || matches!(long_venue, VenueId::LighterRh | VenueId::LighterMain))
+            && !lrh_rpm_ok
+        {
             return Err("lighter_rate_limit_reserve");
         }
         // Require free margin ratio >= min_free_margin_ratio AND >= notional / 2.5 free collateral per leg

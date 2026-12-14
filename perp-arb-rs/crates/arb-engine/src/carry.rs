@@ -5,7 +5,7 @@ use arb_core::{
 use arb_telemetry::{Telemetry, TradeLogRecord};
 use arb_venues::arcus::ARCUS_REST_URL;
 use arb_venues::hyperliquid::HL_API_URL;
-use arb_venues::lighter::LIGHTER_RH_REST_URL;
+use arb_venues::lighter::{LIGHTER_MAIN_REST_URL, LIGHTER_RH_REST_URL};
 use arb_venues::{ExchangeAdapter, SharedBooks, SharedSpecs, TakerOrderReq};
 use parking_lot::Mutex;
 use reqwest::Client;
@@ -790,18 +790,22 @@ impl FundingCarryEngine {
                 if already_held {
                     continue;
                 }
-                // Check risk gate (unified HL + Lighter RPM + free margin ratio)
-                let lrh_rpm_ok = self
-                    .adapters
-                    .get(&VenueId::LighterRh)
-                    .map(|a| a.rate_limit_hedge_ok())
-                    .unwrap_or(true);
+                // Check risk gate (unified HL + Lighter RH/Main RPM + free margin ratio)
+                let lighter_rpm_ok = [q.short_venue, q.long_venue]
+                    .into_iter()
+                    .filter(|v| matches!(v, VenueId::LighterRh | VenueId::LighterMain))
+                    .all(|v| {
+                        self.adapters
+                            .get(&v)
+                            .map(|a| a.rate_limit_hedge_ok())
+                            .unwrap_or(true)
+                    });
                 let gate = self.risk.lock().can_open_carry(
                     q.short_venue,
                     q.long_venue,
                     &q.symbol,
                     self.cfg.position_notional_usd,
-                    lrh_rpm_ok,
+                    lighter_rpm_ok,
                 );
                 if let Err(why) = gate {
                     debug!("[CARRY] skip open {} ({}->{}) risk={}", q.symbol, q.short_venue, q.long_venue, why);
@@ -829,6 +833,7 @@ impl FundingCarryEngine {
         let need_hl = self.adapters.contains_key(&VenueId::HlMain);
         let need_io = self.adapters.contains_key(&VenueId::EntropyIo);
         let need_lrh = self.adapters.contains_key(&VenueId::LighterRh);
+        let need_lm = self.adapters.contains_key(&VenueId::LighterMain);
         let need_arc = self.adapters.contains_key(&VenueId::Arcus);
 
         let f_hl = async {
@@ -872,6 +877,19 @@ impl FundingCarryEngine {
                 .await
                 .ok()
         };
+        let f_lm = async {
+            if !need_lm {
+                return None;
+            }
+            self.http
+                .get(format!("{LIGHTER_MAIN_REST_URL}/api/v1/funding-rates"))
+                .send()
+                .await
+                .ok()?
+                .json::<Value>()
+                .await
+                .ok()
+        };
         let f_arc = async {
             if !need_arc {
                 return None;
@@ -886,7 +904,7 @@ impl FundingCarryEngine {
                 .ok()
         };
 
-        let (r_hl, r_io, r_lrh, r_arc) = tokio::join!(f_hl, f_io, f_lrh, f_arc);
+        let (r_hl, r_io, r_lrh, r_lm, r_arc) = tokio::join!(f_hl, f_io, f_lrh, f_lm, f_arc);
 
         // Parse HL Main
         if let Some(arr) = r_hl.as_ref().and_then(|v| v.as_array()) {
@@ -967,42 +985,44 @@ impl FundingCarryEngine {
             }
         }
 
-        // Parse Lighter-RH (/api/v1/funding-rates reports 8-hour rate!)
-        if let Some(list) = r_lrh
-            .as_ref()
-            .and_then(|v| v.get("funding_rates"))
-            .and_then(|x| x.as_array())
-        {
-            for item in list {
-                if item.get("exchange").and_then(|x| x.as_str()) != Some("lighter") {
-                    continue;
+        // Parse Lighter-RH & Lighter-Mainnet (/api/v1/funding-rates reports 8-hour rate!)
+        for (vid, resp) in [(VenueId::LighterRh, &r_lrh), (VenueId::LighterMain, &r_lm)] {
+            if let Some(list) = resp
+                .as_ref()
+                .and_then(|v| v.get("funding_rates"))
+                .and_then(|x| x.as_array())
+            {
+                for item in list {
+                    if item.get("exchange").and_then(|x| x.as_str()) != Some("lighter") {
+                        continue;
+                    }
+                    let sym = item
+                        .get("symbol")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_uppercase();
+                    if sym.is_empty() || sym.contains('/') {
+                        continue;
+                    }
+                    let rate_8h = item
+                        .get("rate")
+                        .and_then(|x| {
+                            x.as_f64()
+                                .or_else(|| x.as_str().and_then(|s| s.parse::<f64>().ok()))
+                        })
+                        .unwrap_or(0.0);
+                    let apr = (rate_8h / 8.0) * HOURS_PER_YEAR * 100.0;
+                    out.insert(
+                        (vid, sym),
+                        VenueFundingData {
+                            live_apr_pct: apr,
+                            avg24_apr_pct: apr,
+                            avg72_apr_pct: apr,
+                            vol_24h_usd: None,
+                            has_hist: false,
+                        },
+                    );
                 }
-                let sym = item
-                    .get("symbol")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_uppercase();
-                if sym.is_empty() || sym.contains('/') {
-                    continue;
-                }
-                let rate_8h = item
-                    .get("rate")
-                    .and_then(|x| {
-                        x.as_f64()
-                            .or_else(|| x.as_str().and_then(|s| s.parse::<f64>().ok()))
-                    })
-                    .unwrap_or(0.0);
-                let apr = (rate_8h / 8.0) * HOURS_PER_YEAR * 100.0;
-                out.insert(
-                    (VenueId::LighterRh, sym),
-                    VenueFundingData {
-                        live_apr_pct: apr,
-                        avg24_apr_pct: apr,
-                        avg72_apr_pct: apr,
-                        vol_24h_usd: None,
-                        has_hist: false,
-                    },
-                );
             }
         }
 
@@ -1131,9 +1151,14 @@ impl FundingCarryEngine {
                         });
                     self.fetch_hl_history(&coin, start_ms_72h).await
                 }
-                VenueId::LighterRh => {
+                VenueId::LighterRh | VenueId::LighterMain => {
                     if let Some(sp) = spec {
-                        self.fetch_lighter_history(sp.market_id, start_s_72h, now_s)
+                        let base_url = if venue == VenueId::LighterMain {
+                            LIGHTER_MAIN_REST_URL
+                        } else {
+                            LIGHTER_RH_REST_URL
+                        };
+                        self.fetch_lighter_history(base_url, sp.market_id, start_s_72h, now_s)
                             .await
                     } else {
                         None
@@ -1204,12 +1229,13 @@ impl FundingCarryEngine {
 
     async fn fetch_lighter_history(
         &self,
+        rest_url: &str,
         market_id: i64,
         start_s: i64,
         end_s: i64,
     ) -> Option<(f64, f64)> {
         let url = format!(
-            "{LIGHTER_RH_REST_URL}/api/v1/fundings?market_id={market_id}&resolution=1h&start_timestamp={start_s}&end_timestamp={end_s}&count_back=72"
+            "{rest_url}/api/v1/fundings?market_id={market_id}&resolution=1h&start_timestamp={start_s}&end_timestamp={end_s}&count_back=72"
         );
         let resp = self
             .http
@@ -1512,7 +1538,7 @@ impl FundingCarryEngine {
         };
 
         // Always execute non-Lighter leg FIRST (fast 6-20ms deterministic fill; if rate-limited, leg2 is never sent!)
-        let short_first = q.short_venue != VenueId::LighterRh;
+        let short_first = !matches!(q.short_venue, VenueId::LighterRh | VenueId::LighterMain);
         let (v1, side1, adp1, spec1, px1_ref, v2, side2, adp2, spec2, px2_ref) = if short_first {
             (
                 q.short_venue,
@@ -1751,7 +1777,7 @@ impl FundingCarryEngine {
         }
 
         // Close non-Lighter leg first (reduce_only = true), then close partner leg
-        let short_first = pos.short_venue != VenueId::LighterRh;
+        let short_first = !matches!(pos.short_venue, VenueId::LighterRh | VenueId::LighterMain);
         let (v1, side1, adp1, spec1, px1_ref, v2, side2, adp2, spec2, px2_ref) = if short_first {
             (
                 pos.short_venue,

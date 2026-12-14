@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>perp-arb-rs · 三所实盘监控</title>
+<title>perp-arb-rs · 四所双模式实盘监控</title>
 <script>
 (function () {
   try {
@@ -312,7 +312,7 @@
   <div class="grid-4">
     <div class="card">
       <div class="card-title">
-        <span>三所总资金</span>
+        <span>四所总资金</span>
         <span class="card-meta" id="eq-samples">0 次采样</span>
       </div>
       <div class="big" id="total-eq">--</div>
@@ -351,8 +351,9 @@
       </div>
       <div class="venue-list" id="venue-list">
         <div class="venue-row"><span class="vtag">Entropy / HL</span><span>--</span><span class="neu">--</span></div>
-        <div class="venue-row"><span class="vtag">Lighter-RH</span><span>--</span><span class="neu">--</span></div>
         <div class="venue-row"><span class="vtag">Arcus</span><span>--</span><span class="neu">--</span></div>
+        <div class="venue-row"><span class="vtag">Lighter-RH</span><span>--</span><span class="neu">--</span></div>
+        <div class="venue-row"><span class="vtag">Lighter 主网</span><span>--</span><span class="neu">--</span></div>
       </div>
     </div>
 
@@ -377,7 +378,7 @@
     <div class="card">
       <div class="card-title">
         <span style="display:inline-flex;align-items:center;gap:10px">
-          <span>三所合并权益走势 (USD)</span>
+          <span>四所合并权益走势 (USD)</span>
           <span class="seg">
             <button id="chart-tab-daily" class="active" type="button">今日全天</button>
             <button id="chart-tab-run" type="button">本轮运行</button>
@@ -729,8 +730,9 @@
       const vmap = (day.venues && Object.keys(day.venues).length > 0) ? day.venues : (eq.venues || {});
       const vdefs = [
         ["entropy-io", "Entropy / HL", "USDC"],
-        ["lighter-rh", "Lighter-RH", "USDG"],
         ["arcus", "Arcus", "USDC"],
+        ["lighter-rh", "Lighter-RH", "USDG"],
+        ["lighter-main", "Lighter 主网", "USDC"],
       ];
       $("venue-list").innerHTML = vdefs.map(([k, label, ccy]) => {
         const v = vmap[k];

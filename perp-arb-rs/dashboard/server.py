@@ -31,7 +31,7 @@ BIND_PORT = int(os.environ.get("ARB_WEB_PORT", "9101"))
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 POS_RE = re.compile(r"pos=\[(.*?)\]")
 POS_ITEM_RE = re.compile(
-    r"([A-Z0-9]+)\((?:H:([^ ]+) )?A:([^ ]+) E:([^ ]+) L:([^ ]+) net:([^)]+)\)"
+    r"([A-Z0-9]+)\((?:H:([^ ]+) )?(?:LM:([^ ]+) )?A:([^ ]+) E:([^ ]+) L:([^ ]+) net:([^)]+)\)"
 )
 ET_TZ = ZoneInfo("America/New_York")
 CST_TZ = ZoneInfo("Asia/Shanghai")
@@ -197,18 +197,46 @@ def parse_equity() -> dict:
 
     first = rows[0]
     last = rows[-1]
-    start_tot = float(first.get("total_equity_usd") or 0.0)
-    cur_tot = float(last.get("total_equity_usd") or 0.0)
-    delta = cur_tot - start_tot
+    v_first_raw = collapse_venues(first.get("venues") or {})
+    v_last = collapse_venues(last.get("venues") or {})
+    # If a new venue (e.g. lighter-main) joined mid-run, seed its starting baseline from its
+    # earliest appearance and record its onboarding timestamp so run delta & equity curve never
+    # show a fake capital-addition spike OR double-count transient REST map omissions.
+    v_first = dict(v_first_raw)
+    added_ts: dict[str, float] = {}
+    for k in v_last:
+        if k not in v_first:
+            for r in rows:
+                cv = collapse_venues(r.get("venues") or {})
+                if k in cv and cv[k] > 1.0:
+                    v_first[k] = cv[k]
+                    added_ts[k] = float(r.get("ts_us") or 0.0)
+                    break
+            else:
+                v_first[k] = v_last[k]
+                added_ts[k] = float(last.get("ts_us") or 0.0)
+
+    start_tot = sum(v_first.values())
+    cur_tot = float(last.get("total_equity_usd") or sum(v_last.values()))
+    delta = sum(v_last.get(k, 0.0) - v_first.get(k, 0.0) for k in set(v_first) | set(v_last))
     delta_bps = (delta / start_tot * 1e4) if start_tot > 0 else 0.0
 
-    # Peak-to-trough drawdown across session
+    # Peak-to-trough drawdown across session (normalized strictly for pre-onboarding rows)
     peak = -1e18
     max_dd = 0.0
     min_eq = 1e18
     max_eq = -1e18
-    for r in rows:
+    def _norm_eq(r: dict) -> float:
+        cv = collapse_venues(r.get("venues") or {})
         eq = float(r.get("total_equity_usd") or 0.0)
+        r_ts = float(r.get("ts_us") or 0.0)
+        for k, join_ts in added_ts.items():
+            if k not in cv and r_ts < join_ts:
+                eq += v_first[k]
+        return eq
+
+    for r in rows:
+        eq = _norm_eq(r)
         if eq <= 0:
             continue
         min_eq = min(min_eq, eq)
@@ -219,9 +247,6 @@ def parse_equity() -> dict:
         if dd > max_dd:
             max_dd = dd
 
-    # Per-venue breakdown (unifying hl-main + entropy-io into HL Unified!)
-    v_first = collapse_venues(first.get("venues") or {})
-    v_last = collapse_venues(last.get("venues") or {})
     venues = {}
     for k in sorted(set(v_first.keys()) | set(v_last.keys())):
         s0 = float(v_first.get(k) or 0.0)
@@ -241,8 +266,8 @@ def parse_equity() -> dict:
     series = [
         [
             round(float(r.get("ts_us") or 0) / 1e6, 1),
-            round(float(r.get("total_equity_usd") or 0.0), 4),
-            round(float(r.get("total_equity_usd") or 0.0) - start_tot, 4),
+            round(_norm_eq(r), 4),
+            round(_norm_eq(r) - start_tot, 4),
         ]
         for r in sampled
     ]
@@ -324,7 +349,7 @@ def parse_daily_summary(current_equity: dict) -> dict:
                 eq_rows.append(r)
         eq_rows.sort(key=lambda r: float(r.get("ts_us") or 0.0))
 
-        # Persist earliest valid opening baseline for today so deleting archives never loses it
+        # Persist earliest valid opening baseline for today (and seed any mid-day added venue like lighter-main!)
         baselines = _load_daily_baselines()
         base = baselines.get(today_str)
         if eq_rows:
@@ -332,26 +357,56 @@ def parse_daily_summary(current_equity: dict) -> dict:
             first_ts = float(first.get("ts_us") or 0.0) / 1e6
             first_tot = float(first.get("total_equity_usd") or 0.0)
             first_venues = collapse_venues(first.get("venues") or {})
+            changed = False
             if base is None or first_ts < float(base.get("open_ts", 1e18)):
                 base = {
                     "open_ts": round(first_ts, 3),
                     "open_total_usd": round(first_tot, 4),
                     "open_venues": {k: round(v, 4) for k, v in first_venues.items()},
                 }
+                changed = True
+            # Detect any newly onboarded venue appearing later today (e.g. lighter-main) and baseline it
+            # at its first recorded value so daily PnL & chart stay continuous without fake capital jumps!
+            ov = dict(base.get("open_venues") or {})
+            for r in eq_rows:
+                cv = collapse_venues(r.get("venues") or {})
+                for vk, vv in cv.items():
+                    if vk not in ov and vv > 1.0:
+                        ov[vk] = round(vv, 4)
+                        changed = True
+            if changed:
+                base["open_venues"] = ov
+                base["open_total_usd"] = round(sum(ov.values()), 4)
                 baselines[today_str] = base
                 _save_daily_baselines(baselines)
 
         open_tot = float(base["open_total_usd"]) if base else None
         open_ts = float(base["open_ts"]) if base else None
         open_venues = dict(base.get("open_venues") or {}) if base else {}
+        first_seen_ts: dict[str, float] = {}
+        for r in eq_rows:
+            r_ts = float(r.get("ts_us") or 0.0)
+            for vk, vv in collapse_venues(r.get("venues") or {}).items():
+                if vk not in first_seen_ts and vv > 1.0:
+                    first_seen_ts[vk] = r_ts
 
-        # Daily peak-to-trough drawdown & downsampled full-day series
+        def _norm_day_eq(r: dict) -> float:
+            cv = collapse_venues(r.get("venues") or {})
+            eq = float(r.get("total_equity_usd") or 0.0)
+            r_ts = float(r.get("ts_us") or 0.0)
+            for vk, v0 in open_venues.items():
+                join_ts = first_seen_ts.get(vk, 0.0)
+                if vk not in cv and r_ts < join_ts:
+                    eq += float(v0)
+            return eq
+
+        # Daily peak-to-trough drawdown & downsampled full-day series (continuous across venue additions)
         peak = -1e18
         max_dd = 0.0
         min_eq = 1e18
         max_eq = -1e18
         for r in eq_rows:
-            eq = float(r.get("total_equity_usd") or 0.0)
+            eq = _norm_day_eq(r)
             min_eq = min(min_eq, eq)
             max_eq = max(max_eq, eq)
             if eq > peak:
@@ -369,8 +424,8 @@ def parse_daily_summary(current_equity: dict) -> dict:
             series = [
                 [
                     round(float(r.get("ts_us") or 0.0) / 1e6, 1),
-                    round(float(r.get("total_equity_usd") or 0.0), 4),
-                    round(float(r.get("total_equity_usd") or 0.0) - open_tot, 4),
+                    round(_norm_day_eq(r), 4),
+                    round(_norm_day_eq(r) - open_tot, 4),
                 ]
                 for r in sampled
             ]
@@ -416,18 +471,6 @@ def parse_daily_summary(current_equity: dict) -> dict:
         _DAILY_CACHE["date"] = today_str
         _DAILY_CACHE["data"] = dict(res)
 
-    # Always compute live PnL delta against freshest current_equity
-    cur_tot = current_equity.get("current_total_usd")
-    open_tot = res.get("open_total_usd")
-    if cur_tot is not None and open_tot is not None and open_tot > 0:
-        pnl_usd = cur_tot - open_tot
-        pnl_pct = pnl_usd / open_tot * 100.0
-        pnl_bps = pnl_usd / open_tot * 1e4
-    else:
-        pnl_usd = 0.0
-        pnl_pct = 0.0
-        pnl_bps = 0.0
-
     cur_vmap = current_equity.get("venues") or {}
     open_vmap = res.get("open_venues") or {}
     daily_venues = {}
@@ -440,6 +483,19 @@ def parse_daily_summary(current_equity: dict) -> dict:
             "delta": round(cur_v - op_v, 4),
         }
 
+    # Always compute live PnL delta as sum of per-venue deltas (immune to mid-day venue additions!)
+    cur_tot = current_equity.get("current_total_usd")
+    open_tot_eff = sum(v["open"] for v in daily_venues.values()) if daily_venues else res.get("open_total_usd")
+    if cur_tot is not None and open_tot_eff and open_tot_eff > 0:
+        pnl_usd = sum(v["delta"] for v in daily_venues.values())
+        pnl_pct = pnl_usd / open_tot_eff * 100.0
+        pnl_bps = pnl_usd / open_tot_eff * 1e4
+    else:
+        pnl_usd = 0.0
+        pnl_pct = 0.0
+        pnl_bps = 0.0
+
+    res["open_total_usd"] = round(open_tot_eff, 4) if open_tot_eff else res.get("open_total_usd")
     res["current_total_usd"] = round(cur_tot, 4) if cur_tot is not None else None
     res["pnl_usd"] = round(pnl_usd, 4)
     res["pnl_pct"] = round(pnl_pct, 3)
@@ -549,10 +605,11 @@ def read_log_tail_and_positions(limit: int = 45) -> tuple[list[str], dict]:
                 for pm in POS_ITEM_RE.finditer(inner):
                     positions[pm.group(1)] = {
                         "hl_main": float(pm.group(2)) if pm.group(2) else 0.0,
-                        "arcus": float(pm.group(3)),
-                        "entropy": float(pm.group(4)),
-                        "lighter_rh": float(pm.group(5)),
-                        "net": float(pm.group(6)),
+                        "lighter_main": float(pm.group(3)) if pm.group(3) else 0.0,
+                        "arcus": float(pm.group(4)),
+                        "entropy": float(pm.group(5)),
+                        "lighter_rh": float(pm.group(6)),
+                        "net": float(pm.group(7)),
                     }
             break
     return clean[-limit:], positions

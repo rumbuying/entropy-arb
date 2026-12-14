@@ -159,9 +159,36 @@ async fn main() -> Result<()> {
         None
     };
 
+    let lighter_main_signer = if std::env::var("LIGHTER_API_PRIVATE_KEY").is_ok() {
+        match (
+            env_req("LIGHTER_ACCOUNT_INDEX"),
+            env_req("LIGHTER_API_KEY_INDEX"),
+            env_req("LIGHTER_API_PRIVATE_KEY"),
+        ) {
+            (Ok(acc_s), Ok(key_s), Ok(pk)) => {
+                let acc: i64 = acc_s.parse()?;
+                let kidx: i32 = key_s.parse()?;
+                let so_path = PathBuf::from(&cfg.general.lighter_signer_so);
+                Some(Arc::new(LighterFfiSigner::spawn(
+                    &so_path,
+                    arb_venues::lighter::LIGHTER_MAIN_REST_URL,
+                    &pk,
+                    arb_venues::lighter::LIGHTER_MAIN_CHAIN_ID,
+                    kidx,
+                    acc,
+                    true,
+                )?))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     // Partition symbols by venue role (Mode B Maker-Taker + Mode A Funding Carry)
     let mut arc_syms: Vec<(String, Option<String>)> = Vec::new();
     let mut lrh_syms: Vec<(String, Option<String>)> = Vec::new();
+    let mut lmn_syms: Vec<(String, Option<String>)> = Vec::new();
     let mut ent_syms: Vec<(String, Option<String>)> = Vec::new();
     let mut hl_main_syms: Vec<(String, Option<String>)> = Vec::new();
     let mut bf_leader_syms: Vec<(String, Option<String>)> = Vec::new();
@@ -220,6 +247,7 @@ async fn main() -> Result<()> {
                 match v {
                     VenueId::Arcus => push_uniq(&mut arc_syms, &cc.symbol, cc.arcus_symbol.clone()),
                     VenueId::LighterRh => push_uniq(&mut lrh_syms, &cc.symbol, cc.lighter_symbol.clone()),
+                    VenueId::LighterMain => push_uniq(&mut lmn_syms, &cc.symbol, cc.lighter_main_symbol.clone()),
                     VenueId::EntropyIo => push_uniq(&mut ent_syms, &cc.symbol, cc.entropy_symbol.clone()),
                     VenueId::HlMain => {
                         carry_uses_hl_main = true;
@@ -239,6 +267,16 @@ async fn main() -> Result<()> {
     ));
     let lighter = Arc::new(LighterRhAdapter::new(
         lighter_signer,
+        Arc::clone(&books),
+        Arc::clone(&specs),
+        cfg.risk.lighter_rpm_hard,
+        cfg.risk.lighter_rpm_hedge_reserve,
+    ));
+    let lighter_main = Arc::new(LighterRhAdapter::new_with_endpoint(
+        VenueId::LighterMain,
+        arb_venues::lighter::LIGHTER_MAIN_REST_URL.into(),
+        arb_venues::lighter::LIGHTER_MAIN_WS_URL.into(),
+        lighter_main_signer,
         Arc::clone(&books),
         Arc::clone(&specs),
         cfg.risk.lighter_rpm_hard,
@@ -315,21 +353,26 @@ async fn main() -> Result<()> {
     }
 
     // Load market metadata concurrently
-    let (r_arc, r_lrh, r_ent, r_hlm, r_bf) = tokio::join!(
+    let (r_arc, r_lrh, r_lmn, r_ent, r_hlm, r_bf) = tokio::join!(
         arcus.load_markets(&arc_syms),
         lighter.load_markets(&lrh_syms),
+        lighter_main.load_markets(&lmn_syms),
         entropy.load_markets(&ent_syms),
         hl_main.load_markets(&hl_main_syms),
         binance_f.load_markets(&bf_leader_syms),
     );
     r_arc?;
     r_lrh?;
+    r_lmn?;
     r_ent?;
     r_hlm?;
     r_bf?;
 
     if need_signers {
         lighter.refresh_nonce().await?;
+        if !lmn_syms.is_empty() && lighter_main.fetch_account_snapshot().await.is_ok() {
+            lighter_main.refresh_nonce().await?;
+        }
     }
 
     // Spawn WS streams & funding pollers
@@ -346,6 +389,14 @@ async fn main() -> Result<()> {
         cfg.general.funding_poll_sec,
         shutdown_rx.clone(),
     );
+    if !lmn_syms.is_empty() {
+        lighter_main.spawn_tasks(
+            market_tx.clone(),
+            ptx_opt.clone(),
+            cfg.general.funding_poll_sec,
+            shutdown_rx.clone(),
+        );
+    }
     if !ent_syms.is_empty() {
         entropy.spawn_ws(market_tx.clone(), ptx_opt.clone(), shutdown_rx.clone());
     }
@@ -377,6 +428,9 @@ async fn main() -> Result<()> {
     let mut adapters: HashMap<VenueId, Arc<dyn ExchangeAdapter>> = HashMap::new();
     adapters.insert(VenueId::Arcus, arcus);
     adapters.insert(VenueId::LighterRh, lighter);
+    if !lmn_syms.is_empty() {
+        adapters.insert(VenueId::LighterMain, lighter_main);
+    }
     if !ent_syms.is_empty() {
         adapters.insert(VenueId::EntropyIo, entropy);
     }
@@ -772,7 +826,7 @@ async fn run_flatten_legacy(
                     hl_main.send_taker_ioc(req).await
                 }
                 VenueId::LighterRh => lighter.send_taker_ioc(req).await,
-                VenueId::BinanceF => continue,
+                VenueId::LighterMain | VenueId::BinanceF => continue,
             };
             info!(
                 "[FLATTEN-LEG] {} {} {} qty={:.6} (ntl=${:.2}) -> status={:?} filled={:.6} avg={:?} err={:?}",

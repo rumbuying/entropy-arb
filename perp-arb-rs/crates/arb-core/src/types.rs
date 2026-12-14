@@ -8,6 +8,7 @@ use std::fmt;
 pub enum VenueId {
     Arcus,
     LighterRh,
+    LighterMain,
     EntropyIo,
     HlMain,
     BinanceF,
@@ -18,6 +19,7 @@ impl VenueId {
         match self {
             VenueId::Arcus => "arcus",
             VenueId::LighterRh => "lighter-rh",
+            VenueId::LighterMain => "lighter-main",
             VenueId::EntropyIo => "entropy-io",
             VenueId::HlMain => "hl-main",
             VenueId::BinanceF => "binance-f",

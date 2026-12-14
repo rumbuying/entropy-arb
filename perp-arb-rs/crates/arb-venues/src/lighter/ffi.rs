@@ -1,9 +1,14 @@
 use anyhow::{anyhow, Result};
 use libloading::{Library, Symbol};
+use parking_lot::Mutex;
 use std::ffi::{c_char, c_int, c_longlong, c_void, CStr, CString};
 use std::path::Path;
 use std::sync::mpsc as std_mpsc;
 use tokio::sync::oneshot;
+
+/// Process-wide CGO serialization guard so simultaneous Lighter-RH (chain 466324)
+/// and Lighter-Mainnet (chain 304) signer threads share the Go `.so` runtime safely.
+static CGO_LOCK: Mutex<()> = Mutex::new(());
 
 /// Exact C ABI structs from `lighter-signer-linux-amd64.h`.
 #[repr(C)]
@@ -130,6 +135,7 @@ impl LighterFfiSigner {
 
                         let c_url = CString::new(api_url)?;
                         let c_pk = CString::new(private_key_hex)?;
+                        let _g = CGO_LOCK.lock();
                         let err_ptr = f_create(
                             c_url.as_ptr() as *mut c_char,
                             c_pk.as_ptr() as *mut c_char,
@@ -146,6 +152,7 @@ impl LighterFfiSigner {
                                 return Err(anyhow!("Lighter CheckClient failed: {err}"));
                             }
                         }
+                        drop(_g);
                         Ok(lib)
                     }
                 })();
@@ -170,9 +177,11 @@ impl LighterFfiSigner {
                     while let Ok(cmd) = cmd_rx.recv() {
                         match cmd {
                             SignerCmd::AuthToken { deadline_sec, reply } => {
+                                let _g = CGO_LOCK.lock();
                                 let res = f_auth(deadline_sec, api_key_index, account_index);
                                 let s = take_c_string(res.str_ptr, f_free);
                                 let err = take_c_string(res.err_ptr, f_free);
+                                drop(_g);
                                 let out = match (s, err) {
                                     (_, Some(e)) if !e.is_empty() => Err(anyhow!("CreateAuthToken: {e}")),
                                     (Some(tok), _) => Ok(tok),
@@ -181,6 +190,7 @@ impl LighterFfiSigner {
                                 let _ = reply.send(out);
                             }
                             SignerCmd::SignCreateOrder { params, reply } => {
+                                let _g = CGO_LOCK.lock();
                                 let res = f_order(
                                     params.market_index,
                                     params.client_order_index,
@@ -202,10 +212,13 @@ impl LighterFfiSigner {
                                     api_key_index,
                                     account_index,
                                 );
-                                let _ = reply.send(decode_signed_tx(res, f_free));
+                                let out = decode_signed_tx(res, f_free);
+                                drop(_g);
+                                let _ = reply.send(out);
                             }
                             SignerCmd::SignCancelAll { market_index, nonce, reply } => {
                                 // Immediate cancel-all: time_in_force=0 (IMMEDIATE), time=0
+                                let _g = CGO_LOCK.lock();
                                 let res = f_cancel_all(
                                     0,
                                     0,
@@ -215,7 +228,9 @@ impl LighterFfiSigner {
                                     api_key_index,
                                     account_index,
                                 );
-                                let _ = reply.send(decode_signed_tx(res, f_free));
+                                let out = decode_signed_tx(res, f_free);
+                                drop(_g);
+                                let _ = reply.send(out);
                             }
                         }
                     }

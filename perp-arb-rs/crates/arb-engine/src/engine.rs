@@ -53,6 +53,7 @@ impl EntryBasisStore {
         match s {
             "arcus" => Some(VenueId::Arcus),
             "lighter-rh" => Some(VenueId::LighterRh),
+            "lighter-main" => Some(VenueId::LighterMain),
             "entropy-io" => Some(VenueId::EntropyIo),
             "hl-main" => Some(VenueId::HlMain),
             "binance-f" => Some(VenueId::BinanceF),
@@ -377,6 +378,7 @@ impl ArbEngine {
         }
         for v in [
             VenueId::HlMain,
+            VenueId::LighterMain,
             VenueId::LighterRh,
             VenueId::Arcus,
             VenueId::EntropyIo,
@@ -1950,6 +1952,7 @@ impl ArbEngine {
                     VenueId::EntropyIo,
                     VenueId::HlMain,
                     VenueId::LighterRh,
+                    VenueId::LighterMain,
                 ] {
                     let q = rm.position(v, sym);
                     if q.abs() > 1e-9 {
@@ -2004,12 +2007,16 @@ impl ArbEngine {
                 let ent = rm.position(VenueId::EntropyIo, sym);
                 let hlm = rm.position(VenueId::HlMain, sym);
                 let lrh = rm.position(VenueId::LighterRh, sym);
-                if arc.abs() + ent.abs() + hlm.abs() + lrh.abs() > 1e-9 {
+                let lmn = rm.position(VenueId::LighterMain, sym);
+                if arc.abs() + ent.abs() + hlm.abs() + lrh.abs() + lmn.abs() > 1e-9 {
+                    let mut p = String::new();
                     if hlm.abs() > 1e-9 {
-                        ps.push(format!("{sym}(H:{hlm:+.4} A:{arc:+.4} E:{ent:+.4} L:{lrh:+.4} net:{net:+.4})"));
-                    } else {
-                        ps.push(format!("{sym}(A:{arc:+.4} E:{ent:+.4} L:{lrh:+.4} net:{net:+.4})"));
+                        p.push_str(&format!("H:{hlm:+.4} "));
                     }
+                    if lmn.abs() > 1e-9 {
+                        p.push_str(&format!("LM:{lmn:+.4} "));
+                    }
+                    ps.push(format!("{sym}({p}A:{arc:+.4} E:{ent:+.4} L:{lrh:+.4} net:{net:+.4})"));
                 }
             }
             (rm.total_equity_usd(), rm.total_pnl_delta_usd(), ps.join(" "))

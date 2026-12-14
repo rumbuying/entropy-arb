@@ -1,7 +1,7 @@
-# perp-arb-rs v2 — Dual-Mode Parallel Configuration
-# Mode A (Primary, 24/7):       Cross-Venue Funding-Rate + Basis Carry Allocator (HL Main + Lighter-RH + Arcus)
+# perp-arb-rs v2.1 — Dual-Mode Parallel Configuration (4 Capital Pools: HL Unified + Arcus + Lighter-RH + Lighter Mainnet)
+# Mode A (Primary, 24/7):       Cross-Venue Funding-Rate + Basis Carry Allocator (HL Main + Lighter Mainnet + Lighter-RH + Arcus)
 # Mode B (Weekday Booster):     Mon-Fri US Regular (09:30-15:50 ET) 20ms USDC-USDC Sniper (Arcus 0bp Maker -> Entropy hl:io 0.90bp Taker)
-# Symbol sets for Mode A and Mode B are 100% DISJOINT; NEAR is strictly ignored!
+# Symbol sets for Mode A and Mode B are 100% DISJOINT!
 
 [general]
 lighter_signer_so = "vendor/lighter/lighter-signer-linux-amd64.so"
@@ -9,15 +9,14 @@ reconcile_sec = 15
 reconcile_grace_sec = 5
 funding_poll_sec = 30
 book_stale_ms = 20000
-# Strictly ignore pre-existing manual positions on Arcus (do not touch!)
-ignored_symbols = ["NEAR"]
+ignored_symbols = []
 
 [risk]
 min_free_margin_ratio = 0.28
 max_net_exposure_usd = 220.0
-max_global_exposure_usd = 450.0
+max_global_exposure_usd = 500.0
 daily_loss_limit_usd = 25.0
-# Lighter-RH ceiling ~40/min: hard cap 34/min with 12/min reserved for hedges/exits
+# Lighter ceiling ~40/min per account: hard cap 34/min with 12/min reserved for hedges/exits
 lighter_rpm_hard = 34
 lighter_rpm_hedge_reserve = 12
 max_hedge_failures = 3
@@ -29,7 +28,7 @@ symbol_cooldown_sec = 300
 [carry]
 enabled = true
 rebalance_interval_sec = 300
-max_active_positions = 4
+max_active_positions = 5
 position_notional_usd = 180.0
 min_entry_apr_pct = 20.0
 min_hist_apr_pct = 15.0
@@ -41,7 +40,7 @@ max_payback_hours = 48.0
 min_24h_vol_usd = 50000.0
 max_leg_spread_bps = 15.0
 slippage_bps = 35.0
-# 16s spacing guarantees HL & Arcus 1/10s drip pools + 15s reconcile refresh between sequential entries
+# 16s spacing guarantees HL & Arcus drip pools + 15s reconcile refresh between sequential entries
 entry_spacing_sec = 16
 take_profit_basis_bps = 25.0
 # Single-leg anti-liquidation auto-escape valve (evaluated every 15s with zero REST overhead)
@@ -51,83 +50,119 @@ min_liq_distance_pct = 45.0
 
 [[carry.candidates]]
 symbol = "XMR"
-venues = ["hl-main", "lighter-rh"]
+venues = ["hl-main", "lighter-main", "lighter-rh"]
+
+[[carry.candidates]]
+symbol = "TRUMP"
+venues = ["hl-main", "lighter-main"]
 
 [[carry.candidates]]
 symbol = "AAVE"
-venues = ["hl-main", "lighter-rh", "arcus"]
-
-[[carry.candidates]]
-symbol = "LIT"
-venues = ["hl-main", "lighter-rh", "arcus"]
-
-[[carry.candidates]]
-symbol = "WLD"
-venues = ["hl-main", "lighter-rh", "arcus"]
-
-[[carry.candidates]]
-symbol = "BNB"
-venues = ["hl-main", "lighter-rh", "arcus"]
-
-[[carry.candidates]]
-symbol = "XRP"
-venues = ["hl-main", "lighter-rh", "arcus"]
-
-[[carry.candidates]]
-symbol = "SUI"
-venues = ["hl-main", "lighter-rh", "arcus"]
-
-[[carry.candidates]]
-symbol = "DOGE"
-venues = ["hl-main", "lighter-rh", "arcus"]
-
-[[carry.candidates]]
-symbol = "UNI"
-venues = ["hl-main", "lighter-rh", "arcus"]
-
-[[carry.candidates]]
-symbol = "LINK"
-venues = ["hl-main", "lighter-rh", "arcus"]
-
-[[carry.candidates]]
-symbol = "ENA"
-venues = ["hl-main", "lighter-rh", "arcus"]
-
-[[carry.candidates]]
-symbol = "ZRO"
-venues = ["hl-main", "lighter-rh", "arcus"]
-
-[[carry.candidates]]
-symbol = "SOL"
-venues = ["hl-main", "lighter-rh", "arcus"]
-
-[[carry.candidates]]
-symbol = "HYPE"
-venues = ["hl-main", "lighter-rh", "arcus"]
-
-[[carry.candidates]]
-symbol = "INJ"
-venues = ["hl-main", "arcus"]
-
-[[carry.candidates]]
-symbol = "PENGU"
-venues = ["hl-main", "arcus"]
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
 
 [[carry.candidates]]
 symbol = "ONDO"
-venues = ["hl-main", "arcus"]
-
-[[carry.candidates]]
-symbol = "WLFI"
-venues = ["hl-main", "arcus"]
-
-[[carry.candidates]]
-symbol = "AVAX"
-venues = ["hl-main", "arcus"]
+venues = ["hl-main", "lighter-main", "arcus"]
 
 [[carry.candidates]]
 symbol = "STRK"
-venues = ["hl-main", "arcus"]
+venues = ["hl-main", "lighter-main", "arcus"]
+
+[[carry.candidates]]
+symbol = "ADA"
+venues = ["hl-main", "lighter-main", "arcus"]
+
+[[carry.candidates]]
+symbol = "WLD"
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+
+[[carry.candidates]]
+symbol = "FIL"
+venues = ["hl-main", "lighter-main"]
+
+[[carry.candidates]]
+symbol = "ICP"
+venues = ["hl-main", "lighter-main"]
+
+[[carry.candidates]]
+symbol = "DOT"
+venues = ["hl-main", "lighter-main"]
+
+[[carry.candidates]]
+symbol = "ARB"
+venues = ["hl-main", "lighter-main", "arcus"]
+
+[[carry.candidates]]
+symbol = "TAO"
+venues = ["hl-main", "lighter-main", "arcus"]
+
+[[carry.candidates]]
+symbol = "ETHFI"
+venues = ["hl-main", "lighter-main"]
+
+[[carry.candidates]]
+symbol = "NEAR"
+venues = ["hl-main", "lighter-main", "arcus"]
+
+[[carry.candidates]]
+symbol = "LIT"
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+
+[[carry.candidates]]
+symbol = "BNB"
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+
+[[carry.candidates]]
+symbol = "XRP"
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+
+[[carry.candidates]]
+symbol = "SUI"
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+
+[[carry.candidates]]
+symbol = "DOGE"
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+
+[[carry.candidates]]
+symbol = "UNI"
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+
+[[carry.candidates]]
+symbol = "LINK"
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+
+[[carry.candidates]]
+symbol = "ENA"
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+
+[[carry.candidates]]
+symbol = "ZRO"
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+
+[[carry.candidates]]
+symbol = "SOL"
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+
+[[carry.candidates]]
+symbol = "HYPE"
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+
+[[carry.candidates]]
+symbol = "INJ"
+venues = ["hl-main", "lighter-main", "arcus"]
+
+[[carry.candidates]]
+symbol = "PENGU"
+venues = ["hl-main", "lighter-main", "arcus"]
+
+[[carry.candidates]]
+symbol = "WLFI"
+venues = ["hl-main", "lighter-main", "arcus"]
+
+[[carry.candidates]]
+symbol = "AVAX"
+venues = ["hl-main", "lighter-main", "arcus"]
 
 # ==================== MODE B: MON-FRI US REGULAR (09:30-15:50 ET) 20ms USDC-USDC SNIPER ====================
 [maker]
@@ -166,7 +201,6 @@ metrics_bind = "127.0.0.1:9100"
 telegram_enabled = false
 
 # 5 Tightest/Deepest Overlapping US Equities: Arcus 0.00bp Maker (USDC) -> Entropy hl:io 0.90bp Taker (~20ms Tokyo, USDC)
-# Zero Lighter 300ms speed bump, zero USDG FX drift, +1 HL write quota earned per $1 hedged!
 [[symbols]]
 symbol = "NVDA"
 asset_class = "us-equity"

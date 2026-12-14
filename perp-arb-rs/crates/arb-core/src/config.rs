@@ -110,6 +110,8 @@ pub struct CarryCandidateConfig {
     #[serde(default)]
     pub lighter_symbol: Option<String>,
     #[serde(default)]
+    pub lighter_main_symbol: Option<String>,
+    #[serde(default)]
     pub arcus_symbol: Option<String>,
     #[serde(default)]
     pub entropy_symbol: Option<String>,

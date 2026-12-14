@@ -1,14 +1,14 @@
 # perp-arb-rs
 
 Lean, single-process, event-driven Rust multi-perp **Dual-Mode arbitrage engine** with a zero-dependency read-only web monitoring dashboard:
-- **Mode A (Primary · 24/7)**: Cross-Venue **Funding-Rate + Basis Carry Allocator** (`FundingCarryEngine`) across **Hyperliquid Main (`hl-main`)**, **Lighter-RH** (upgraded `v1.0.16` `int64` `market_id >= 4095`), and **Arcus**, capturing persistent 24h/72h annualized funding spreads (`>= 20%` live / `>= 15%` hist APR) with fee-payback & basis guards.
+- **Mode A (Primary · 24/7)**: Cross-Venue **Funding-Rate + Basis Carry Allocator** (`FundingCarryEngine`) across **Hyperliquid Main (`hl-main`)**, **Lighter Mainnet (`lighter-main`, 0 bp taker, chain 304)**, **Lighter-RH (`lighter-rh`, 0 bp taker, chain 466324, `v1.0.16` `int64` `market_id >= 4095`)**, and **Arcus**, capturing persistent 24h/72h annualized funding spreads (`>= 20%` live / `>= 15%` hist APR) with fee-payback, basis, and 15s single-leg anti-liquidation escape guards.
 - **Mode B (Weekday Booster · Mon–Fri `09:30–15:50 ET`)**: Low-latency **20 ms USDC–USDC US Equity Sniper** (`Arcus 0.00 bp Maker → Entropy hl:io 0.90 bp Taker`) across the 5 deepest overlapping equities (`NVDA`, `AAPL`, `GOOGL`, `SNDK`, `MU`), strictly disjoint from Mode A symbols with a 10-minute pre-close MOC auction guard (`15:50–16:00 ET` reduce-only).
 
 ## Highlights
 
 - **Single-process Rust (`~22 MB` RAM, `< 0.5 ms` `fill_to_send`)**: Replaces multi-process polling loops with shared WebSocket feeds, fixed-point `BTreeMap` orderbooks, and non-blocking Tokio execution.
-- **24/7 Funding-Rate + Basis Carry Allocator (`carry.rs`)**: Polls live + 24h/72h historical funding across `HL Main`, `Lighter-RH`, `Arcus`, and `Entropy hl:io`, filters fleeting spikes, enforces top-3 L2 depth & payback horizon (`<= 48h`), executes non-Lighter leg first with atomic rollback, persists portfolio & scanner state to `logs/carry_state.json`, and supports exact **Hyperliquid Unified Account** equity invariance (`MAIN.accountValue + IO.accountValue + (SPOT.total - SPOT.hold)`).
-- **Lighter `v1.0.16` 64-bit `MarketIndex` FFI**: Supports extended `market_id >= 4095` (`XMR`, `AAVE`, `WLD`, `SNDK`, `BNB`, `DOGE`, `LINK`, `UNI`, `ENA`, `ZRO`) on 0-fee Lighter-RH.
+- **24/7 Funding-Rate + Basis Carry Allocator (`carry.rs`)**: Polls live + 24h/72h historical funding across `HL Main`, `Lighter Mainnet`, `Lighter-RH`, `Arcus`, and `Entropy hl:io`, filters fleeting spikes, enforces top-3 L2 depth & payback horizon (`<= 48h`), executes non-Lighter leg first with atomic rollback, persists portfolio & scanner state to `logs/carry_state.json`, includes a 15s zero-REST single-leg anti-liquidation escape valve (`max_adverse_move_pct`, `min_liq_distance_pct`, `emergency_free_margin_ratio`), and supports exact **Hyperliquid Unified Account** equity invariance (`SPOT.total` already embeds real-time perp `uPnL`).
+- **Dual-Chain Lighter `v1.0.16` 64-bit `MarketIndex` FFI**: Process-wide CGO lock safely shares `lighter-signer-linux-amd64.so` across both **Lighter Mainnet** (`chain_id=304`) and **Lighter-RH** (`chain_id=466324`, including extended `market_id >= 4095`).
 - **USDG/USDC FX Stripping**: Tracks cross-sectional implied `USDC/USDG` basis (`UsdgBasisTracker`) and evaluates opening profitability against USDC-equivalent hedge BBO so static USDG peg discounts never generate phantom opening edge.
 - **Persistent `Entry-Basis` Unwind Iron Floor**: Persists weighted-average entry basis per `(maker_venue, symbol)` to `logs/entry_basis.json` and strictly enforces `exit_basis >= entry_basis + rt_fees + min_roundtrip_profit_bps` on reducing legs (with dust-free full-position clean close).
 - **Multi-Layer Toxic-Flow Defense**:
@@ -49,12 +49,13 @@ perp-arb-rs/
 2. **Environment Variables (`.env`)**:
    - `ARCUS_API_KEY`, `ARCUS_SECRET_KEY`, `ARCUS_ACCOUNT_INDEX` (optional, default `0`)
    - `LIGHTER_RH_API_KEY_INDEX`, `LIGHTER_RH_API_PRIVATE_KEY`, `LIGHTER_RH_ACCOUNT_INDEX`
-   - `HL_PRIVATE_KEY`, `HL_WALLET_ADDRESS` (or `ENTROPY_WALLET_ADDRESS`)
+   - `LIGHTER_API_KEY_INDEX`, `LIGHTER_API_PRIVATE_KEY`, `LIGHTER_ACCOUNT_INDEX` (optional: enables 0-fee Lighter Mainnet Carry pool)
+   - `HL_PRIVATE_KEY`, `HL_ACCOUNT_ADDRESS` (or `ENTROPY_WALLET_ADDRESS`)
 
 ## Build & Test
 
 ```bash
-# Run full unit test suite (34 offline tests across all crates)
+# Run full unit test suite (36 offline tests across all crates)
 cargo test --offline --workspace
 
 # Build optimized release binary

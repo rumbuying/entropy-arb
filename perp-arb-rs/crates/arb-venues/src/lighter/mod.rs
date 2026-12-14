@@ -27,6 +27,10 @@ pub const LIGHTER_RH_REST_URL: &str = "https://api.rh.lighter.xyz";
 pub const LIGHTER_RH_WS_URL: &str = "wss://api.rh.lighter.xyz/stream";
 pub const LIGHTER_RH_CHAIN_ID: i32 = 466324;
 
+pub const LIGHTER_MAIN_REST_URL: &str = "https://mainnet.zklighter.elliot.ai";
+pub const LIGHTER_MAIN_WS_URL: &str = "wss://mainnet.zklighter.elliot.ai/stream";
+pub const LIGHTER_MAIN_CHAIN_ID: i32 = 304;
+
 const ORDER_TYPE_MARKET: i32 = 1;
 const TIF_IOC: i32 = 0;
 const DEFAULT_IOC_EXPIRY: i64 = 0;
@@ -95,6 +99,9 @@ struct TerminalOrderInfo {
 }
 
 pub struct LighterRhAdapter {
+    venue: VenueId,
+    rest_url: String,
+    ws_url: String,
     http: Client,
     signer: Option<Arc<LighterFfiSigner>>,
     books: SharedBooks,
@@ -129,6 +136,29 @@ impl LighterRhAdapter {
         rpm_hard: usize,
         rpm_hedge_reserve: usize,
     ) -> Self {
+        Self::new_with_endpoint(
+            VenueId::LighterRh,
+            LIGHTER_RH_REST_URL.to_string(),
+            LIGHTER_RH_WS_URL.to_string(),
+            signer,
+            books,
+            specs,
+            rpm_hard,
+            rpm_hedge_reserve,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_endpoint(
+        venue: VenueId,
+        rest_url: String,
+        ws_url: String,
+        signer: Option<Arc<LighterFfiSigner>>,
+        books: SharedBooks,
+        specs: SharedSpecs,
+        rpm_hard: usize,
+        rpm_hedge_reserve: usize,
+    ) -> Self {
         let http = Client::builder()
             .pool_idle_timeout(Duration::from_secs(75))
             .tcp_keepalive(Duration::from_secs(20))
@@ -137,6 +167,9 @@ impl LighterRhAdapter {
             .build()
             .expect("reqwest client");
         Self {
+            venue,
+            rest_url,
+            ws_url,
             http,
             signer,
             books,
@@ -165,7 +198,7 @@ impl LighterRhAdapter {
         }
         let body: Value = self
             .http
-            .get(format!("{LIGHTER_RH_REST_URL}/api/v1/orderBooks"))
+            .get(format!("{}/api/v1/orderBooks", self.rest_url))
             .send()
             .await?
             .error_for_status()?
@@ -174,7 +207,7 @@ impl LighterRhAdapter {
         let obs = body
             .get("order_books")
             .and_then(|v| v.as_array())
-            .ok_or_else(|| anyhow!("Lighter-RH orderBooks missing"))?;
+            .ok_or_else(|| anyhow!("[{}] orderBooks missing", self.venue))?;
 
         let mut loaded = Vec::new();
         for (sym, ov) in symbols {
@@ -192,8 +225,8 @@ impl LighterRhAdapter {
                 let mid = ob["market_id"].as_i64().unwrap_or(-1);
                 if mid < 0 || mid == 255 {
                     warn!(
-                        "[lighter-rh] skipping {} (invalid/nil market_id={})",
-                        sym, mid
+                        "[{}] skipping {} (invalid/nil market_id={})",
+                        self.venue, sym, mid
                     );
                     continue;
                 }
@@ -219,7 +252,7 @@ impl LighterRhAdapter {
                     * 1e4;
 
                 let spec = InstrumentSpec {
-                    venue: VenueId::LighterRh,
+                    venue: self.venue,
                     symbol: sym.clone(),
                     venue_symbol: want.clone(),
                     market_id: mid,
@@ -236,20 +269,20 @@ impl LighterRhAdapter {
                 };
                 self.specs
                     .write()
-                    .insert((VenueId::LighterRh, sym.clone()), spec);
+                    .insert((self.venue, sym.clone()), spec);
                 self.books
                     .write()
-                    .entry((VenueId::LighterRh, sym.clone()))
+                    .entry((self.venue, sym.clone()))
                     .or_insert_with(OrderBook::new);
                 self.id_to_sym.write().insert(mid, sym.clone());
                 self.sym_to_id.write().insert(sym.clone(), mid);
                 info!(
-                    "[lighter-rh] loaded {} -> {} market_id={} px_dec={} sz_dec={} min_base={} min_ntl=${} fee={}/{}bp",
-                    sym, want, mid, px_dec, sz_dec, min_base, min_quote, maker_fee, taker_fee
+                    "[{}] loaded {} -> {} market_id={} px_dec={} sz_dec={} min_base={} min_ntl=${} fee={}/{}bp",
+                    self.venue, sym, want, mid, px_dec, sz_dec, min_base, min_quote, maker_fee, taker_fee
                 );
                 loaded.push(sym.clone());
             } else {
-                warn!("[lighter-rh] symbol {} not found active", sym);
+                warn!("[{}] symbol {} not found active", self.venue, sym);
             }
         }
         Ok(loaded)
@@ -260,7 +293,7 @@ impl LighterRhAdapter {
         let _guard = self.nonce_refresh_lock.lock().await;
         let body: Value = self
             .http
-            .get(format!("{LIGHTER_RH_REST_URL}/api/v1/nextNonce"))
+            .get(format!("{}/api/v1/nextNonce", self.rest_url))
             .query(&[
                 ("account_index", signer.account_index.to_string()),
                 ("api_key_index", signer.api_key_index.to_string()),
@@ -276,7 +309,7 @@ impl LighterRhAdapter {
             .ok_or_else(|| anyhow!("nextNonce response missing nonce: {}", body))?;
         self.nonce.store(next, Ordering::SeqCst);
         self.nonce_init.store(true, Ordering::SeqCst);
-        info!("[lighter-rh] nonce synced -> {}", next);
+        info!("[{}] nonce synced -> {}", self.venue, next);
         Ok(next)
     }
 
@@ -334,7 +367,7 @@ impl LighterRhAdapter {
             // Lighter `/api/v1/funding-rates` reports 8-hour funding fractions; divide by 8 for hourly parity with Arcus/HL.
             let hourly_rate = rate_8h / 8.0;
             let _ = market_tx.send(MarketEvent::Funding(FundingUpdate {
-                venue: VenueId::LighterRh,
+                venue: self.venue,
                 symbol: sym.clone(),
                 hourly_rate,
                 mark_px: None,
@@ -360,7 +393,7 @@ impl LighterRhAdapter {
                     _ = iv.tick() => {
                         if let Ok(resp) = this
                             .http
-                            .get(format!("{LIGHTER_RH_REST_URL}/api/v1/funding-rates"))
+                            .get(format!("{}/api/v1/funding-rates", this.rest_url))
                             .send()
                             .await
                         {
@@ -368,7 +401,7 @@ impl LighterRhAdapter {
                                 let n = this.parse_funding_rates_payload(&body, now_us(), &market_tx);
                                 if !logged_init && n > 0 {
                                     logged_init = true;
-                                    info!("[lighter-rh] hourly funding feed active ({} markets)", n);
+                                    info!("[{}] hourly funding feed active ({} markets)", this.venue, n);
                                 }
                             }
                         }
@@ -390,17 +423,17 @@ impl LighterRhAdapter {
         tokio::spawn(async move {
             let mut backoff_ms = 500u64;
             while !*shutdown.borrow() {
-                match tokio_tungstenite::connect_async(LIGHTER_RH_WS_URL).await {
+                match tokio_tungstenite::connect_async(&this.ws_url).await {
                     Ok((ws_stream, _)) => {
                         backoff_ms = 500;
-                        info!("[lighter-rh] public WS connected");
+                        info!("[{}] public WS connected", this.venue);
                         let (mut sink, mut read) = ws_stream.split();
                         let mut nonces: HashMap<i64, (Option<i64>, bool)> = HashMap::new();
 
                         {
                             let mut books = this.books.write();
                             for ((v, _), b) in books.iter_mut() {
-                                if *v == VenueId::LighterRh {
+                                if *v == this.venue {
                                     b.clear();
                                 }
                             }
@@ -434,13 +467,13 @@ impl LighterRhAdapter {
                                                             let _ = sink.send(Message::Text(sub.to_string())).await;
                                                         }
                                                         this.public_ready.store(true, Ordering::SeqCst);
-                                                        let _ = market_tx.send(MarketEvent::StreamUp(VenueId::LighterRh));
+                                                        let _ = market_tx.send(MarketEvent::StreamUp(this.venue));
                                                     }
                                                     "ping" => {
                                                         let _ = sink.send(Message::Text(r#"{"type":"pong"}"#.into())).await;
                                                         let mut books = this.books.write();
                                                         for ((vid, _), b) in books.iter_mut() {
-                                                            if *vid == VenueId::LighterRh {
+                                                            if *vid == this.venue {
                                                                 b.touch();
                                                             }
                                                         }
@@ -450,7 +483,7 @@ impl LighterRhAdapter {
                                                     }
                                                     "update/order_book" => {
                                                         if let Some(resub_mid) = this.handle_book_msg(&v, false, &mut nonces, &market_tx) {
-                                                            warn!("[lighter-rh] diff gap on market_id={} — resubscribing", resub_mid);
+                                                            warn!("[{}] diff gap on market_id={} — resubscribing", this.venue, resub_mid);
                                                             let _ = sink.send(Message::Text(json!({"type":"unsubscribe","channel":format!("order_book/{resub_mid}")}).to_string())).await;
                                                             let _ = sink.send(Message::Text(json!({"type":"subscribe","channel":format!("order_book/{resub_mid}")}).to_string())).await;
                                                         }
@@ -465,14 +498,14 @@ impl LighterRhAdapter {
                                         Some(Ok(Message::Pong(_))) => {
                                             let mut books = this.books.write();
                                             for ((vid, _), b) in books.iter_mut() {
-                                                if *vid == VenueId::LighterRh {
+                                                if *vid == this.venue {
                                                     b.touch();
                                                 }
                                             }
                                         }
                                         Some(Ok(Message::Close(_))) | None => break,
                                         Some(Err(e)) => {
-                                            warn!("[lighter-rh] public WS error: {}", e);
+                                            warn!("[{}] public WS error: {}", this.venue, e);
                                             break;
                                         }
                                         _ => {}
@@ -481,10 +514,10 @@ impl LighterRhAdapter {
                             }
                         }
                         this.public_ready.store(false, Ordering::SeqCst);
-                        let _ = market_tx.send(MarketEvent::StreamDown(VenueId::LighterRh));
+                        let _ = market_tx.send(MarketEvent::StreamDown(this.venue));
                     }
                     Err(e) => {
-                        warn!("[lighter-rh] public WS connect err: {} — retry in {}ms", e, backoff_ms);
+                        warn!("[{}] public WS connect err: {} — retry in {}ms", this.venue, e, backoff_ms);
                     }
                 }
                 if *shutdown.borrow() {
@@ -534,12 +567,12 @@ impl LighterRhAdapter {
             let asks = parse_side("asks");
             {
                 let mut books = self.books.write();
-                if let Some(b) = books.get_mut(&(VenueId::LighterRh, sym.clone())) {
+                if let Some(b) = books.get_mut(&(self.venue, sym.clone())) {
                     b.apply_snapshot(bids, asks, n.unwrap_or(0) as u64);
                 }
             }
             let _ = market_tx.send(MarketEvent::BookUpdated {
-                venue: VenueId::LighterRh,
+                venue: self.venue,
                 symbol: sym,
                 recv_ts_us: recv_ts,
             });
@@ -555,7 +588,7 @@ impl LighterRhAdapter {
         if let (Some(p), Some(b)) = (prev, begin) {
             if b > p + 1 {
                 nonces.insert(mid, (None, false));
-                if let Some(bk) = self.books.write().get_mut(&(VenueId::LighterRh, sym)) {
+                if let Some(bk) = self.books.write().get_mut(&(self.venue, sym)) {
                     bk.clear();
                 }
                 return Some(mid);
@@ -569,11 +602,12 @@ impl LighterRhAdapter {
         let mut crossed = false;
         {
             let mut books = self.books.write();
-            if let Some(b) = books.get_mut(&(VenueId::LighterRh, sym.clone())) {
+            if let Some(b) = books.get_mut(&(self.venue, sym.clone())) {
                 b.apply_delta(bids, asks, end.unwrap_or(0) as u64);
                 if b.is_crossed() {
                     warn!(
-                        "[lighter-rh] crossed book on {} (bid={:?} ask={:?}) — resubscribing",
+                        "[{}] crossed book on {} (bid={:?} ask={:?}) — resubscribing",
+                        self.venue,
                         sym,
                         b.best_bid(),
                         b.best_ask()
@@ -586,14 +620,14 @@ impl LighterRhAdapter {
         if crossed {
             nonces.insert(mid, (None, false));
             let _ = market_tx.send(MarketEvent::BookUpdated {
-                venue: VenueId::LighterRh,
+                venue: self.venue,
                 symbol: sym,
                 recv_ts_us: recv_ts,
             });
             return Some(mid);
         }
         let _ = market_tx.send(MarketEvent::BookUpdated {
-            venue: VenueId::LighterRh,
+            venue: self.venue,
             symbol: sym,
             recv_ts_us: recv_ts,
         });
@@ -616,18 +650,18 @@ impl LighterRhAdapter {
                 let auth_token = match signer.create_auth_token(3600).await {
                     Ok(t) => t,
                     Err(e) => {
-                        warn!("[lighter-rh] create_auth_token failed: {}", e);
+                        warn!("[{}] create_auth_token failed: {}", this.venue, e);
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         continue;
                     }
                 };
-                match tokio_tungstenite::connect_async(LIGHTER_RH_WS_URL).await {
+                match tokio_tungstenite::connect_async(&this.ws_url).await {
                     Ok((ws_stream, _)) => {
                         backoff_ms = 500;
                         let connected_at = Instant::now();
                         let mut last_rx = Instant::now();
                         let mut planned_refresh = false;
-                        info!("[lighter-rh] private WS connected");
+                        info!("[{}] private WS connected", this.venue);
                         let (mut ws_sink, mut ws_read) = ws_stream.split();
                         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
                         let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -674,13 +708,13 @@ impl LighterRhAdapter {
                                 }
                                 _ = refresh_iv.tick() => {
                                     if last_rx.elapsed() > Duration::from_secs(45) {
-                                        warn!("[lighter-rh] private WS ping timeout (>45s silent) — reconnecting");
+                                        warn!("[{}] private WS ping timeout (>45s silent) — reconnecting", this.venue);
                                         break;
                                     }
                                     if connected_at.elapsed() >= Duration::from_secs(AUTH_REFRESH_SEC)
                                         && this.pending_orders.lock().is_empty()
                                     {
-                                        info!("[lighter-rh] refreshing private WS auth token");
+                                        info!("[{}] refreshing private WS auth token", this.venue);
                                         planned_refresh = true;
                                         break;
                                     }
@@ -708,8 +742,8 @@ impl LighterRhAdapter {
                                                     }
                                                     "subscribed/account_orders" | "update/account_orders" => {
                                                         if !this.private_ready.swap(true, Ordering::SeqCst) {
-                                                            info!("[lighter-rh] account_orders stream ready");
-                                                            let _ = private_tx.send(PrivateEvent::StreamReady(VenueId::LighterRh));
+                                                            info!("[{}] account_orders stream ready", this.venue);
+                                                            let _ = private_tx.send(PrivateEvent::StreamReady(this.venue));
                                                         }
                                                         this.handle_account_orders(&v, &private_tx);
                                                     }
@@ -733,7 +767,7 @@ impl LighterRhAdapter {
                                         }
                                         Some(Ok(Message::Close(_))) | None => break,
                                         Some(Err(e)) => {
-                                            warn!("[lighter-rh] private WS err: {}", e);
+                                            warn!("[{}] private WS err: {}", this.venue, e);
                                             break;
                                         }
                                         _ => {}
@@ -745,13 +779,13 @@ impl LighterRhAdapter {
                         *this.priv_ws_tx.write() = None;
                         this.private_ready.store(false, Ordering::SeqCst);
                         this.pending_sendtx.lock().clear();
-                        let _ = private_tx.send(PrivateEvent::StreamDown(VenueId::LighterRh));
+                        let _ = private_tx.send(PrivateEvent::StreamDown(this.venue));
                         if planned_refresh && !*shutdown.borrow() {
                             continue;
                         }
                     }
                     Err(e) => {
-                        warn!("[lighter-rh] private WS connect err: {} — retry in {}ms", e, backoff_ms);
+                        warn!("[{}] private WS connect err: {} — retry in {}ms", this.venue, e, backoff_ms);
                     }
                 }
                 if *shutdown.borrow() {
@@ -816,7 +850,7 @@ impl LighterRhAdapter {
                 if let Some(sym) = self.id_to_sym.read().get(&mid).cloned() {
                     let is_ask = o.get("is_ask").and_then(|v| v.as_bool()).unwrap_or(false);
                     let _ = private_tx.send(PrivateEvent::OrderUpdate(OrderUpdateEvent {
-                        venue: VenueId::LighterRh,
+                        venue: self.venue,
                         symbol: sym,
                         order_id: o
                             .get("order_index")
@@ -874,7 +908,7 @@ impl LighterRhAdapter {
                             if err_code == Some(NONCE_ERROR_CODE) {
                                 return Ok(val);
                             }
-                            debug!("[lighter-rh] WS sendtx non-200 ({}) — falling back to REST", val);
+                            debug!("[{}] WS sendtx non-200 ({}) — falling back to REST", self.venue, val);
                         }
                         _ => {
                             self.pending_sendtx.lock().remove(&req_id);
@@ -889,7 +923,7 @@ impl LighterRhAdapter {
         // 2. Fallback: warm HTTP POST /api/v1/sendTx (form-urlencoded)
         let resp = self
             .http
-            .post(format!("{LIGHTER_RH_REST_URL}/api/v1/sendTx"))
+            .post(format!("{}/api/v1/sendTx", self.rest_url))
             .form(&[
                 ("tx_type", tx_type.to_string()),
                 ("tx_info", tx_info.to_string()),
@@ -920,7 +954,7 @@ impl LighterRhAdapter {
 #[async_trait]
 impl ExchangeAdapter for LighterRhAdapter {
     fn venue_id(&self) -> VenueId {
-        VenueId::LighterRh
+        self.venue
     }
 
     fn supports_maker(&self) -> bool {
@@ -978,7 +1012,7 @@ impl ExchangeAdapter for LighterRhAdapter {
             Some(s) => self
                 .specs
                 .read()
-                .get(&(VenueId::LighterRh, s.to_string()))
+                .get(&(self.venue, s.to_string()))
                 .map(|sp| sp.market_id)
                 .unwrap_or(255),
             None => 255,
@@ -1030,7 +1064,7 @@ impl ExchangeAdapter for LighterRhAdapter {
                 fill_ts_us: now_us(),
             };
         }
-        let spec = match self.specs.read().get(&(VenueId::LighterRh, req.symbol.clone())).cloned() {
+        let spec = match self.specs.read().get(&(self.venue, req.symbol.clone())).cloned() {
             Some(s) => s,
             None => {
                 return TakerOutcome {
@@ -1118,7 +1152,7 @@ impl ExchangeAdapter for LighterRhAdapter {
                             .unwrap_or(200);
                         let resp_str = resp.to_string().to_lowercase();
                         if attempt == 0 && (code == NONCE_ERROR_CODE || resp_str.contains("invalid nonce")) {
-                            warn!("[lighter-rh] invalid nonce (21104) — refreshing and retrying once");
+                            warn!("[{}] invalid nonce (21104) — refreshing and retrying once", self.venue);
                             let _ = self.refresh_nonce().await;
                             continue;
                         }
@@ -1211,7 +1245,7 @@ impl ExchangeAdapter for LighterRhAdapter {
             }
             _ => {
                 self.pending_orders.lock().remove(&coi);
-                warn!("[lighter-rh] settle timeout for coi={}", coi);
+                warn!("[{}] settle timeout for coi={}", self.venue, coi);
                 TakerOutcome {
                     status: OrderStatus::Unknown,
                     order_id: Some(coi.to_string()),
@@ -1233,7 +1267,7 @@ impl ExchangeAdapter for LighterRhAdapter {
         let signer = self.signer.as_ref().ok_or_else(|| anyhow!("no signer"))?;
         let body: Value = self
             .http
-            .get(format!("{LIGHTER_RH_REST_URL}/api/v1/account"))
+            .get(format!("{}/api/v1/account", self.rest_url))
             .query(&[
                 ("by", "index"),
                 ("value", &signer.account_index.to_string()),
@@ -1247,7 +1281,7 @@ impl ExchangeAdapter for LighterRhAdapter {
             .get("accounts")
             .and_then(|a| a.as_array())
             .and_then(|a| a.first())
-            .ok_or_else(|| anyhow!("Lighter-RH account not found"))?;
+            .ok_or_else(|| anyhow!("[{}] account not found", self.venue))?;
         let total = parse_val_f64(acct.get("total_asset_value"));
         let coll = parse_val_f64(acct.get("collateral"));
         let avail = parse_val_f64(acct.get("available_balance"));
@@ -1278,7 +1312,7 @@ impl ExchangeAdapter for LighterRhAdapter {
             }
         }
         Ok(AccountSnapshot {
-            venue: Some(VenueId::LighterRh),
+            venue: Some(self.venue),
             equity_usd: total,
             free_collateral_usd: avail,
             margin_used_usd: (coll - avail).max(0.0),
