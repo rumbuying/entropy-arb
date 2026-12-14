@@ -1,0 +1,22 @@
+[Unit]
+Description=Entropy Perp Grid Engine (Rust Unified Multi-Venue)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/code/entropy/perp-grid-rs
+ExecStart=/root/code/entropy/perp-grid-rs/target/release/grid-bot \
+    --config /root/code/entropy/perp-grid-rs/config/grid.toml \
+    --env-file /root/code/entropy/perp-grid-rs/.env \
+    --live
+Restart=always
+RestartSec=3
+KillSignal=SIGINT
+TimeoutStopSec=15
+LimitNOFILE=65536
+MemoryMax=512M
+Environment=RUST_LOG=info,grid_engine=info,grid_venues=info,grid_web=info
+
+[Install]
+WantedBy=multi-user.target

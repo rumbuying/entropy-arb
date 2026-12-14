@@ -1,0 +1,37 @@
+# perp-grid-rs configuration example
+# Copy to config/grid.toml and customize as needed.
+# Secrets NEVER belong in this file — place them in .env (mode 0600).
+
+[server]
+# Local HTTP bind address for embedded Web UI & REST API.
+# Note: during parallel dry-run testing alongside legacy Python grid services
+# (which occupy 8789..8792), override with --bind 127.0.0.1:8799.
+bind = "127.0.0.1:8789"
+db_path = "data/perp-grid.sqlite3"
+lighter_so_path = "vendor/lighter/lighter-signer-linux-amd64.so"
+
+[limits]
+# Hard per-grid and total portfolio initial margin caps (USD)
+max_grid_margin_usd = 10000.0
+max_total_margin_usd = 50000.0
+# Authoritative REST reconcile cadence (seconds); WS handles sub-second fills
+reconcile_interval_secs = 15
+# Funding fee & equity snapshot cadence (seconds)
+accounting_interval_secs = 300
+# Only emit alert if a grid stays DEGRADED continuously for this duration
+degraded_alert_after_secs = 300
+
+[venues]
+mainnet = true
+bulk = true
+hyperliquid = true
+lighter = true
+lighter_rh = false
+arcus = true
+ondo = true
+
+[alerts]
+# Minimum cooldown between duplicate alerts of the same key (seconds)
+dedup_cooldown_secs = 300
+# Optional: set via env vars GRID_TELEGRAM_BOT_TOKEN, GRID_TELEGRAM_CHAT_ID,
+# GRID_ALERT_WEBHOOK_URL instead of hardcoding here.

@@ -1,0 +1,30 @@
+# perp-grid-rs active configuration
+# Secrets belong strictly in /root/code/entropy/perp-grid-rs/.env (chmod 600).
+
+[server]
+bind = "127.0.0.1:8789"
+db_path = "data/perp-grid.sqlite3"
+lighter_so_path = "vendor/lighter/lighter-signer-linux-amd64.so"
+
+[limits]
+max_grid_margin_usd = 10000.0
+max_total_margin_usd = 50000.0
+reconcile_interval_secs = 15
+# Funding fee & equity snapshot cadence (seconds)
+accounting_interval_secs = 60
+degraded_alert_after_secs = 300
+# Portfolio-level cross-margin safety guards (Passivbot TWE style)
+max_venue_twe = 4.0
+min_venue_free_margin_ratio = 0.20
+
+[venues]
+mainnet = true
+bulk = true
+hyperliquid = true
+lighter = true
+lighter_rh = false
+arcus = true
+ondo = true
+
+[alerts]
+dedup_cooldown_secs = 300

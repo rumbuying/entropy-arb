@@ -1,0 +1,8 @@
+[package]
+name = "grid-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true

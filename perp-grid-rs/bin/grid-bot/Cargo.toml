@@ -1,0 +1,20 @@
+[package]
+name = "grid-bot"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+dotenvy.workspace = true
+grid-core = { path = "../../crates/grid-core" }
+grid-engine = { path = "../../crates/grid-engine" }
+grid-store = { path = "../../crates/grid-store" }
+grid-venues = { path = "../../crates/grid-venues" }
+grid-web = { path = "../../crates/grid-web" }
+parking_lot.workspace = true
+serde.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

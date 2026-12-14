@@ -1,0 +1,11 @@
+/target
+/.cargo-home
+/data
+/logs
+/vendor/lighter/*.so
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.log
+*.jsonl
+.env
