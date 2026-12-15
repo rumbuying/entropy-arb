@@ -1,0 +1,1020 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>entropy · 量化总账本（日 / 月 / 年收益）</title>
+<script>
+(function () {
+  try {
+    var t = localStorage.getItem("entropy-theme")
+      || localStorage.getItem("grid-rs-theme")
+      || localStorage.getItem("arb-rs-theme")
+      || localStorage.getItem("vol-rs-theme");
+    if (t === "dark") document.documentElement.classList.add("dark");
+  } catch (e) {}
+})();
+</script>
+<style>
+  :root {
+    --bg: #f6f8fb;
+    --header-bg: rgba(255, 255, 255, 0.86);
+    --panel: #ffffff;
+    --panel-soft: #f8fafd;
+    --panel-hover: #f2f6fc;
+    --border: #e7ecf3;
+    --border-strong: #d5dde8;
+    --line: #eef2f7;
+    --shadow: 0 1px 2px rgba(15, 23, 42, 0.03), 0 8px 24px rgba(15, 23, 42, 0.035);
+    --text: #0f172a;
+    --dim: #526071;
+    --muted: #8b98a9;
+    --accent: #0d9488;
+    --accent-soft: rgba(13, 148, 136, 0.10);
+    --green: #059669;
+    --green-soft: rgba(5, 150, 105, 0.10);
+    --red: #dc2626;
+    --red-soft: rgba(220, 38, 38, 0.10);
+    --yellow: #b45309;
+    --yellow-soft: rgba(217, 119, 6, 0.11);
+    --blue: #2563eb;
+    --blue-soft: rgba(37, 99, 235, 0.10);
+    --purple: #7c3aed;
+    --purple-soft: rgba(124, 58, 237, 0.10);
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+    --radius: 12px;
+  }
+  html.dark {
+    --bg: #0b0e13;
+    --header-bg: rgba(15, 19, 27, 0.88);
+    --panel: #111620;
+    --panel-soft: #0d1119;
+    --panel-hover: #171d2a;
+    --border: #1e2533;
+    --border-strong: #2c3649;
+    --line: #181f2c;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.28), 0 8px 24px rgba(0, 0, 0, 0.22);
+    --text: #e6ebf2;
+    --dim: #94a3b8;
+    --muted: #64748b;
+    --accent: #2dd4bf;
+    --accent-soft: rgba(45, 212, 191, 0.13);
+    --green: #34d399;
+    --green-soft: rgba(52, 211, 153, 0.13);
+    --red: #f87171;
+    --red-soft: rgba(248, 113, 113, 0.13);
+    --yellow: #fbbf24;
+    --yellow-soft: rgba(251, 191, 36, 0.13);
+    --blue: #60a5fa;
+    --blue-soft: rgba(96, 165, 250, 0.13);
+    --purple: #a78bfa;
+    --purple-soft: rgba(167, 139, 250, 0.13);
+  }
+
+  * { box-sizing: border-box; }
+  html { background: var(--bg); color-scheme: light; }
+  html.dark { color-scheme: dark; }
+  body {
+    margin: 0; min-height: 100vh;
+    background: var(--bg); color: var(--text);
+    font: 13.5px/1.55 var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: inherit; text-decoration: none; }
+
+  header {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    min-height: 56px; padding: 8px 24px;
+    border-bottom: 1px solid var(--border);
+    background: var(--header-bg);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    position: sticky; top: 0; z-index: 30;
+  }
+  .brand { display: inline-flex; align-items: center; gap: 8px; margin-right: 4px; }
+  .mark {
+    width: 11px; height: 11px; border-radius: 3px;
+    background: linear-gradient(135deg, var(--accent), var(--blue));
+  }
+  header b { font-size: 15px; font-weight: 600; letter-spacing: -.2px; }
+  header .sub { color: var(--muted); font-size: 12px; }
+  .spacer { flex: 1; }
+
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
+    background: var(--panel-soft); border: 1px solid var(--border);
+    font-family: var(--mono); font-variant-numeric: tabular-nums;
+    white-space: nowrap; transition: all .15s ease;
+  }
+  .pill:hover { border-color: var(--border-strong); color: var(--text); }
+  .pill.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .pill.on { background: var(--green-soft); border-color: transparent; color: var(--green); }
+  .pill.bad { background: var(--red-soft); border-color: transparent; color: var(--red); }
+  .pill.info { background: var(--blue-soft); border-color: transparent; color: var(--blue); }
+  .pill.warn { background: var(--yellow-soft); border-color: transparent; color: var(--yellow); }
+  .pill .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+
+  .clock { font-family: var(--mono); font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .btn {
+    background: var(--panel); color: var(--dim); border: 1px solid var(--border);
+    border-radius: 7px; padding: 5px 11px; font-size: 12px; cursor: pointer;
+    font-family: var(--sans); font-weight: 500; transition: all .15s ease;
+  }
+  .btn:hover { color: var(--text); border-color: var(--border-strong); background: var(--panel-soft); }
+  .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .btn.primary:hover { filter: brightness(0.94); color: #fff; }
+  .btn.danger { color: var(--red); border-color: transparent; background: var(--red-soft); padding: 2px 7px; font-size: 11px; }
+
+  main { max-width: 1360px; margin: 0 auto; padding: 20px 24px 56px; }
+
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 16px; }
+  .grid-2 { display: grid; grid-template-columns: 1.25fr 1fr; gap: 14px; margin-bottom: 16px; }
+  .grid-2-eq { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 16px; }
+  @media (max-width: 1080px) {
+    .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-2, .grid-2-eq { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 640px) {
+    .grid-4 { grid-template-columns: 1fr; }
+    header { padding: 8px 14px; }
+    main { padding: 14px 14px 36px; }
+  }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 16px 18px; box-shadow: var(--shadow);
+  }
+  .card-title {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 12.5px; font-weight: 600; color: var(--dim); margin-bottom: 10px;
+  }
+  .card-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .big {
+    font-family: var(--mono); font-size: 25px; font-weight: 600;
+    line-height: 1.2; letter-spacing: -.5px; font-variant-numeric: tabular-nums;
+  }
+  .subline {
+    margin-top: 8px; font-size: 11.5px; color: var(--dim);
+    display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    font-family: var(--mono); font-variant-numeric: tabular-nums;
+  }
+  .subline b { color: var(--text); font-weight: 600; }
+
+  .pos { color: var(--green); }
+  .neg { color: var(--red); }
+  .muted { color: var(--muted); }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  /* Category Matrix Cards */
+  .cat-card { padding: 14px 16px; }
+  .cat-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+  .cat-name { display: flex; align-items: center; gap: 7px; font-weight: 600; font-size: 13.5px; }
+  .swatch { width: 9px; height: 9px; border-radius: 3px; display: inline-block; }
+  .cat-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .cat-cell {
+    background: var(--panel-soft); border: 1px solid var(--border);
+    border-radius: 8px; padding: 7px 9px;
+  }
+  .cat-cell .k { font-size: 10.5px; color: var(--muted); }
+  .cat-cell .v { font-family: var(--mono); font-size: 14px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .cat-cell .s { font-family: var(--mono); font-size: 10.5px; color: var(--muted); margin-top: 1px; }
+
+  /* Controls toolbar */
+  .toolbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    margin-bottom: 14px; padding: 12px 16px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  }
+  .seg-group { display: inline-flex; background: var(--panel-soft); border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 2px; }
+  .seg-btn {
+    border: 0; background: transparent; color: var(--dim);
+    padding: 5px 12px; border-radius: 6px; font-size: 12px; font-weight: 500;
+    cursor: pointer; font-family: var(--sans); transition: all .15s ease;
+  }
+  .seg-btn:hover { color: var(--text); }
+  .seg-btn.active { background: var(--panel); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
+  .date-inputs { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--dim); }
+  .date-inputs input {
+    background: var(--panel-soft); border: 1px solid var(--border); color: var(--text);
+    border-radius: 6px; padding: 4px 8px; font-family: var(--mono); font-size: 12px;
+  }
+
+  /* Charts */
+  .chart-wrap { position: relative; width: 100%; height: 240px; }
+  .chart-wrap svg { width: 100%; height: 100%; display: block; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 11.5px; color: var(--dim); }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .tooltip {
+    position: absolute; pointer-events: none; z-index: 20;
+    background: var(--panel); border: 1px solid var(--border-strong);
+    border-radius: 8px; padding: 8px 10px; font-size: 11.5px;
+    font-family: var(--mono); box-shadow: 0 8px 24px rgba(0,0,0,0.18);
+    display: none; white-space: nowrap;
+  }
+
+  /* Tables */
+  .scroll { overflow-x: auto; max-height: 440px; overflow-y: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; font-size: 11.5px; background: var(--panel); position: sticky; top: 0; z-index: 2; }
+  tbody tr:hover { background: var(--panel-hover); }
+  tfoot td { font-weight: 600; background: var(--panel-soft); border-top: 1px solid var(--border-strong); border-bottom: 0; position: sticky; bottom: 0; }
+  .num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .drill { cursor: pointer; color: var(--accent); text-decoration: underline dotted; }
+  .bar-bg { width: 70px; height: 6px; border-radius: 99px; background: var(--line); display: inline-block; vertical-align: middle; margin-left: 6px; overflow: hidden; }
+  .bar-fg { height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--accent), var(--blue)); }
+
+  /* Modal */
+  .modal-mask {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.48); z-index: 50;
+    display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal-mask.open { display: flex; }
+  .modal {
+    background: var(--panel); border: 1px solid var(--border-strong);
+    border-radius: 14px; padding: 20px 22px; width: 100%; max-width: 440px;
+    box-shadow: 0 20px 50px rgba(0,0,0,0.3);
+  }
+  .modal h3 { margin: 0 0 14px; font-size: 15px; }
+  .form-row { margin-bottom: 11px; }
+  .form-row label { display: block; font-size: 12px; color: var(--dim); margin-bottom: 4px; }
+  .form-row input, .form-row select {
+    width: 100%; background: var(--panel-soft); border: 1px solid var(--border);
+    color: var(--text); border-radius: 7px; padding: 7px 10px; font-size: 13px; font-family: var(--sans);
+  }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+
+  footer {
+    margin-top: 10px; color: var(--muted); font-size: 11.5px;
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  }
+</style>
+</head>
+<body>
+<header>
+  <a href="/" class="brand">
+    <span class="mark"></span>
+    <b>entropy</b>
+    <span class="sub">量化总账本</span>
+  </a>
+  <a href="/" class="pill">门户</a>
+  <a href="/ledger/" class="pill active"><span class="dot"></span>总账本</a>
+  <a href="/arb/" class="pill">套利</a>
+  <a href="/grid/" class="pill">网格</a>
+  <a href="/vol/" class="pill">刷量</a>
+  <span class="spacer"></span>
+  <span class="clock" id="clock">--:--:--</span>
+  <button class="btn primary" onclick="openModal()">+ 记一笔出入金/校准</button>
+  <button class="btn" onclick="exportCsv()">导出 CSV</button>
+  <button class="btn" onclick="forceRefresh()">立即采样</button>
+  <button class="btn" id="themeBtn" onclick="toggleTheme()">切换深色</button>
+</header>
+
+<main>
+  <!-- Top 4 Overall Portfolio KPIs -->
+  <section class="grid-4">
+    <div class="card">
+      <div class="card-title">
+        <span>整体账户去重总权益</span>
+        <span id="kpiPoolsMeta" class="card-meta">6 资金池</span>
+      </div>
+      <div id="kpiTotalEq" class="big">$--</div>
+      <div id="kpiTodaySub" class="subline"><span>今日净收益 <b>--</b></span><span>ROI <b>--</b></span></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>本月整体收益</span>
+        <span id="kpiMonthMeta" class="card-meta">--</span>
+      </div>
+      <div id="kpiMonthPnl" class="big">$--</div>
+      <div id="kpiMonthSub" class="subline"><span>收益率 <b>--</b></span><span>盈利天 <b>--</b></span></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>本年整体收益</span>
+        <span id="kpiYearMeta" class="card-meta">--</span>
+      </div>
+      <div id="kpiYearPnl" class="big">$--</div>
+      <div id="kpiYearSub" class="subline"><span>收益率 <b>--</b></span><span>最大回撤 <b>--</b></span></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>历史累计收益 & 费用</span>
+        <span id="kpiAllMeta" class="card-meta">All-Time</span>
+      </div>
+      <div id="kpiAllPnl" class="big">$--</div>
+      <div id="kpiAllSub" class="subline"><span>总成交量 <b>--</b></span><span>总手续费 <b>--</b></span></div>
+    </div>
+  </section>
+
+  <!-- 4 Category Matrix: Portfolio / Arb / Vol / Grid across Today / Month / Year / All-Time -->
+  <section class="grid-4" id="catCards"></section>
+
+  <!-- Period & Granularity Controls -->
+  <section class="toolbar">
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <div class="seg-group" id="granGroup">
+        <button class="seg-btn active" data-gran="day" onclick="setGranularity('day')">按日 (Daily)</button>
+        <button class="seg-btn" data-gran="month" onclick="setGranularity('month')">按月 (Monthly)</button>
+        <button class="seg-btn" data-gran="year" onclick="setGranularity('year')">按年 (Yearly)</button>
+      </div>
+      <div class="seg-group" id="catGroup">
+        <button class="seg-btn active" data-cat="portfolio" onclick="setBarCategory('portfolio')">整体账户</button>
+        <button class="seg-btn" data-cat="arb" onclick="setBarCategory('arb')">套利</button>
+        <button class="seg-btn" data-cat="vol" onclick="setBarCategory('vol')">刷量</button>
+        <button class="seg-btn" data-cat="grid" onclick="setBarCategory('grid')">网格</button>
+      </div>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <button class="btn" onclick="setQuickRange('7d')">近7天</button>
+      <button class="btn" onclick="setQuickRange('30d')">近30天</button>
+      <button class="btn" onclick="setQuickRange('month')">本月</button>
+      <button class="btn" onclick="setQuickRange('year')">本年</button>
+      <button class="btn" onclick="setQuickRange('all')">全部</button>
+      <div class="date-inputs">
+        <input type="date" id="startDate" onchange="loadPeriods()">
+        <span>~</span>
+        <input type="date" id="endDate" onchange="loadPeriods()">
+      </div>
+    </div>
+  </section>
+
+  <!-- Dual Charts -->
+  <section class="grid-2-eq">
+    <div class="card">
+      <div class="card-title">
+        <span>累计收益对比曲线（整体 vs 三大策略）</span>
+        <div class="legend">
+          <span><i class="swatch" style="background:#0d9488"></i>整体账户</span>
+          <span><i class="swatch" style="background:#2563eb"></i>套利</span>
+          <span><i class="swatch" style="background:#f59e0b"></i>刷量</span>
+          <span><i class="swatch" style="background:#8b5cf6"></i>网格</span>
+        </div>
+      </div>
+      <div class="chart-wrap" id="lineChartWrap">
+        <svg id="lineSvg" viewBox="0 0 600 220" preserveAspectRatio="none"></svg>
+        <div class="tooltip" id="lineTip"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span id="barTitle">分周期盈亏柱状图（整体账户）</span>
+        <span id="barMeta" class="card-meta">--</span>
+      </div>
+      <div class="chart-wrap" id="barChartWrap">
+        <svg id="barSvg" viewBox="0 0 600 220" preserveAspectRatio="none"></svg>
+        <div class="tooltip" id="barTip"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Main Multi-Category Period Ledger Table -->
+  <section class="card" style="margin-bottom:16px;">
+    <div class="card-title">
+      <span id="tableTitle">分日收益总账本（点击月份/年份可下钻）</span>
+      <span id="tableMeta" class="card-meta">--</span>
+    </div>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>周期</th>
+            <th class="num">天数</th>
+            <th class="num">整体账户 PnL</th>
+            <th class="num">整体 ROI</th>
+            <th class="num">套利 (Arb)</th>
+            <th class="num">刷量 (Vol)</th>
+            <th class="num">网格 (Grid)</th>
+            <th class="num">策略合计 / 对账差</th>
+            <th class="num">出入金净额</th>
+            <th class="num">总成交量</th>
+            <th class="num">总手续费</th>
+            <th class="num">期末总权益</th>
+          </tr>
+        </thead>
+        <tbody id="ledgerBody"></tbody>
+        <tfoot id="ledgerFoot"></tfoot>
+      </table>
+    </div>
+  </section>
+
+  <!-- Bottom: 6-Pool Deduplicated Equity + Cash Flows / Adjustments -->
+  <section class="grid-2">
+    <div class="card">
+      <div class="card-title">
+        <span>全账户 7 大资金池实时分布（已去重）</span>
+        <span id="snapMeta" class="card-meta">--</span>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>交易所 / 资金池</th>
+              <th class="num">实时权益</th>
+              <th class="num">资金占比</th>
+            </tr>
+          </thead>
+          <tbody id="venuesBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>出入金 & 返佣/手工校准记录</span>
+        <button class="btn" onclick="openModal()" style="padding:3px 9px;font-size:11.5px;">+ 新增记录</button>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>日期</th>
+              <th>类型</th>
+              <th>归属</th>
+              <th>交易所</th>
+              <th class="num">金额</th>
+              <th>备注</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="cfBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span>账本口径：整体账户 = 7 资金池去重总权益变动 - 净入金 + 手工校准；套利 = 软件隔离后净权益变动（已扣除刷量 uPnL 与已实现现金流）；刷量 = 订单级成交归因；网格 = 网格自有仓位归因。</span>
+    <span id="footStatus" class="mono">--</span>
+  </footer>
+</main>
+
+<!-- Add Cash Flow / Adjustment Modal -->
+<div class="modal-mask" id="cfModal">
+  <div class="modal">
+    <h3>记录出入金 / 返佣空投校准</h3>
+    <div class="form-row">
+      <label>日期 (CST)</label>
+      <input type="date" id="cfDate">
+    </div>
+    <div class="form-row">
+      <label>类型</label>
+      <select id="cfType">
+        <option value="deposit">入金 (Deposit) — 不计入收益</option>
+        <option value="withdrawal">出金 (Withdrawal) — 不计入亏损</option>
+        <option value="adjustment">损益校准 / 返佣 / 空投 (Adjustment) — 计入收益</option>
+      </select>
+    </div>
+    <div class="form-row">
+      <label>归属分类</label>
+      <select id="cfCat">
+        <option value="portfolio">整体账户 (Portfolio)</option>
+        <option value="arb">套利 (Arb)</option>
+        <option value="vol">刷量 (Vol · 如积分/空投/手工平仓)</option>
+        <option value="grid">网格 (Grid)</option>
+      </select>
+    </div>
+    <div class="form-row">
+      <label>交易所 / 资金池</label>
+      <select id="cfVenue">
+        <option value="arcus">Arcus</option>
+        <option value="bulk">Bulk</option>
+        <option value="hl-arb">Hyperliquid (套利)</option>
+        <option value="lighter-main">Lighter-Main</option>
+        <option value="lighter-rh">Lighter-RH</option>
+        <option value="hl-grid">Hyperliquid (网格)</option>
+        <option value="popdex">PopDEX</option>
+        <option value="other">其他</option>
+      </select>
+    </div>
+    <div class="form-row">
+      <label>金额 (USD，校准类型可填负数)</label>
+      <input type="number" step="0.01" id="cfAmount" placeholder="例如 500.00">
+    </div>
+    <div class="form-row">
+      <label>备注</label>
+      <input type="text" id="cfNote" placeholder="例如 USDC 转入 / Bulk 积分空投 / 手工平仓盈利">
+    </div>
+    <div class="modal-actions">
+      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn primary" onclick="submitCashFlow()">保存并重算账本</button>
+    </div>
+  </div>
+</div>
+
+<script>
+let STATE = {
+  granularity: 'day',
+  barCategory: 'portfolio',
+  start: '',
+  end: '',
+  summary: null,
+  periods: null,
+};
+
+const CAT_META = {
+  portfolio: { label: '整体账户', color: '#0d9488' },
+  arb:       { label: '套利 (Arb)', color: '#2563eb' },
+  vol:       { label: '刷量 (Vol)', color: '#f59e0b' },
+  grid:      { label: '网格 (Grid)', color: '#8b5cf6' },
+};
+
+const fmtUsd = (v, d=2) => (v < 0 ? '-$' : '$') + Math.abs(v || 0).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+const fmtSignUsd = (v, d=2) => ((v >= 0 ? '+$' : '-$') + Math.abs(v || 0).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d }));
+const fmtPct = (v) => ((v >= 0 ? '+' : '') + (v || 0).toFixed(2) + '%');
+const pnlCls = (v) => (v > 1e-6 ? 'pos' : (v < -1e-6 ? 'neg' : 'muted'));
+const escHtml = (s) => String(s ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+
+function tickClock() {
+  const d = new Date();
+  const u = new Date(d.getTime() + (d.getTimezoneOffset() + 480) * 60000);
+  const p = (n) => String(n).padStart(2, '0');
+  document.getElementById('clock').textContent = `CST ${p(u.getHours())}:${p(u.getMinutes())}:${p(u.getSeconds())}`;
+}
+tickClock(); setInterval(tickClock, 1000);
+
+function syncThemeLabel() {
+  const dark = document.documentElement.classList.contains('dark');
+  document.getElementById('themeBtn').textContent = dark ? '切换浅色' : '切换深色';
+}
+function toggleTheme() {
+  const dark = document.documentElement.classList.toggle('dark');
+  const val = dark ? 'dark' : 'light';
+  try {
+    ['entropy-theme', 'arb-rs-theme', 'grid-rs-theme', 'vol-rs-theme'].forEach(k => localStorage.setItem(k, val));
+  } catch (e) {}
+  syncThemeLabel();
+  if (STATE.periods) renderCharts(STATE.periods);
+}
+syncThemeLabel();
+
+function setGranularity(g) {
+  STATE.granularity = g;
+  document.querySelectorAll('#granGroup .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.gran === g));
+  loadPeriods();
+}
+function setBarCategory(c) {
+  STATE.barCategory = c;
+  document.querySelectorAll('#catGroup .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.cat === c));
+  if (STATE.periods) renderCharts(STATE.periods);
+}
+
+function setQuickRange(kind) {
+  const today = (STATE.summary && STATE.summary.today_cst) || new Date().toISOString().slice(0, 10);
+  const dt = new Date(today + 'T00:00:00Z');
+  let start = '', end = today;
+  if (kind === '7d') {
+    const s = new Date(dt.getTime() - 6 * 86400000);
+    start = s.toISOString().slice(0, 10);
+  } else if (kind === '30d') {
+    const s = new Date(dt.getTime() - 29 * 86400000);
+    start = s.toISOString().slice(0, 10);
+  } else if (kind === 'month') {
+    start = today.slice(0, 7) + '-01';
+  } else if (kind === 'year') {
+    start = today.slice(0, 4) + '-01-01';
+  } else {
+    start = ''; end = '';
+  }
+  document.getElementById('startDate').value = start;
+  document.getElementById('endDate').value = end;
+  loadPeriods();
+}
+
+function drillPeriod(periodStr) {
+  if (STATE.granularity === 'year') {
+    document.getElementById('startDate').value = `${periodStr}-01-01`;
+    document.getElementById('endDate').value = `${periodStr}-12-31`;
+    setGranularity('month');
+  } else if (STATE.granularity === 'month') {
+    const [y, m] = periodStr.split('-').map(Number);
+    const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    document.getElementById('startDate').value = `${periodStr}-01`;
+    document.getElementById('endDate').value = `${periodStr}-${String(lastDay).padStart(2, '0')}`;
+    setGranularity('day');
+  }
+}
+
+async function fetchJson(url, opts) {
+  const r = await fetch(url, Object.assign({ cache: 'no-store' }, opts || {}));
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return await r.json();
+}
+
+function renderSummary(s) {
+  STATE.summary = s;
+  const pToday = s.today.portfolio;
+  const pMonth = s.month.portfolio;
+  const pYear  = s.year.portfolio;
+  const pAll   = s.all_time.portfolio;
+
+  document.getElementById('kpiPoolsMeta').textContent = `${(s.venues || []).length} 资金池`;
+  document.getElementById('kpiTotalEq').textContent = fmtUsd(s.portfolio_equity_usd, 2);
+  document.getElementById('kpiTodaySub').innerHTML =
+    `<span>今日 <b class="${pnlCls(pToday.pnl_usd)}">${fmtSignUsd(pToday.pnl_usd, 2)}</b></span>` +
+    `<span>ROI <b class="${pnlCls(pToday.roi_pct)}">${fmtPct(pToday.roi_pct)}</b></span>`;
+
+  document.getElementById('kpiMonthMeta').textContent = s.this_month;
+  const mEl = document.getElementById('kpiMonthPnl');
+  mEl.textContent = fmtSignUsd(pMonth.pnl_usd, 2);
+  mEl.className = 'big ' + pnlCls(pMonth.pnl_usd);
+  document.getElementById('kpiMonthSub').innerHTML =
+    `<span>ROI <b class="${pnlCls(pMonth.roi_pct)}">${fmtPct(pMonth.roi_pct)}</b></span>` +
+    `<span>盈利天 <b>${pMonth.win_days}/${pMonth.active_days} (${pMonth.win_rate_pct}%)</b></span>`;
+
+  document.getElementById('kpiYearMeta').textContent = s.this_year;
+  const yEl = document.getElementById('kpiYearPnl');
+  yEl.textContent = fmtSignUsd(pYear.pnl_usd, 2);
+  yEl.className = 'big ' + pnlCls(pYear.pnl_usd);
+  document.getElementById('kpiYearSub').innerHTML =
+    `<span>ROI <b class="${pnlCls(pYear.roi_pct)}">${fmtPct(pYear.roi_pct)}</b></span>` +
+    `<span>最大回撤 <b class="neg">${fmtUsd(-pYear.max_drawdown_usd, 2)}</b></span>`;
+
+  const aEl = document.getElementById('kpiAllPnl');
+  aEl.textContent = fmtSignUsd(pAll.pnl_usd, 2);
+  aEl.className = 'big ' + pnlCls(pAll.pnl_usd);
+  document.getElementById('kpiAllSub').innerHTML =
+    `<span>成交量 <b>${fmtUsd(pAll.volume_usd, 0)}</b></span>` +
+    `<span>手续费 <b>${fmtUsd(pAll.fees_usd, 2)}</b></span>`;
+
+  // 4 Category breakdown cards
+  const cats = ['portfolio', 'arb', 'vol', 'grid'];
+  document.getElementById('catCards').innerHTML = cats.map(c => {
+    const m = CAT_META[c];
+    const d0 = s.today[c], dm = s.month[c], dy = s.year[c], da = s.all_time[c];
+    const fmtSub = (obj) => c === 'vol'
+      ? `量 ${fmtUsd(obj.volume_usd, 0)}`
+      : `ROI ${fmtPct(obj.roi_pct)}`;
+    return `
+      <div class="card cat-card">
+        <div class="cat-head">
+          <span class="cat-name"><i class="swatch" style="background:${m.color}"></i>${m.label}</span>
+          <span class="card-meta">胜率 ${da.win_rate_pct}% · ${da.active_days}天</span>
+        </div>
+        <div class="cat-grid">
+          <div class="cat-cell">
+            <div class="k">今日 (${s.today_cst.slice(5)})</div>
+            <div class="v ${pnlCls(d0.pnl_usd)}">${fmtSignUsd(d0.pnl_usd, 2)}</div>
+            <div class="s">${fmtSub(d0)}</div>
+          </div>
+          <div class="cat-cell">
+            <div class="k">本月 (${s.this_month})</div>
+            <div class="v ${pnlCls(dm.pnl_usd)}">${fmtSignUsd(dm.pnl_usd, 2)}</div>
+            <div class="s">${fmtSub(dm)}</div>
+          </div>
+          <div class="cat-cell">
+            <div class="k">本年 (${s.this_year})</div>
+            <div class="v ${pnlCls(dy.pnl_usd)}">${fmtSignUsd(dy.pnl_usd, 2)}</div>
+            <div class="s">${fmtSub(dy)}</div>
+          </div>
+          <div class="cat-cell">
+            <div class="k">累计 (All-Time)</div>
+            <div class="v ${pnlCls(da.pnl_usd)}">${fmtSignUsd(da.pnl_usd, 2)}</div>
+            <div class="s">回撤 ${fmtUsd(-da.max_drawdown_usd, 2)}</div>
+          </div>
+        </div>
+      </div>`;
+  }).join('');
+
+  // Venues table
+  document.getElementById('venuesBody').innerHTML = (s.venues || []).map(v => `
+    <tr>
+      <td><b>${v.label}</b></td>
+      <td class="num"><b>${fmtUsd(v.equity_usd, 2)}</b></td>
+      <td class="num">
+        ${v.share_pct.toFixed(1)}%
+        <span class="bar-bg"><span class="bar-fg" style="width:${Math.min(100, v.share_pct)}%"></span></span>
+      </td>
+    </tr>
+  `).join('') || '<tr><td colspan="3" class="muted">暂无快照</td></tr>';
+
+  const snapStr = s.latest_snapshot_ts_ms
+    ? new Date(s.latest_snapshot_ts_ms).toLocaleTimeString('zh-CN', { hour12: false })
+    : '--';
+  document.getElementById('snapMeta').textContent = '最新快照 ' + snapStr;
+  document.getElementById('footStatus').textContent = `总权益 ${fmtUsd(s.portfolio_equity_usd, 2)} · 同步 ${snapStr}`;
+}
+
+function renderCharts(data) {
+  const periods = data.periods || [];
+  const W = 600, H = 220, padL = 52, padR = 14, padT = 14, padB = 28;
+  const cw = W - padL - padR, ch = H - padT - padB;
+  const isDark = document.documentElement.classList.contains('dark');
+  const gridCol = isDark ? '#1e2533' : '#e7ecf3';
+  const txtCol = isDark ? '#94a3b8' : '#64748b';
+
+  // --- 1. Cumulative PnL multi-line SVG ---
+  const lineSvg = document.getElementById('lineSvg');
+  if (!periods.length) {
+    lineSvg.innerHTML = `<text x="300" y="110" text-anchor="middle" fill="${txtCol}" font-size="13">暂无数据</text>`;
+  } else {
+    const cats = ['portfolio', 'arb', 'vol', 'grid'];
+    let vals = [0];
+    periods.forEach(p => cats.forEach(c => vals.push(p.categories[c].cum_pnl_usd)));
+    let minV = Math.min(...vals), maxV = Math.max(...vals);
+    if (Math.abs(maxV - minV) < 0.01) { minV -= 1; maxV += 1; }
+    const pad = (maxV - minV) * 0.12;
+    minV -= pad; maxV += pad;
+    const xOf = (i) => padL + (periods.length === 1 ? cw / 2 : (i / (periods.length - 1)) * cw);
+    const yOf = (v) => padT + (1 - (v - minV) / (maxV - minV)) * ch;
+
+    let svg = '';
+    // Horizontal gridlines
+    for (let k = 0; k <= 4; k++) {
+      const v = minV + (maxV - minV) * (k / 4);
+      const y = yOf(v);
+      svg += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="${gridCol}" stroke-width="1"/>`;
+      svg += `<text x="${padL - 6}" y="${y + 3}" text-anchor="end" fill="${txtCol}" font-size="10" font-family="monospace">${fmtSignUsd(v, 1)}</text>`;
+    }
+    // Zero baseline
+    const y0 = yOf(0);
+    if (y0 >= padT && y0 <= padT + ch) {
+      svg += `<line x1="${padL}" y1="${y0}" x2="${W - padR}" y2="${y0}" stroke="${txtCol}" stroke-dasharray="3,3" stroke-width="1" opacity="0.6"/>`;
+    }
+    // X-axis labels (up to 6 ticks)
+    const step = Math.max(1, Math.ceil(periods.length / 6));
+    const fmtTick = (s) => (data.granularity === 'day' ? s.slice(5) : s);
+    periods.forEach((p, i) => {
+      if (i % step === 0 || i === periods.length - 1) {
+        svg += `<text x="${xOf(i)}" y="${H - 8}" text-anchor="middle" fill="${txtCol}" font-size="10" font-family="monospace">${fmtTick(p.period)}</text>`;
+      }
+    });
+    // Series polylines
+    cats.forEach(c => {
+      const pts = periods.map((p, i) => `${xOf(i).toFixed(1)},${yOf(p.categories[c].cum_pnl_usd).toFixed(1)}`).join(' ');
+      const sw = c === 'portfolio' ? 2.4 : 1.7;
+      svg += `<polyline fill="none" stroke="${CAT_META[c].color}" stroke-width="${sw}" points="${pts}"/>`;
+      periods.forEach((p, i) => {
+        svg += `<circle cx="${xOf(i).toFixed(1)}" cy="${yOf(p.categories[c].cum_pnl_usd).toFixed(1)}" r="${c === 'portfolio' ? 3 : 2.2}" fill="${CAT_META[c].color}"/>`;
+      });
+    });
+    // Transparent hover columns
+    const colW = cw / Math.max(1, periods.length);
+    periods.forEach((p, i) => {
+      const cx = xOf(i);
+      svg += `<rect x="${(cx - colW / 2).toFixed(1)}" y="${padT}" width="${Math.max(10, colW).toFixed(1)}" height="${ch}" fill="transparent" data-idx="${i}" class="line-hit"/>`;
+    });
+    lineSvg.innerHTML = svg;
+
+    const tip = document.getElementById('lineTip');
+    const wrap = document.getElementById('lineChartWrap');
+    lineSvg.querySelectorAll('.line-hit').forEach(el => {
+      el.addEventListener('mousemove', (ev) => {
+        const p = periods[Number(el.dataset.idx)];
+        const rect = wrap.getBoundingClientRect();
+        tip.style.display = 'block';
+        tip.style.left = Math.min(rect.width - 190, Math.max(8, ev.clientX - rect.left + 12)) + 'px';
+        tip.style.top = Math.max(8, ev.clientY - rect.top - 10) + 'px';
+        tip.innerHTML = `<b>${p.period} 累计</b><br>`
+          + `整体: <b class="${pnlCls(p.categories.portfolio.cum_pnl_usd)}">${fmtSignUsd(p.categories.portfolio.cum_pnl_usd, 2)}</b><br>`
+          + `套利: <span class="${pnlCls(p.categories.arb.cum_pnl_usd)}">${fmtSignUsd(p.categories.arb.cum_pnl_usd, 2)}</span><br>`
+          + `刷量: <span class="${pnlCls(p.categories.vol.cum_pnl_usd)}">${fmtSignUsd(p.categories.vol.cum_pnl_usd, 2)}</span><br>`
+          + `网格: <span class="${pnlCls(p.categories.grid.cum_pnl_usd)}">${fmtSignUsd(p.categories.grid.cum_pnl_usd, 2)}</span>`;
+      });
+      el.addEventListener('mouseleave', () => { tip.style.display = 'none'; });
+    });
+  }
+
+  // --- 2. Period PnL Bar Chart ---
+  const barCat = STATE.barCategory;
+  document.getElementById('barTitle').textContent = `分周期盈亏柱状图（${CAT_META[barCat].label}）`;
+  const totObj = (data.totals && data.totals[barCat]) || {};
+  document.getElementById('barMeta').textContent = `区间合计 ${fmtSignUsd(totObj.pnl_usd || 0, 2)} · 胜率 ${totObj.win_rate_pct || 0}%`;
+
+  const barSvg = document.getElementById('barSvg');
+  if (!periods.length) {
+    barSvg.innerHTML = `<text x="300" y="110" text-anchor="middle" fill="${txtCol}" font-size="13">暂无数据</text>`;
+    return;
+  }
+  const bVals = periods.map(p => p.categories[barCat].pnl_usd);
+  let minB = Math.min(0, ...bVals), maxB = Math.max(0, ...bVals);
+  if (Math.abs(maxB - minB) < 0.01) { minB = -1; maxB = 1; }
+  const bPad = (maxB - minB) * 0.14;
+  minB -= bPad; maxB += bPad;
+  const yB = (v) => padT + (1 - (v - minB) / (maxB - minB)) * ch;
+  const yZero = yB(0);
+  const slotW = cw / periods.length;
+  const barW = Math.min(36, Math.max(6, slotW * 0.62));
+
+  let bsvg = '';
+  for (let k = 0; k <= 4; k++) {
+    const v = minB + (maxB - minB) * (k / 4);
+    const y = yB(v);
+    bsvg += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="${gridCol}" stroke-width="1"/>`;
+    bsvg += `<text x="${padL - 6}" y="${y + 3}" text-anchor="end" fill="${txtCol}" font-size="10" font-family="monospace">${fmtSignUsd(v, 1)}</text>`;
+  }
+  bsvg += `<line x1="${padL}" y1="${yZero}" x2="${W - padR}" y2="${yZero}" stroke="${txtCol}" stroke-width="1.2"/>`;
+
+  const stepB = Math.max(1, Math.ceil(periods.length / 6));
+  periods.forEach((p, i) => {
+    const val = p.categories[barCat].pnl_usd;
+    const cx = padL + slotW * (i + 0.5);
+    const yVal = yB(val);
+    const yTop = Math.min(yZero, yVal);
+    const h = Math.max(2, Math.abs(yVal - yZero));
+    const fill = val >= 0 ? (isDark ? '#34d399' : '#059669') : (isDark ? '#f87171' : '#dc2626');
+    bsvg += `<rect x="${(cx - barW / 2).toFixed(1)}" y="${yTop.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${fill}" opacity="0.88" data-idx="${i}" class="bar-hit"/>`;
+    if (i % stepB === 0 || i === periods.length - 1) {
+      const lbl = data.granularity === 'day' ? p.period.slice(5) : p.period;
+      bsvg += `<text x="${cx.toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="${txtCol}" font-size="10" font-family="monospace">${lbl}</text>`;
+    }
+  });
+  barSvg.innerHTML = bsvg;
+
+  const btip = document.getElementById('barTip');
+  const bwrap = document.getElementById('barChartWrap');
+  barSvg.querySelectorAll('.bar-hit').forEach(el => {
+    el.addEventListener('mousemove', (ev) => {
+      const p = periods[Number(el.dataset.idx)];
+      const c = p.categories[barCat];
+      const rect = bwrap.getBoundingClientRect();
+      btip.style.display = 'block';
+      btip.style.left = Math.min(rect.width - 180, Math.max(8, ev.clientX - rect.left + 12)) + 'px';
+      btip.style.top = Math.max(8, ev.clientY - rect.top - 10) + 'px';
+      btip.innerHTML = `<b>${p.period} (${CAT_META[barCat].label})</b><br>`
+        + `当期 PnL: <b class="${pnlCls(c.pnl_usd)}">${fmtSignUsd(c.pnl_usd, 2)}</b><br>`
+        + `当期 ROI: <span class="${pnlCls(c.roi_pct)}">${fmtPct(c.roi_pct)}</span><br>`
+        + `成交量: ${fmtUsd(c.volume_usd, 0)} · 手续费: ${fmtUsd(c.fees_usd, 2)}`;
+    });
+    el.addEventListener('mouseleave', () => { btip.style.display = 'none'; });
+  });
+}
+
+function renderTable(data) {
+  const gLabel = data.granularity === 'day' ? '分日' : (data.granularity === 'month' ? '分月' : '分年');
+  document.getElementById('tableTitle').textContent = `${gLabel}收益总账本` + (data.granularity !== 'day' ? '（点击周期可下钻）' : '');
+  const periods = [...(data.periods || [])].reverse();
+  document.getElementById('tableMeta').textContent = `共 ${periods.length} 个周期`;
+
+  const canDrill = data.granularity !== 'day';
+  document.getElementById('ledgerBody').innerHTML = periods.map(row => {
+    const p = row.categories.portfolio;
+    const a = row.categories.arb;
+    const v = row.categories.vol;
+    const g = row.categories.grid;
+    const pCell = canDrill
+      ? `<span class="drill mono" onclick="drillPeriod('${row.period}')">${row.period}</span>`
+      : `<span class="mono">${row.period}</span>`;
+    return `
+      <tr>
+        <td>${pCell}</td>
+        <td class="num muted">${row.days_count}</td>
+        <td class="num ${pnlCls(p.pnl_usd)}"><b>${fmtSignUsd(p.pnl_usd, 2)}</b></td>
+        <td class="num ${pnlCls(p.roi_pct)}">${fmtPct(p.roi_pct)}</td>
+        <td class="num ${pnlCls(a.pnl_usd)}">${fmtSignUsd(a.pnl_usd, 2)}</td>
+        <td class="num ${pnlCls(v.pnl_usd)}">${fmtSignUsd(v.pnl_usd, 2)}</td>
+        <td class="num ${pnlCls(g.pnl_usd)}">${fmtSignUsd(g.pnl_usd, 2)}</td>
+        <td class="num"><span class="${pnlCls(row.strategy_sum_pnl_usd)}">${fmtSignUsd(row.strategy_sum_pnl_usd, 2)}</span> <span class="muted">/ ${fmtSignUsd(row.reconcile_gap_usd, 2)}</span></td>
+        <td class="num ${p.net_deposit_usd ? '' : 'muted'}">${p.net_deposit_usd ? fmtSignUsd(p.net_deposit_usd, 2) : '--'}</td>
+        <td class="num">${fmtUsd(p.volume_usd, 0)}</td>
+        <td class="num">${fmtUsd(p.fees_usd, 2)}</td>
+        <td class="num"><b>${fmtUsd(p.close_equity_usd, 2)}</b></td>
+      </tr>`;
+  }).join('') || '<tr><td colspan="12" class="muted">当前时间范围内暂无记录</td></tr>';
+
+  const t = data.totals || {};
+  const tp = t.portfolio || {}, ta = t.arb || {}, tv = t.vol || {}, tg = t.grid || {};
+  const tStrat = (ta.pnl_usd || 0) + (tv.pnl_usd || 0) + (tg.pnl_usd || 0);
+  const tGap = (tp.pnl_usd || 0) - tStrat;
+  document.getElementById('ledgerFoot').innerHTML = `
+    <tr>
+      <td>区间合计</td>
+      <td class="num">${tp.active_days || 0}</td>
+      <td class="num ${pnlCls(tp.pnl_usd)}">${fmtSignUsd(tp.pnl_usd || 0, 2)}</td>
+      <td class="num ${pnlCls(tp.roi_pct)}">${fmtPct(tp.roi_pct || 0)}</td>
+      <td class="num ${pnlCls(ta.pnl_usd)}">${fmtSignUsd(ta.pnl_usd || 0, 2)}</td>
+      <td class="num ${pnlCls(tv.pnl_usd)}">${fmtSignUsd(tv.pnl_usd || 0, 2)}</td>
+      <td class="num ${pnlCls(tg.pnl_usd)}">${fmtSignUsd(tg.pnl_usd || 0, 2)}</td>
+      <td class="num">${fmtSignUsd(tStrat, 2)} <span class="muted">/ ${fmtSignUsd(tGap, 2)}</span></td>
+      <td class="num">${tp.net_deposit_usd ? fmtSignUsd(tp.net_deposit_usd, 2) : '--'}</td>
+      <td class="num">${fmtUsd(tp.volume_usd || 0, 0)}</td>
+      <td class="num">${fmtUsd(tp.fees_usd || 0, 2)}</td>
+      <td class="num">${fmtUsd(tp.close_equity_usd || 0, 2)}</td>
+    </tr>`;
+}
+
+function renderCashFlows(list) {
+  const typeBadge = (t) => {
+    if (t === 'deposit') return '<span class="pill on">入金</span>';
+    if (t === 'withdrawal') return '<span class="pill warn">出金</span>';
+    return '<span class="pill info">校准</span>';
+  };
+  document.getElementById('cfBody').innerHTML = (list || []).map(r => {
+    const signed = r.flow_type === 'withdrawal' ? -Math.abs(r.amount_usd) : r.amount_usd;
+    return `
+      <tr>
+        <td class="mono">${r.date_cst}</td>
+        <td>${typeBadge(r.flow_type)}</td>
+        <td>${(CAT_META[r.category] && CAT_META[r.category].label) || r.category}</td>
+        <td class="mono">${escHtml(r.venue)}</td>
+        <td class="num ${pnlCls(signed)}">${fmtSignUsd(signed, 2)}</td>
+        <td class="muted">${escHtml(r.note || '--')}</td>
+        <td><button class="btn danger" onclick="deleteCashFlow(${r.id})">删</button></td>
+      </tr>`;
+  }).join('') || '<tr><td colspan="7" class="muted">暂无出入金或校准记录（入金/出金/空投返佣请点右上角添加）</td></tr>';
+}
+
+async function loadPeriods() {
+  const start = document.getElementById('startDate').value;
+  const end = document.getElementById('endDate').value;
+  const qs = new URLSearchParams({ granularity: STATE.granularity });
+  if (start) qs.set('start', start);
+  if (end) qs.set('end', end);
+  const data = await fetchJson('./api/periods?' + qs.toString());
+  STATE.periods = data;
+  renderCharts(data);
+  renderTable(data);
+}
+
+async function loadAll() {
+  try {
+    const [sum, cf] = await Promise.all([
+      fetchJson('./api/summary'),
+      fetchJson('./api/cashflows?limit=100'),
+    ]);
+    renderSummary(sum);
+    renderCashFlows(cf.cash_flows || []);
+    await loadPeriods();
+  } catch (e) {
+    document.getElementById('footStatus').textContent = '加载失败: ' + e.message;
+  }
+}
+
+async function forceRefresh() {
+  document.getElementById('footStatus').textContent = '采样与重算中...';
+  try {
+    await fetchJson('./api/refresh', { method: 'POST' });
+    await loadAll();
+  } catch (e) {
+    alert('采样失败: ' + e.message);
+  }
+}
+
+function exportCsv() {
+  const start = document.getElementById('startDate').value;
+  const end = document.getElementById('endDate').value;
+  const qs = new URLSearchParams({ granularity: STATE.granularity });
+  if (start) qs.set('start', start);
+  if (end) qs.set('end', end);
+  window.location.href = './api/export.csv?' + qs.toString();
+}
+
+function openModal() {
+  document.getElementById('cfDate').value = (STATE.summary && STATE.summary.today_cst) || new Date().toISOString().slice(0, 10);
+  document.getElementById('cfAmount').value = '';
+  document.getElementById('cfNote').value = '';
+  document.getElementById('cfModal').classList.add('open');
+}
+function closeModal() {
+  document.getElementById('cfModal').classList.remove('open');
+}
+
+async function submitCashFlow() {
+  const payload = {
+    date_cst: document.getElementById('cfDate').value,
+    flow_type: document.getElementById('cfType').value,
+    category: document.getElementById('cfCat').value,
+    venue: document.getElementById('cfVenue').value,
+    amount_usd: Number(document.getElementById('cfAmount').value),
+    note: document.getElementById('cfNote').value,
+  };
+  if (!payload.date_cst || !payload.amount_usd) {
+    alert('请填写日期和非零金额');
+    return;
+  }
+  try {
+    const res = await fetchJson('./api/cashflows', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error(res.error || '提交失败');
+    closeModal();
+    await loadAll();
+  } catch (e) {
+    alert('提交失败: ' + e.message);
+  }
+}
+
+async function deleteCashFlow(id) {
+  if (!confirm('确认删除这条记录并重算账本？')) return;
+  try {
+    await fetchJson(`./api/cashflows/${id}`, { method: 'DELETE' });
+    await loadAll();
+  } catch (e) {
+    alert('删除失败: ' + e.message);
+  }
+}
+
+loadAll();
+setInterval(loadAll, 30000);
+</script>
+</body>
+</html>

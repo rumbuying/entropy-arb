@@ -446,8 +446,7 @@ impl GridVenue for BulkVenue {
     async fn fetch_account_snapshot(&self) -> Result<AccountSnapshot> {
         let full = self.fetch_full_account_raw().await?;
         let margin = full.get("margin").cloned().unwrap_or_else(|| json!({}));
-        let equity = j_f64(margin.get("totalMargin"));
-        let free = j_f64(margin.get("availableMargin"));
+        let wallet_balance = j_f64(margin.get("totalMargin"));
         let used = j_f64(margin.get("marginUsed"));
 
         let mut positions = HashMap::new();
@@ -495,6 +494,15 @@ impl GridVenue for BulkVenue {
                 );
             }
         }
+        // Bulk `totalMargin` is wallet cash balance excluding unrealized PnL
+        // (verified: `transferableBalance == totalMargin + unrealizedPnl - bufferedMargin + executionImpact`).
+        // True mark-to-market equity MUST include `unrealizedPnl`.
+        let upnl_total = margin
+            .get("unrealizedPnl")
+            .map(|v| j_f64(Some(v)))
+            .unwrap_or_else(|| positions.values().map(|p| p.unrealized_pnl).sum());
+        let equity = (wallet_balance + upnl_total).max(0.0);
+        let free = (equity - used).max(0.0);
         Ok(AccountSnapshot {
             venue: VenueId::Bulk,
             equity_usd: equity,

@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""Comprehensive accounting & aggregation unit tests for entropy-ledger."""
+from __future__ import annotations
+
+import csv
+import io
+import json
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from ledger_store import LedgerStore
+
+CST = ZoneInfo("Asia/Shanghai")
+
+
+def cst_ms(date_str: str, h: int = 12, m: int = 0) -> int:
+    dt = datetime.strptime(date_str, "%Y-%m-%d").replace(hour=h, minute=m, tzinfo=CST)
+    return int(dt.timestamp() * 1000)
+
+
+class TestLedgerAccounting(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.arb_dir = root / "arb_logs"
+        self.arb_dir.mkdir()
+        self.vol_db = root / "vol.sqlite3"
+        self.grid_db = root / "grid.sqlite3"
+        self.ledger_db = root / "ledger.sqlite3"
+
+        # Seed minimal vol DB schema
+        vconn = sqlite3.connect(self.vol_db)
+        vconn.execute(
+            """
+            CREATE TABLE cycles (
+                cycle_id TEXT PRIMARY KEY,
+                phase TEXT NOT NULL,
+                started_ts_ms INTEGER NOT NULL,
+                settled_ts_ms INTEGER,
+                record_json TEXT NOT NULL
+            )
+            """
+        )
+        vconn.commit()
+        vconn.close()
+
+        # Seed minimal grid DB schema
+        gconn = sqlite3.connect(self.grid_db)
+        gconn.executescript(
+            """
+            CREATE TABLE fills (
+                fill_id TEXT PRIMARY KEY,
+                grid_id TEXT,
+                venue TEXT,
+                symbol TEXT,
+                order_id TEXT,
+                side TEXT,
+                price REAL,
+                qty REAL,
+                fee_usd REAL,
+                is_maker INTEGER,
+                ts_ms INTEGER
+            );
+            CREATE TABLE funding_payments (
+                payment_id TEXT PRIMARY KEY,
+                grid_id TEXT,
+                venue TEXT,
+                symbol TEXT,
+                amount_usd REAL,
+                ts_ms INTEGER
+            );
+            CREATE TABLE equity_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                venue TEXT,
+                equity_usd REAL,
+                free_margin_usd REAL,
+                margin_used_usd REAL,
+                ts_ms INTEGER
+            );
+            """
+        )
+        gconn.commit()
+        gconn.close()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _new_store(self) -> LedgerStore:
+        return LedgerStore(
+            db_path=self.ledger_db,
+            arb_logs_dir=self.arb_dir,
+            vol_db_path=self.vol_db,
+            grid_db_path=self.grid_db,
+            enable_kline_fetch=False,
+        )
+
+    def _write_arb_equity(self, records: list[dict]) -> None:
+        with open(self.arb_dir / "equity.jsonl", "w", encoding="utf-8") as fh:
+            for r in records:
+                fh.write(json.dumps(r) + "\n")
+
+    def test_midday_venue_onboarding_no_fake_pnl_and_multiperiod_rollup(self) -> None:
+        """Venue joining mid-day must not produce fake PnL; day/month/year rollups must match."""
+        self._write_arb_equity([
+            # 2025-12-31: 2 venues, +$10 PnL
+            {"ts_us": cst_ms("2025-12-31", 9) * 1000, "venues": {"arcus": 500.0, "entropy-io": 500.0}},
+            {"ts_us": cst_ms("2025-12-31", 23) * 1000, "venues": {"arcus": 506.0, "entropy-io": 504.0}},
+            # 2026-01-01: lighter-main onboards mid-day with $400 -> must NOT be counted as PnL!
+            # Real PnL on 2026-01-01: arcus +$4, entropy-io -$1, lighter-main +$2 => +$5
+            {"ts_us": cst_ms("2026-01-01", 8) * 1000, "venues": {"arcus": 507.0, "entropy-io": 503.0}},
+            {"ts_us": cst_ms("2026-01-01", 14) * 1000, "venues": {"arcus": 508.0, "entropy-io": 503.0, "lighter-main": 400.0}},
+            {"ts_us": cst_ms("2026-01-01", 22) * 1000, "venues": {"arcus": 510.0, "entropy-io": 503.0, "lighter-main": 402.0}},
+            # 2026-01-02: -$3 PnL
+            {"ts_us": cst_ms("2026-01-02", 20) * 1000, "venues": {"arcus": 508.0, "entropy-io": 502.0, "lighter-main": 402.0}},
+            # 2026-02-01: +$8 PnL
+            {"ts_us": cst_ms("2026-02-01", 20) * 1000, "venues": {"arcus": 513.0, "entropy-io": 505.0, "lighter-main": 402.0}},
+        ])
+        st = self._new_store()
+        st.rebuild_daily_ledger()
+
+        day = st.query_periods("day")
+        by_d = {r["period"]: r["categories"] for r in day["periods"]}
+        self.assertAlmostEqual(by_d["2025-12-31"]["arb"]["pnl_usd"], 10.0, places=4)
+        self.assertAlmostEqual(by_d["2026-01-01"]["arb"]["pnl_usd"], 5.0, places=4)
+        self.assertAlmostEqual(by_d["2026-01-02"]["arb"]["pnl_usd"], -3.0, places=4)
+        self.assertAlmostEqual(by_d["2026-02-01"]["arb"]["pnl_usd"], 8.0, places=4)
+        # Portfolio matches arb identically
+        self.assertAlmostEqual(by_d["2026-01-01"]["portfolio"]["pnl_usd"], 5.0, places=4)
+
+        # Monthly rollup
+        mon = st.query_periods("month")
+        by_m = {r["period"]: r["categories"] for r in mon["periods"]}
+        self.assertAlmostEqual(by_m["2025-12"]["portfolio"]["pnl_usd"], 10.0, places=4)
+        self.assertAlmostEqual(by_m["2026-01"]["portfolio"]["pnl_usd"], 2.0, places=4)  # +5 - 3
+        self.assertAlmostEqual(by_m["2026-02"]["portfolio"]["pnl_usd"], 8.0, places=4)
+
+        # Yearly rollup
+        yr = st.query_periods("year")
+        by_y = {r["period"]: r["categories"] for r in yr["periods"]}
+        self.assertAlmostEqual(by_y["2025"]["portfolio"]["pnl_usd"], 10.0, places=4)
+        self.assertAlmostEqual(by_y["2026"]["portfolio"]["pnl_usd"], 10.0, places=4)  # +5 - 3 + 8
+        self.assertAlmostEqual(yr["totals"]["portfolio"]["pnl_usd"], 20.0, places=4)
+        # Max drawdown on daily series: peak +15 -> +12 => $3 drawdown
+        self.assertAlmostEqual(day["totals"]["portfolio"]["max_drawdown_usd"], 3.0, places=4)
+
+        # CSV export sanity
+        csv_txt = st.export_csv("month")
+        rows = list(csv.DictReader(io.StringIO(csv_txt)))
+        self.assertEqual([r["period"] for r in rows], ["2025-12", "2026-01", "2026-02"])
+        self.assertAlmostEqual(float(rows[1]["portfolio_pnl_usd"]), 2.0, places=4)
+
+    def test_deposits_withdrawals_adjustments_and_cleanup(self) -> None:
+        """Deposits must NOT inflate PnL; adjustments MUST add to category & portfolio; delete cleans stale dates."""
+        self._write_arb_equity([
+            # Day 1: equity jumps +$510 because of $500 deposit + $10 trading profit
+            {"ts_us": cst_ms("2026-03-01", 8) * 1000, "venues": {"arcus": 500.0, "entropy-io": 500.0}},
+            {"ts_us": cst_ms("2026-03-01", 20) * 1000, "venues": {"arcus": 1006.0, "entropy-io": 504.0}},
+            # Day 2: equity drops -$195 because of $200 withdrawal + $5 trading profit
+            {"ts_us": cst_ms("2026-03-02", 20) * 1000, "venues": {"arcus": 810.0, "entropy-io": 505.0}},
+        ])
+        st = self._new_store()
+        st.add_cash_flow("2026-03-01", "deposit", "arb", "arcus", 500.0, "USDC deposit")
+        st.add_cash_flow("2026-03-02", "withdrawal", "arb", "arcus", 200.0, "USDC withdraw")
+        # Rebate/airdrop adjustment credited to vol -> rolls up into portfolio too
+        st.add_cash_flow("2026-03-02", "adjustment", "vol", "bulk", 12.5, "Bulk points airdrop")
+        # Phantom cashflow on an otherwise empty date
+        phantom = st.add_cash_flow("2026-02-15", "adjustment", "vol", "bulk", 1.0, "temp")
+        st.rebuild_daily_ledger()
+
+        by_d = {r["period"]: r["categories"] for r in st.query_periods("day")["periods"]}
+        self.assertIn("2026-02-15", by_d)
+        # Day 1: raw +510 - 500 deposit = +10 PnL; ROI = 10 / (1000 + 500) = 0.6667%
+        self.assertAlmostEqual(by_d["2026-03-01"]["arb"]["pnl_usd"], 10.0, places=4)
+        self.assertAlmostEqual(by_d["2026-03-01"]["arb"]["roi_pct"], 10.0 / 1500.0 * 100.0, places=3)
+        self.assertAlmostEqual(by_d["2026-03-01"]["portfolio"]["pnl_usd"], 10.0, places=4)
+        # Day 2: raw -195 - (-200 withdrawal) = +5 arb PnL; vol adjustment = +12.5; portfolio = +17.5!
+        self.assertAlmostEqual(by_d["2026-03-02"]["arb"]["pnl_usd"], 5.0, places=4)
+        self.assertAlmostEqual(by_d["2026-03-02"]["vol"]["pnl_usd"], 12.5, places=4)
+        self.assertAlmostEqual(by_d["2026-03-02"]["portfolio"]["pnl_usd"], 17.5, places=4)
+
+        # Deleting phantom cashflow removes empty date cleanly
+        self.assertTrue(st.delete_cash_flow(phantom["id"]))
+        st.rebuild_daily_ledger()
+        by_d2 = {r["period"]: r["categories"] for r in st.query_periods("day")["periods"]}
+        self.assertNotIn("2026-02-15", by_d2)
+
+    def test_grid_funding_isolation_and_bootstrap_continuity(self) -> None:
+        """Grid funding excludes NULL grid_id (shared-venue vol); bootstrap stitching stays continuous."""
+        gconn = sqlite3.connect(self.grid_db)
+        # Funding: BTC grid-owned (-0.10) + ETH NULL grid_id (+0.50, must be ignored!)
+        gconn.execute(
+            "INSERT INTO funding_payments VALUES ('p1', 'bulk-btc-long', 'bulk', 'BTC-USD', -0.10, ?)",
+            (cst_ms("2026-04-01", 10),),
+        )
+        gconn.execute(
+            "INSERT INTO funding_payments VALUES ('p2', NULL, 'bulk', 'ETH-USD', 0.50, ?)",
+            (cst_ms("2026-04-01", 10),),
+        )
+        # Grid equity snapshots on bootstrap day 2026-04-01: +$2.00 before 12:00 CST
+        gconn.execute(
+            "INSERT INTO equity_snapshots (venue, equity_usd, free_margin_usd, margin_used_usd, ts_ms) VALUES ('bulk', 500.0, 450.0, 50.0, ?)",
+            (cst_ms("2026-04-01", 1),),
+        )
+        gconn.execute(
+            "INSERT INTO equity_snapshots (venue, equity_usd, free_margin_usd, margin_used_usd, ts_ms) VALUES ('bulk', 502.0, 452.0, 50.0, ?)",
+            (cst_ms("2026-04-01", 11, 59),),
+        )
+        gconn.commit()
+        gconn.close()
+
+        st = self._new_store()
+        # Insert 2 live ledger snapshots on bootstrap day 2026-04-01 (12:00 & 12:01): grid_net moves +$0.50
+        # And 1 snapshot on next day 2026-04-02: grid_net moves +$3.00 (even though raw bulk had vol noise!)
+        st.conn.execute(
+            """
+            INSERT INTO snapshots (ts_ms, date_cst, portfolio_equity_usd, venues_json, grid_net_pnl_usd, grid_realized_usd, grid_unrealized_usd)
+            VALUES (?, '2026-04-01', 502.0, '{"bulk": 502.0}', -80.0, -2.0, -78.0)
+            """,
+            (cst_ms("2026-04-01", 12, 0),),
+        )
+        st.conn.execute(
+            """
+            INSERT INTO snapshots (ts_ms, date_cst, portfolio_equity_usd, venues_json, grid_net_pnl_usd, grid_realized_usd, grid_unrealized_usd)
+            VALUES (?, '2026-04-01', 502.5, '{"bulk": 502.5}', -79.5, -2.0, -77.5)
+            """,
+            (cst_ms("2026-04-01", 12, 1),),
+        )
+        st.conn.execute(
+            """
+            INSERT INTO snapshots (ts_ms, date_cst, portfolio_equity_usd, venues_json, grid_net_pnl_usd, grid_realized_usd, grid_unrealized_usd)
+            VALUES (?, '2026-04-02', 501.0, '{"bulk": 501.0}', -76.5, -1.0, -75.5)
+            """,
+            (cst_ms("2026-04-02", 20, 0),),
+        )
+        st.conn.commit()
+        st.rebuild_daily_ledger()
+
+        by_d = {r["period"]: r["categories"] for r in st.query_periods("day")["periods"]}
+        # Funding strictly ignores NULL grid_id ETH payment
+        self.assertAlmostEqual(by_d["2026-04-01"]["grid"]["funding_usd"], -0.10, places=4)
+        # Bootstrap day: pre_delta (+2.00) + post_delta (+0.50) = +2.50 (no discontinuity!)
+        self.assertAlmostEqual(by_d["2026-04-01"]["grid"]["pnl_usd"], 2.50, places=4)
+        # Next full day: pure isolated grid_net delta (-76.5 - (-79.5)) = +3.00 (ignores vol noise on raw bulk!)
+        self.assertAlmostEqual(by_d["2026-04-02"]["grid"]["pnl_usd"], 3.00, places=4)
+
+    def test_vol_aborted_cycle_stays_on_historical_date(self) -> None:
+        """Historical ABORTED vol cycles must stay on their own date, not float to today."""
+        vconn = sqlite3.connect(self.vol_db)
+        rec = {
+            "primary_entry_qty": 1.0,
+            "hedge_entry_qty": 0.0,
+            "primary_fee_usd": 0.05,
+            "hedge_fee_usd": 0.0,
+            "net_pnl_usd": -0.25,
+            "est_funding_pnl_usd": 0.0,
+            "target_volume_usd": 100.0,
+        }
+        vconn.execute(
+            "INSERT INTO cycles VALUES ('c_old', 'ABORTED', ?, ?, ?)",
+            (cst_ms("2026-01-10", 10), cst_ms("2026-01-10", 10, 5), json.dumps(rec)),
+        )
+        vconn.commit()
+        vconn.close()
+
+        st = self._new_store()
+        st.rebuild_daily_ledger()
+        by_d = {r["period"]: r["categories"] for r in st.query_periods("day")["periods"]}
+        self.assertIn("2026-01-10", by_d)
+        self.assertAlmostEqual(by_d["2026-01-10"]["vol"]["pnl_usd"], -0.25, places=4)
+
+    def test_grid_mtm_loss_on_price_drop_when_bulk_equity_is_wallet_balance(self) -> None:
+        """Even if Bulk historical equity_snapshots only recorded flat wallet balance (totalMargin),
+        Grid & Portfolio must reflect true Mark-to-Market loss when price drops!"""
+        gconn = sqlite3.connect(self.grid_db)
+        gconn.execute(
+            """
+            CREATE TABLE grids (
+                id TEXT PRIMARY KEY,
+                venue TEXT,
+                symbol TEXT,
+                created_ts INTEGER,
+                state_json TEXT,
+                config_json TEXT
+            )
+            """
+        )
+        # Holding 5 HYPE long @ entry 74.0 imported at 00:02 CST (1 min AFTER first equity_snapshot at 00:01!)
+        t_day1 = cst_ms("2026-05-01", 0, 0)
+        t_day2 = cst_ms("2026-05-02", 0, 0)
+        t_snap = cst_ms("2026-05-02", 12, 0)
+        gconn.execute(
+            "INSERT INTO grids VALUES (?, 'bulk', 'HYPE-USD', ?, ?, ?)",
+            (
+                "bulk-hype-long",
+                t_day1 + 120_000,
+                json.dumps({"open_lots": [{"price": 74.0, "qty": 5.0}]}),
+                json.dumps({"direction": "long"}),
+            ),
+        )
+        # Pre-fix Bulk equity_snapshots stayed flat at wallet balance $500 (ignoring uPnL!),
+        # including a first snapshot taken 60s BEFORE the existing HYPE position was imported!
+        gconn.execute(
+            "INSERT INTO equity_snapshots (venue, equity_usd, free_margin_usd, margin_used_usd, ts_ms) VALUES ('bulk', 500.0, 460.0, 40.0, ?)",
+            (t_day1 + 60_000,),
+        )
+        gconn.execute(
+            "INSERT INTO equity_snapshots (venue, equity_usd, free_margin_usd, margin_used_usd, ts_ms) VALUES ('bulk', 500.0, 460.0, 40.0, ?)",
+            (t_day2 - 60_000,),
+        )
+        gconn.execute(
+            "INSERT INTO equity_snapshots (venue, equity_usd, free_margin_usd, margin_used_usd, ts_ms) VALUES ('bulk', 500.0, 460.0, 40.0, ?)",
+            (t_day2 + 60_000,),
+        )
+        gconn.commit()
+        gconn.close()
+
+        st = self._new_store()
+        # Price path: Day1 00:00 = $60 -> Day2 00:00 = $62 (+$10 on 5 HYPE) -> Day2 12:00 = $59 (-$15 on 5 HYPE!)
+        st.set_cached_price("bulk", "HYPE-USD", t_day1, 60.0)
+        st.set_cached_price("bulk", "HYPE-USD", t_day2, 62.0)
+        # Live MTM snapshot at Day2 12:00: true Bulk MTM equity = 500 + 5*(59-74) = $425; grid_net = -75
+        st.conn.execute(
+            """
+            INSERT INTO snapshots (ts_ms, date_cst, portfolio_equity_usd, venues_json,
+                                   grid_net_pnl_usd, grid_realized_usd, grid_unrealized_usd, grid_marks_json)
+            VALUES (?, '2026-05-02', 425.0, '{"bulk": 425.0}', -75.0, 0.0, -75.0, '{"HYPE-USD": 59.0}')
+            """,
+            (t_snap,),
+        )
+        # Live MTM snapshot 1 min later: HYPE drops further to $58 -> equity $420, grid_net = -80 (-$5 more)
+        st.conn.execute(
+            """
+            INSERT INTO snapshots (ts_ms, date_cst, portfolio_equity_usd, venues_json,
+                                   grid_net_pnl_usd, grid_realized_usd, grid_unrealized_usd, grid_marks_json)
+            VALUES (?, '2026-05-02', 420.0, '{"bulk": 420.0}', -80.0, 0.0, -80.0, '{"HYPE-USD": 58.0}')
+            """,
+            (t_snap + 60_000,),
+        )
+        st.conn.commit()
+        st.rebuild_daily_ledger()
+
+        by_d = {r["period"]: r["categories"] for r in st.query_periods("day")["periods"]}
+        # Day 1: 5 * (62 - 60) = +$10 MTM for both grid and portfolio!
+        self.assertAlmostEqual(by_d["2026-05-01"]["grid"]["pnl_usd"], 10.0, places=4)
+        self.assertAlmostEqual(by_d["2026-05-01"]["portfolio"]["pnl_usd"], 10.0, places=4)
+        # Day 2: 5 * (58 - 62) = -$20 MTM loss for BOTH grid and portfolio (pre -$15 + post -$5)!
+        self.assertAlmostEqual(by_d["2026-05-02"]["grid"]["pnl_usd"], -20.0, places=4)
+        self.assertAlmostEqual(by_d["2026-05-02"]["portfolio"]["pnl_usd"], -20.0, places=4)
+        self.assertAlmostEqual(by_d["2026-05-02"]["portfolio"]["close_equity_usd"], 420.0, places=4)
+
+
+if __name__ == "__main__":
+    unittest.main()

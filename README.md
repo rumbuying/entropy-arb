@@ -1,11 +1,12 @@
 # Entropy Rust Trading Workspace
 
-Clean Rust-only monorepo containing two strictly isolated production trading engines:
+Clean Rust-only monorepo containing three strictly isolated production trading engines:
 
 | Project | Path | Systemd Service(s) | Local Port | HTTPS URL | Secrets File |
 | --- | --- | --- | :---: | --- | --- |
 | **Rust 套利** (`perp-arb-rs`) | `perp-arb-rs/` | `perp-arb-rs.service`, `perp-arb-web.service` | `127.0.0.1:9101` | `https://taoli.coinfetcher.xyz/arb/` | `/root/code/entropy/.env` |
 | **Rust 网格** (`perp-grid-rs`) | `perp-grid-rs/` | `perp-grid-rs.service` | `127.0.0.1:8789` | `https://taoli.coinfetcher.xyz/grid/` | `/root/code/entropy/perp-grid-rs/.env` |
+| **Rust 刷量** (`perp-vol-rs`) | `perp-vol-rs/` | `perp-vol-rs.service` | `127.0.0.1:8795` | `https://taoli.coinfetcher.xyz/vol/` | `perp-grid-rs/.env` + `.env` (Phase 1 共享) |
 
 ## Operational Notes
 
@@ -17,9 +18,10 @@ Clean Rust-only monorepo containing two strictly isolated production trading eng
 
 ```bash
 # Check live service health
-systemctl status perp-arb-rs.service perp-arb-web.service perp-grid-rs.service --no-pager
+systemctl status perp-arb-rs.service perp-arb-web.service perp-grid-rs.service perp-vol-rs.service --no-pager
 
 # Tail live logs
+journalctl -u perp-vol-rs.service -f
 journalctl -u perp-grid-rs.service -f
 tail -f /root/code/entropy/perp-arb-rs/logs/run-24h.log
 ```
