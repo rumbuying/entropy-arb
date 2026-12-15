@@ -54,6 +54,10 @@ pub struct EquityLogRecord {
     pub total_equity_usd: f64,
     pub delta_from_start_usd: f64,
     pub venues: HashMap<String, f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_total_equity_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vol_offset_usd: Option<f64>,
 }
 
 enum TelemetryMsg {
@@ -155,6 +159,8 @@ pub struct Telemetry {
     pending_markouts: Mutex<Vec<PendingMarkout>>,
     /// Per-symbol rolling 5s markouts (bps) for toxic-flow circuit breaker
     rolling_5s_markout: RwLock<HashMap<String, VecDeque<f64>>>,
+    /// Portfolio-wide rolling 5s markouts (bps) across all Mode B symbols
+    global_5s_markout: RwLock<VecDeque<f64>>,
     /// Per-(symbol, side) EWMA 1s markout with idle decay for asymmetric dynamic widening
     side_markouts: RwLock<HashMap<(String, Side), SideMarkoutEwma>>,
     /// Snapshot of custom gauges for Prometheus/health output
@@ -212,6 +218,7 @@ impl Telemetry {
             fill_to_hedge_ms: Mutex::new(VecDeque::with_capacity(512)),
             pending_markouts: Mutex::new(Vec::new()),
             rolling_5s_markout: RwLock::new(HashMap::new()),
+            global_5s_markout: RwLock::new(VecDeque::with_capacity(32)),
             side_markouts: RwLock::new(HashMap::new()),
             gauges: RwLock::new(HashMap::new()),
             tg_client,
@@ -330,12 +337,21 @@ impl Telemetry {
                 }
                 if item.m5s.is_none() && age_ms >= 5000 {
                     item.m5s = Some(raw_move_bps);
-                    let mut map = self.rolling_5s_markout.write();
-                    let dq = map.entry(item.symbol.clone()).or_insert_with(|| VecDeque::with_capacity(32));
-                    if dq.len() >= 25 {
-                        dq.pop_front();
+                    {
+                        let mut map = self.rolling_5s_markout.write();
+                        let dq = map.entry(item.symbol.clone()).or_insert_with(|| VecDeque::with_capacity(32));
+                        if dq.len() >= 25 {
+                            dq.pop_front();
+                        }
+                        dq.push_back(raw_move_bps);
                     }
-                    dq.push_back(raw_move_bps);
+                    {
+                        let mut gdq = self.global_5s_markout.write();
+                        if gdq.len() >= 25 {
+                            gdq.pop_front();
+                        }
+                        gdq.push_back(raw_move_bps);
+                    }
                 }
                 if item.m30s.is_none() && age_ms >= 30_000 {
                     item.m30s = Some(raw_move_bps);
@@ -396,6 +412,15 @@ impl Telemetry {
             }
             _ => (0, 0.0),
         }
+    }
+
+    pub fn rolling_5s_markout_global(&self) -> (usize, f64) {
+        let gdq = self.global_5s_markout.read();
+        if gdq.is_empty() {
+            return (0, 0.0);
+        }
+        let sum: f64 = gdq.iter().sum();
+        (gdq.len(), sum / gdq.len() as f64)
     }
 
     pub fn latency_percentiles_ms(&self) -> (f64, f64, usize) {

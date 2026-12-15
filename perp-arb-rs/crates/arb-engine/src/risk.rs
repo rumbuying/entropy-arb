@@ -3,7 +3,13 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Default)]
 pub struct VenueAccountState {
+    /// Authoritative raw exchange equity (used strictly for real free_margin_ratio & liquidation checks).
     pub equity_usd: f64,
+    /// Shared-account isolated arb equity (`equity_usd - foreign_upnl_usd - external_realized_usd`).
+    /// Used for arb PnL tracking, equity.jsonl, and Level-4 `daily_loss_limit_usd`.
+    pub isolated_equity_usd: f64,
+    pub foreign_upnl_usd: f64,
+    pub external_realized_usd: f64,
     pub free_collateral_usd: f64,
     pub margin_used_usd: f64,
     pub start_equity_usd: Option<f64>,
@@ -32,6 +38,8 @@ pub struct RiskManager {
     last_fill_us: HashMap<(VenueId, String), i64>,
     /// Per-venue account equity / free collateral
     pub accounts: HashMap<VenueId, VenueAccountState>,
+    /// Cumulative realized cashflow per venue attributed to co-located `perp-vol-rs` (subtracted from arb PnL)
+    external_realized_cashflows: HashMap<VenueId, f64>,
     /// Per-symbol consecutive hedge failures
     hedge_failures: HashMap<String, u32>,
     /// Per-symbol pause deadline (epoch us) — Level 2 breaker
@@ -57,6 +65,7 @@ impl RiskManager {
             liq_prices: HashMap::new(),
             last_fill_us: HashMap::new(),
             accounts: HashMap::new(),
+            external_realized_cashflows: HashMap::new(),
             hedge_failures: HashMap::new(),
             symbol_paused_until_us: HashMap::new(),
             venue_circuit_open: HashSet::new(),
@@ -87,13 +96,32 @@ impl RiskManager {
         self.position(VenueId::Arcus, symbol) + self.position(VenueId::EntropyIo, symbol)
     }
 
-    /// Net unhedged base delta across all 5 trading venues for a symbol.
+    /// Net unhedged base delta across all trading venues for a symbol.
     pub fn net_delta(&self, symbol: &str) -> f64 {
         self.position(VenueId::Arcus, symbol)
             + self.position(VenueId::EntropyIo, symbol)
             + self.position(VenueId::HlMain, symbol)
             + self.position(VenueId::LighterRh, symbol)
             + self.position(VenueId::LighterMain, symbol)
+            + self.position(VenueId::PopDex, symbol)
+    }
+
+    /// True if ANY trading venue currently holds a non-trivial position (>= `min_usd` notional)
+    /// on `symbol`. Used so Mode A never collides with a Mode B lot that is still unwinding.
+    pub fn has_any_open_position(&self, symbol: &str, ref_px: f64, min_usd: f64) -> bool {
+        if ref_px <= 0.0 {
+            return false;
+        }
+        [
+            VenueId::Arcus,
+            VenueId::EntropyIo,
+            VenueId::HlMain,
+            VenueId::LighterRh,
+            VenueId::LighterMain,
+            VenueId::PopDex,
+        ]
+        .iter()
+        .any(|&v| self.position(v, symbol).abs() * ref_px >= min_usd)
     }
 
     pub fn apply_fill(&mut self, venue: VenueId, symbol: &str, side: Side, qty: f64) {
@@ -106,6 +134,12 @@ impl RiskManager {
             .insert((venue, symbol.to_string()), now_us());
     }
 
+    /// Update per-venue cumulative realized cashflows from co-located `perp-vol-rs` ledger
+    /// so shared-account vol fees, realized price PnL, and funding never pollute arb PnL or Level-4 stop-loss.
+    pub fn set_external_realized_cashflows(&mut self, map: HashMap<VenueId, f64>) {
+        self.external_realized_cashflows = map;
+    }
+
     /// Adopt authoritative on-chain snapshot (respecting post-trade grace window).
     pub fn adopt_snapshot(&mut self, snap: &AccountSnapshot, grace_sec: u64, tracked_symbols: &[String]) {
         let Some(venue) = snap.venue else {
@@ -114,8 +148,27 @@ impl RiskManager {
         let now = now_us();
         let grace_us = (grace_sec as i64) * 1_000_000;
 
+        // Compute live unrealized PnL belonging strictly to ignored/foreign symbols (e.g. perp-vol-rs ETH/SOL/XRP)
+        let foreign_upnl: f64 = snap
+            .positions
+            .iter()
+            .filter(|p| self.is_ignored(&p.symbol))
+            .filter_map(|p| p.unrealized_pnl)
+            .filter(|v| v.is_finite())
+            .sum();
+        let ext_realized = self
+            .external_realized_cashflows
+            .get(&venue)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let isolated_eq = snap.equity_usd - foreign_upnl - ext_realized;
+
         let acct = self.accounts.entry(venue).or_default();
         acct.equity_usd = snap.equity_usd;
+        acct.foreign_upnl_usd = foreign_upnl;
+        acct.external_realized_usd = ext_realized;
+        acct.isolated_equity_usd = isolated_eq;
         acct.free_collateral_usd = snap.free_collateral_usd;
         acct.margin_used_usd = snap.margin_used_usd;
         acct.last_sync_us = snap.ts_us;
@@ -126,7 +179,7 @@ impl RiskManager {
         if acct.start_equity_usd.is_none()
             && (snap.equity_usd > 0.0 || venue == VenueId::HlMain)
         {
-            acct.start_equity_usd = Some(snap.equity_usd);
+            acct.start_equity_usd = Some(isolated_eq);
         }
 
         let mut seen: HashMap<String, f64> = HashMap::new();
@@ -160,14 +213,36 @@ impl RiskManager {
         }
     }
 
+    /// Total arb-isolated equity across venues (excludes foreign ignored-symbol uPnL & external vol realized cashflow).
     pub fn total_equity_usd(&self) -> f64 {
+        self.accounts.values().map(|a| a.isolated_equity_usd).sum()
+    }
+
+    /// Raw exchange total equity across venues (before subtracting shared-account vol offset).
+    pub fn total_raw_equity_usd(&self) -> f64 {
         self.accounts.values().map(|a| a.equity_usd).sum()
+    }
+
+    /// Total external (e.g. perp-vol-rs) equity impact currently excluded from arb equity (`raw - isolated`).
+    pub fn total_external_offset_usd(&self) -> f64 {
+        self.accounts
+            .values()
+            .map(|a| a.foreign_upnl_usd + a.external_realized_usd)
+            .sum()
+    }
+
+    /// Isolated arb equity for a single venue.
+    pub fn isolated_venue_equity(&self, venue: VenueId) -> f64 {
+        self.accounts
+            .get(&venue)
+            .map(|a| a.isolated_equity_usd)
+            .unwrap_or(0.0)
     }
 
     pub fn total_pnl_delta_usd(&self) -> f64 {
         self.accounts
             .values()
-            .filter_map(|a| a.start_equity_usd.map(|s| a.equity_usd - s))
+            .filter_map(|a| a.start_equity_usd.map(|s| a.isolated_equity_usd - s))
             .sum()
     }
 
@@ -509,5 +584,79 @@ mod tests {
         rm.apply_fill(VenueId::HlMain, "XMR", Side::Sell, 0.5);
         rm.apply_fill(VenueId::LighterRh, "XMR", Side::Buy, 0.5);
         assert!(rm.net_delta("XMR").abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_shared_account_pnl_isolation_across_vol_lifecycle() {
+        use arb_core::VenuePosition;
+
+        let cfg = toml::from_str::<RiskConfig>(
+            "min_free_margin_ratio = 0.28\ndaily_loss_limit_usd = 25.0",
+        )
+        .unwrap();
+        let mut rm = RiskManager::new(cfg, vec!["ETH".into(), "SOL".into()]);
+        let tracked = vec!["AAVE".to_string()];
+
+        // t=0: Arcus starts at $650 with no vol positions
+        let snap0 = AccountSnapshot {
+            venue: Some(VenueId::Arcus),
+            equity_usd: 650.0,
+            free_collateral_usd: 550.0,
+            margin_used_usd: 100.0,
+            positions: vec![],
+            ts_us: now_us(),
+        };
+        rm.adopt_snapshot(&snap0, 5, &tracked);
+        assert!((rm.total_equity_usd() - 650.0).abs() < 1e-9);
+        assert!(rm.total_pnl_delta_usd().abs() < 1e-9);
+
+        // t=1: vol-bot opens ETH short on Arcus (pays -$0.08 fee) and ETH rallies causing -$30 uPnL on Arcus
+        // Raw Arcus equity drops $650 -> $619.92 (would breach -$25 daily_loss_limit without isolation!)
+        let mut ext = HashMap::new();
+        ext.insert(VenueId::Arcus, -0.08);
+        rm.set_external_realized_cashflows(ext);
+        let snap1 = AccountSnapshot {
+            venue: Some(VenueId::Arcus),
+            equity_usd: 619.92,
+            free_collateral_usd: 470.0,
+            margin_used_usd: 149.92,
+            positions: vec![VenuePosition {
+                symbol: "ETH".into(),
+                size: -0.15,
+                entry_px: Some(1350.0),
+                unrealized_pnl: Some(-30.0),
+                liq_px: None,
+            }],
+            ts_us: now_us(),
+        };
+        rm.adopt_snapshot(&snap1, 5, &tracked);
+        assert!((rm.total_equity_usd() - 650.0).abs() < 1e-6);
+        assert!(rm.total_pnl_delta_usd().abs() < 1e-6);
+        assert!((rm.total_raw_equity_usd() - 619.92).abs() < 1e-6);
+        assert!((rm.total_external_offset_usd() - (-30.08)).abs() < 1e-6);
+        // Real free margin ratio still uses raw exchange equity (470 / 619.92)
+        let fmr = rm.effective_free_margin_ratio(VenueId::Arcus).unwrap();
+        assert!((fmr - (470.0 / 619.92)).abs() < 1e-6);
+        // Level-4 breaker MUST NOT trip!
+        assert!(rm.check_global_breakers(&tracked, |_| Some(100.0)).is_none());
+        // Ignored ETH position MUST NOT pollute arb net_delta!
+        assert!(rm.net_delta("ETH").abs() < 1e-9);
+
+        // t=2: vol-bot closes ETH short on Arcus realizing -$30 price PnL + -$0.08 exit fee (total -$30.16)
+        // Foreign uPnL returns to $0, raw equity stays $619.84 -> isolated arb equity STILL $650.00!
+        let mut ext2 = HashMap::new();
+        ext2.insert(VenueId::Arcus, -30.16);
+        rm.set_external_realized_cashflows(ext2);
+        let snap2 = AccountSnapshot {
+            venue: Some(VenueId::Arcus),
+            equity_usd: 619.84,
+            free_collateral_usd: 519.84,
+            margin_used_usd: 100.0,
+            positions: vec![],
+            ts_us: now_us(),
+        };
+        rm.adopt_snapshot(&snap2, 5, &tracked);
+        assert!((rm.total_equity_usd() - 650.0).abs() < 1e-6);
+        assert!(rm.total_pnl_delta_usd().abs() < 1e-6);
     }
 }

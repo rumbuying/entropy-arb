@@ -1,7 +1,7 @@
-# perp-arb-rs v2.1 — Dual-Mode Parallel Configuration (4 Capital Pools: HL Unified + Arcus + Lighter-RH + Lighter Mainnet)
-# Mode A (Primary, 24/7):       Cross-Venue Funding-Rate + Basis Carry Allocator (HL Main + Lighter Mainnet + Lighter-RH + Arcus)
+# perp-arb-rs v2.2 — Dual-Mode Parallel Configuration (5 Capital Pools: HL Unified + Arcus + Lighter-RH + Lighter Mainnet + PopDEX)
+# Mode A (Primary, 24/7):       Cross-Venue Funding-Rate + Basis Carry Allocator (HL Main + Lighter Mainnet + Lighter-RH + Arcus + PopDEX)
 # Mode B (Weekday Booster):     Mon-Fri US Regular (09:30-15:50 ET) 20ms USDC-USDC Sniper (Arcus 0bp Maker -> Entropy hl:io 0.90bp Taker)
-# Symbol sets for Mode A and Mode B are 100% DISJOINT!
+# Symbol sets for Mode A and Mode B are 100% DISJOINT! (PopDEX activates automatically once POPDEX_MAIN_ADDRESS & POPDEX_AGENT_PRIVATE_KEY are set in .env)
 
 [general]
 lighter_signer_so = "vendor/lighter/lighter-signer-linux-amd64.so"
@@ -9,7 +9,11 @@ reconcile_sec = 15
 reconcile_grace_sec = 5
 funding_poll_sec = 30
 book_stale_ms = 20000
-ignored_symbols = []
+# Software isolation with perp-vol-rs on shared Arcus/Lighter/Lighter-RH/PopDEX accounts:
+# 1) 100% disjoint symbols: ignore all perp-vol-rs symbols so their positions/uPnL never enter arb exposure or PnL
+# 2) vol_ledger_path: subtract perp-vol-rs cumulative per-venue realized cashflow so arb PnL & Level-4 daily_loss_limit stay 100% isolated
+ignored_symbols = ["ETH", "SOL", "XRP", "BTC", "SPY", "QQQ", "META", "TSLA", "AMZN", "MSFT"]
+vol_ledger_path = "/root/code/entropy/perp-vol-rs/data/venue-ledger.json"
 
 [risk]
 min_free_margin_ratio = 0.28
@@ -28,7 +32,7 @@ symbol_cooldown_sec = 300
 [carry]
 enabled = true
 rebalance_interval_sec = 300
-max_active_positions = 5
+max_active_positions = 7
 position_notional_usd = 180.0
 min_entry_apr_pct = 20.0
 min_hist_apr_pct = 15.0
@@ -50,31 +54,31 @@ min_liq_distance_pct = 45.0
 
 [[carry.candidates]]
 symbol = "XMR"
-venues = ["hl-main", "lighter-main", "lighter-rh"]
+venues = ["hl-main", "lighter-main", "lighter-rh", "popdex"]
 
 [[carry.candidates]]
 symbol = "TRUMP"
-venues = ["hl-main", "lighter-main"]
+venues = ["hl-main", "lighter-main", "popdex"]
 
 [[carry.candidates]]
 symbol = "AAVE"
-venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex"]
 
 [[carry.candidates]]
 symbol = "ONDO"
-venues = ["hl-main", "lighter-main", "arcus"]
+venues = ["hl-main", "lighter-main", "arcus", "popdex"]
 
 [[carry.candidates]]
 symbol = "STRK"
-venues = ["hl-main", "lighter-main", "arcus"]
+venues = ["hl-main", "lighter-main", "arcus", "popdex"]
 
 [[carry.candidates]]
 symbol = "ADA"
-venues = ["hl-main", "lighter-main", "arcus"]
+venues = ["hl-main", "lighter-main", "arcus", "popdex"]
 
 [[carry.candidates]]
 symbol = "WLD"
-venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex"]
 
 [[carry.candidates]]
 symbol = "FIL"
@@ -90,11 +94,11 @@ venues = ["hl-main", "lighter-main"]
 
 [[carry.candidates]]
 symbol = "ARB"
-venues = ["hl-main", "lighter-main", "arcus"]
+venues = ["hl-main", "lighter-main", "arcus", "popdex"]
 
 [[carry.candidates]]
 symbol = "TAO"
-venues = ["hl-main", "lighter-main", "arcus"]
+venues = ["hl-main", "lighter-main", "arcus", "popdex"]
 
 [[carry.candidates]]
 symbol = "ETHFI"
@@ -102,67 +106,99 @@ venues = ["hl-main", "lighter-main"]
 
 [[carry.candidates]]
 symbol = "NEAR"
-venues = ["hl-main", "lighter-main", "arcus"]
+venues = ["hl-main", "lighter-main", "arcus", "popdex"]
 
 [[carry.candidates]]
 symbol = "LIT"
-venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex"]
 
 [[carry.candidates]]
 symbol = "BNB"
-venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex"]
 
-[[carry.candidates]]
-symbol = "XRP"
-venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+# XRP reserved for perp-vol-rs (100% disjoint on shared accounts)
 
 [[carry.candidates]]
 symbol = "SUI"
-venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex"]
 
 [[carry.candidates]]
 symbol = "DOGE"
-venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex"]
 
 [[carry.candidates]]
 symbol = "UNI"
-venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex"]
 
 [[carry.candidates]]
 symbol = "LINK"
-venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex"]
 
 [[carry.candidates]]
 symbol = "ENA"
-venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex"]
 
 [[carry.candidates]]
 symbol = "ZRO"
-venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex"]
 
-[[carry.candidates]]
-symbol = "SOL"
-venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+# SOL reserved for perp-vol-rs (100% disjoint on shared accounts)
 
 [[carry.candidates]]
 symbol = "HYPE"
-venues = ["hl-main", "lighter-main", "lighter-rh", "arcus"]
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex"]
 
 [[carry.candidates]]
 symbol = "INJ"
-venues = ["hl-main", "lighter-main", "arcus"]
+venues = ["hl-main", "lighter-main", "arcus", "popdex"]
 
 [[carry.candidates]]
 symbol = "PENGU"
-venues = ["hl-main", "lighter-main", "arcus"]
+venues = ["hl-main", "lighter-main", "arcus", "popdex"]
 
 [[carry.candidates]]
 symbol = "WLFI"
-venues = ["hl-main", "lighter-main", "arcus"]
+venues = ["hl-main", "lighter-main", "arcus", "popdex"]
 
 [[carry.candidates]]
 symbol = "AVAX"
-venues = ["hl-main", "lighter-main", "arcus"]
+venues = ["hl-main", "lighter-main", "arcus", "popdex"]
+
+# ---- US Equity / RWA Low-Frequency Funding Carry (US Regular Session 09:30-15:50 ET only!) ----
+# Uses 1.80bp round-trip hl:io (0.90bp) + Lighter-RH (0.00bp) or Arcus/PopDEX; strictly avoids Mode B
+# until any legacy overnight lot unwinds to flat, and competes fairly for Mode A slots only when
+# live APR >= 20% & 24h/72h hist APR >= 15% with tight regular-hours books.
+[[carry.candidates]]
+symbol = "MU"
+asset_class = "us-equity"
+venues = ["entropy-io", "lighter-rh", "arcus", "popdex"]
+
+[[carry.candidates]]
+symbol = "SOXL"
+asset_class = "us-equity"
+venues = ["entropy-io", "lighter-rh", "popdex"]
+
+[[carry.candidates]]
+symbol = "NVDA"
+asset_class = "us-equity"
+venues = ["entropy-io", "lighter-rh", "arcus", "popdex"]
+
+[[carry.candidates]]
+symbol = "SNDK"
+asset_class = "us-equity"
+venues = ["entropy-io", "lighter-rh", "arcus", "popdex"]
+
+[[carry.candidates]]
+symbol = "NBIS"
+asset_class = "us-equity"
+venues = ["entropy-io", "arcus", "popdex"]
+
+[[carry.candidates]]
+symbol = "AMD"
+asset_class = "us-equity"
+venues = ["entropy-io", "lighter-rh", "arcus", "popdex"]
+
+# META reserved for perp-vol-rs arcus-rwa-0bp (100% disjoint on shared accounts)
 
 # ==================== MODE B: MON-FRI US REGULAR (09:30-15:50 ET) 20ms USDC-USDC SNIPER ====================
 [maker]
@@ -200,11 +236,14 @@ log_dir = "logs"
 metrics_bind = "127.0.0.1:9100"
 telegram_enabled = false
 
-# 5 Tightest/Deepest Overlapping US Equities: Arcus 0.00bp Maker (USDC) -> Entropy hl:io 0.90bp Taker (~20ms Tokyo, USDC)
+# 5 Tightest/Deepest Overlapping US Equities: Arcus 0.00bp Maker (USDC) -> Entropy hl:io 0.90bp Taker
+# PAUSED (reduce_only = true): measured hl:io taker latency ~860-1400ms produced -15bp 5s markouts;
+# keep reduce_only = true so the 4 overnight hedged lots (NVDA/AAPL/GOOGL/MU) unwind cleanly without new opens.
 [[symbols]]
 symbol = "NVDA"
 asset_class = "us-equity"
 enabled = true
+reduce_only = true
 maker_venues = ["arcus"]
 primary_hedge = "entropy-io"
 fallback_hedge = "lighter-rh"
@@ -216,6 +255,7 @@ edge_bps = 5.0
 symbol = "AAPL"
 asset_class = "us-equity"
 enabled = true
+reduce_only = true
 maker_venues = ["arcus"]
 primary_hedge = "entropy-io"
 fallback_hedge = "lighter-rh"
@@ -227,6 +267,7 @@ edge_bps = 5.0
 symbol = "GOOGL"
 asset_class = "us-equity"
 enabled = true
+reduce_only = true
 maker_venues = ["arcus"]
 primary_hedge = "entropy-io"
 fallback_hedge = "lighter-rh"
@@ -234,10 +275,12 @@ quote_notional_usd = 35.0
 max_position_usd = 70.0
 edge_bps = 5.0
 
+# SNDK is already 100% flat (0.0) -> disabled in Mode B; graduated to Mode A US-Equity Carry above.
 [[symbols]]
 symbol = "SNDK"
 asset_class = "us-equity"
-enabled = true
+enabled = false
+reduce_only = true
 maker_venues = ["arcus"]
 primary_hedge = "entropy-io"
 fallback_hedge = "lighter-rh"
@@ -249,6 +292,7 @@ edge_bps = 5.0
 symbol = "MU"
 asset_class = "us-equity"
 enabled = true
+reduce_only = true
 maker_venues = ["arcus"]
 primary_hedge = "entropy-io"
 fallback_hedge = "lighter-rh"

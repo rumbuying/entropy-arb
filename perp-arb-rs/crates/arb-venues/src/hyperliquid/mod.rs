@@ -706,7 +706,7 @@ impl HyperliquidAdapter {
                 }
             });
             if tx.send(frame.to_string()).is_ok() {
-                match tokio::time::timeout(Duration::from_millis(2500), resp_rx).await {
+                match tokio::time::timeout(Duration::from_millis(4000), resp_rx).await {
                     Ok(Ok(data)) => {
                         let rtt = now_us() - t0;
                         // Unwrap {"id": ..., "response": {"type": "action", "payload": {...}}}
@@ -718,9 +718,22 @@ impl HyperliquidAdapter {
                         }
                         return Ok((data, rtt));
                     }
-                    _ => {
+                    Err(_) => {
+                        // WS is still open and the signed frame (with this nonce) was already sent!
+                        // NEVER re-submit the exact same nonce over REST — HL may already be executing
+                        // or have filled it (causing "duplicate nonce" & double-hedge hazards).
+                        // Return a timeout error so `send_taker_ioc` marks `unresolved = true`.
                         self.pending_posts.lock().remove(&id);
-                        debug!("[{}] WS post timeout/dropped — falling back to REST", self.venue);
+                        warn!(
+                            "[{}] WS post timeout (>4000ms) — treating action as unresolved (skipping duplicate-nonce REST resend)",
+                            self.venue
+                        );
+                        return Err(anyhow!("WS post timeout (unresolved)"));
+                    }
+                    Ok(Err(_)) => {
+                        // Oneshot dropped because WS closed before response -> safe to fall back to REST.
+                        self.pending_posts.lock().remove(&id);
+                        debug!("[{}] WS post channel dropped — falling back to REST", self.venue);
                     }
                 }
             } else {
@@ -763,8 +776,16 @@ impl HyperliquidAdapter {
                 .map(|r| r.to_string())
                 .unwrap_or_else(|| "err".into());
             let rl = Self::is_rate_limit_text(&msg);
+            // A "duplicate nonce" response means an earlier transmission of this exact signed
+            // action was already accepted by HL — treat as Unknown (unresolved) so callers
+            // reconcile on-chain instead of firing a duplicate hedge!
+            let dup_nonce = msg.to_lowercase().contains("duplicate nonce");
             return SubmitOutcome {
-                status: OrderStatus::Rejected,
+                status: if dup_nonce {
+                    OrderStatus::Unknown
+                } else {
+                    OrderStatus::Rejected
+                },
                 order_id: None,
                 client_order_id: cloid,
                 filled_qty: 0.0,

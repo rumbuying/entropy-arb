@@ -314,6 +314,21 @@ pub fn compute_maker_quotes_for_session(
     allow_ask_open: bool,
 ) -> QuotePlan {
     // 1. Session & per-symbol reduce-only adjustment
+    // During US equity Closed hours (20:00-04:00 ET & weekends), stay completely silent
+    // (cancel resting quotes) to avoid burning Arcus modify quota and crossed-book orphans.
+    if asset_class == AssetClass::UsEquity && equity_session == UsEquitySession::Closed {
+        return QuotePlan {
+            bid_px: None,
+            ask_px: None,
+            bid_qty: 0.0,
+            ask_qty: 0.0,
+            bid_reduce_only: true,
+            ask_reduce_only: true,
+            fair_mid: hedge_bbo.mid,
+            eff_edge_bps: 0.0,
+            toxic_triggered: false,
+        };
+    }
     let (session_edge_mult, session_size_mult, session_reduce_only) = match asset_class {
         AssetClass::Crypto => (1.0, 1.0, false),
         AssetClass::UsEquity => match equity_session {

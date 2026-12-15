@@ -4,8 +4,9 @@ use arb_engine::ArbEngine;
 use arb_telemetry::Telemetry;
 use arb_venues::{
     ArcusAdapter, ArcusSigner, BinanceFuturesLeader, ExchangeAdapter, HlSigner, HyperliquidAdapter,
-    LighterFfiSigner, LighterRhAdapter, MakerOrderReq, MarketEvent, ModifyOrderReq, PrivateEvent,
-    SharedBooks, SharedSpecs, TakerOrderReq,
+    LighterFfiSigner, LighterRhAdapter, MakerOrderReq, MarketEvent, ModifyOrderReq, NonceParity,
+    PopDexAdapter, PopDexSigner, PrivateEvent, SharedBooks, SharedSpecs, TakerOrderReq,
+    POPDEX_MAINNET_CHAIN_ID,
 };
 use clap::Parser;
 use parking_lot::RwLock;
@@ -39,9 +40,29 @@ struct Cli {
     #[arg(long)]
     live: bool,
 
-    /// Cleanly flatten all open positions across Arcus / Entropy / HL-Main / Lighter-RH (respecting ignored_symbols)
+    /// Cleanly flatten all open positions across Arcus / Entropy / HL-Main / Lighter-RH / PopDEX (respecting ignored_symbols)
     #[arg(long)]
     flatten_legacy: bool,
+
+    /// Generate a fresh local secp256k1 Agent Keypair for PopDEX (offline, zero network calls)
+    #[arg(long)]
+    popdex_keygen: bool,
+
+    /// Authorize a PopDEX Agent Key on-chain using ephemeral POPDEX_MAIN_PRIVATE_KEY env var (EIP-712 0x7f)
+    #[arg(long)]
+    popdex_approve_agent: bool,
+
+    /// Agent address to authorize (used with --popdex-approve-agent; defaults to derived POPDEX_AGENT_PRIVATE_KEY address)
+    #[arg(long)]
+    agent_address: Option<String>,
+
+    /// Agent name on PopDEX (max 32 ASCII bytes, unique per main account)
+    #[arg(long, default_value = "EntropyBot")]
+    agent_name: String,
+
+    /// Run a safe PopDEX live smoke test (account check + far-from-mid PostOnly place/cancel; zero fill risk)
+    #[arg(long)]
+    popdex_smoke: bool,
 
     /// Optional auto-stop duration in seconds (for timed shadow or Stage-B validation runs)
     #[arg(long)]
@@ -78,11 +99,34 @@ async fn main() -> Result<()> {
     init_logging();
     load_env(&cli.env_file);
 
+    if cli.popdex_keygen {
+        let (pk, addr) = PopDexSigner::generate_fresh_keypair()?;
+        println!("=== Fresh PopDEX Agent Keypair (generated locally via /dev/urandom) ===");
+        println!("Agent Address : {addr}");
+        println!("Agent PrivKey : {pk}");
+        println!();
+        println!("Next steps (AFTER depositing USDT into your PopDEX main wallet):");
+        println!("  1) Add to /root/code/entropy/.env :");
+        println!("     POPDEX_MAIN_ADDRESS=<YOUR_MAIN_EVM_ADDRESS>");
+        println!("     POPDEX_AGENT_PRIVATE_KEY={pk}");
+        println!("  2) Authorize this Agent Key once (main key is NEVER stored on disk):");
+        println!("     POPDEX_MAIN_PRIVATE_KEY=0x<MAIN_PK> ./target/release/arb-bot --popdex-approve-agent");
+        return Ok(());
+    }
+
+    if cli.popdex_approve_agent {
+        return run_popdex_approve_agent(cli.agent_address.as_deref(), &cli.agent_name).await;
+    }
+
+    if cli.popdex_smoke {
+        return run_popdex_smoke(&cli.config).await;
+    }
+
     let mode_count =
         (cli.shadow as u8) + (cli.probe as u8) + (cli.live as u8) + (cli.flatten_legacy as u8);
     if mode_count != 1 {
         return Err(anyhow!(
-            "specify exactly one mode: --shadow, --probe, --live, or --flatten-legacy"
+            "specify exactly one mode: --shadow, --probe, --live, --flatten-legacy, --popdex-keygen, --popdex-approve-agent, or --popdex-smoke"
         ));
     }
 
@@ -185,6 +229,27 @@ async fn main() -> Result<()> {
         None
     };
 
+    let popdex_signer = match (
+        env_req("POPDEX_MAIN_ADDRESS"),
+        env_req("ARB_POPDEX_AGENT_PRIVATE_KEY").or_else(|_| env_req("POPDEX_AGENT_PRIVATE_KEY")),
+    ) {
+        (Ok(main_addr), Ok(agent_pk)) => {
+            let chain_id = std::env::var("POPDEX_CHAIN_ID")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(POPDEX_MAINNET_CHAIN_ID);
+            let s = PopDexSigner::from_hex(&agent_pk, Some(&main_addr), chain_id, NonceParity::Even)?;
+            info!(
+                "[boot] PopDEX signer ready (main={} agent={} chain_id={} parity=Even)",
+                s.main_address_hex(),
+                s.signer_address_hex(),
+                s.chain_id
+            );
+            Some(Arc::new(s))
+        }
+        _ => None,
+    };
+
     // Partition symbols by venue role (Mode B Maker-Taker + Mode A Funding Carry)
     let mut arc_syms: Vec<(String, Option<String>)> = Vec::new();
     let mut lrh_syms: Vec<(String, Option<String>)> = Vec::new();
@@ -192,6 +257,7 @@ async fn main() -> Result<()> {
     let mut ent_syms: Vec<(String, Option<String>)> = Vec::new();
     let mut hl_main_syms: Vec<(String, Option<String>)> = Vec::new();
     let mut bf_leader_syms: Vec<(String, Option<String>)> = Vec::new();
+    let mut popdex_syms: Vec<(String, Option<String>)> = Vec::new();
     let ignored: std::collections::HashSet<String> = cfg
         .general
         .ignored_symbols
@@ -219,6 +285,9 @@ async fn main() -> Result<()> {
             || sc.fallback_hedge == Some(VenueId::EntropyIo);
         let uses_hlm = sc.leader_venue == Some(VenueId::HlMain);
         let uses_bf = sc.leader_venue == Some(VenueId::BinanceF);
+        let uses_pd = sc.maker_venues.contains(&VenueId::PopDex)
+            || sc.primary_hedge == VenueId::PopDex
+            || sc.fallback_hedge == Some(VenueId::PopDex);
 
         if uses_arc {
             push_uniq(&mut arc_syms, &sc.symbol, sc.arcus_symbol.clone());
@@ -234,6 +303,9 @@ async fn main() -> Result<()> {
         }
         if uses_bf {
             push_uniq(&mut bf_leader_syms, &sc.symbol, None);
+        }
+        if uses_pd {
+            push_uniq(&mut popdex_syms, &sc.symbol, sc.popdex_symbol.clone());
         }
     }
 
@@ -253,6 +325,7 @@ async fn main() -> Result<()> {
                         carry_uses_hl_main = true;
                         push_uniq(&mut hl_main_syms, &cc.symbol, None);
                     }
+                    VenueId::PopDex => push_uniq(&mut popdex_syms, &cc.symbol, cc.popdex_symbol.clone()),
                     VenueId::BinanceF => {}
                 }
             }
@@ -313,6 +386,12 @@ async fn main() -> Result<()> {
         Arc::clone(&books),
         Arc::clone(&specs),
     ));
+    let popdex_active = !popdex_syms.is_empty() && (popdex_signer.is_some() || cli.shadow);
+    let popdex = Arc::new(PopDexAdapter::new(
+        popdex_signer,
+        Arc::clone(&books),
+        Arc::clone(&specs),
+    )?);
 
     // When --flatten-legacy is set, dynamically discover ALL open positions across venues (skipping ignored_symbols!)
     if cli.flatten_legacy {
@@ -350,16 +429,37 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        if popdex.has_signer() {
+            if let Ok(s) = popdex.fetch_account_snapshot().await {
+                for p in s.positions {
+                    if p.size.abs() > 1e-12 && !ignored.contains(&p.symbol.to_uppercase()) {
+                        push_uniq(&mut popdex_syms, &p.symbol, None);
+                    }
+                }
+            }
+        }
     }
 
     // Load market metadata concurrently
-    let (r_arc, r_lrh, r_lmn, r_ent, r_hlm, r_bf) = tokio::join!(
+    let popdex_load_list = if popdex_active || (cli.flatten_legacy && popdex.has_signer()) {
+        popdex_syms.clone()
+    } else {
+        Vec::new()
+    };
+    let (r_arc, r_lrh, r_lmn, r_ent, r_hlm, r_bf, r_pd) = tokio::join!(
         arcus.load_markets(&arc_syms),
         lighter.load_markets(&lrh_syms),
         lighter_main.load_markets(&lmn_syms),
         entropy.load_markets(&ent_syms),
         hl_main.load_markets(&hl_main_syms),
         binance_f.load_markets(&bf_leader_syms),
+        async {
+            if popdex_load_list.is_empty() {
+                Ok(0usize)
+            } else {
+                popdex.load_markets(&popdex_load_list).await
+            }
+        },
     );
     r_arc?;
     r_lrh?;
@@ -367,6 +467,9 @@ async fn main() -> Result<()> {
     r_ent?;
     r_hlm?;
     r_bf?;
+    if let Err(e) = r_pd {
+        warn!("[boot] PopDEX load_markets warning: {e}");
+    }
 
     if need_signers {
         lighter.refresh_nonce().await?;
@@ -407,6 +510,9 @@ async fn main() -> Result<()> {
     if !bf_leader_syms.is_empty() {
         binance_f.spawn_ws(market_tx.clone(), shutdown_rx.clone());
     }
+    if !popdex_load_list.is_empty() {
+        popdex.start_streams(market_tx.clone(), private_tx.clone(), shutdown_rx.clone());
+    }
 
     // Mode 1: Prudent minimal-size live smoke probe (--probe)
     if cli.probe {
@@ -418,7 +524,7 @@ async fn main() -> Result<()> {
 
     // Mode 1b: Clean legacy position flattener (--flatten-legacy)
     if cli.flatten_legacy {
-        let res = run_flatten_legacy(&books, &specs, &arcus, &entropy, &hl_main, &lighter, &ignored).await;
+        let res = run_flatten_legacy(&books, &specs, &arcus, &entropy, &hl_main, &lighter, &popdex, &ignored).await;
         let _ = shutdown_tx.send(true);
         tokio::time::sleep(Duration::from_millis(300)).await;
         return res;
@@ -439,6 +545,9 @@ async fn main() -> Result<()> {
     }
     if !bf_leader_syms.is_empty() {
         adapters.insert(VenueId::BinanceF, binance_f);
+    }
+    if popdex_active {
+        adapters.insert(VenueId::PopDex, popdex);
     }
 
     let telemetry = Telemetry::start(
@@ -703,6 +812,7 @@ async fn run_live_probe(
 
 /// Cleanly flatten all open positions across Arcus / Entropy / HL-Main / Lighter-RH
 /// using reduce-only IOC orders while strictly respecting `ignored_symbols` (e.g. NEAR).
+#[allow(clippy::too_many_arguments)]
 async fn run_flatten_legacy(
     books: &SharedBooks,
     specs: &SharedSpecs,
@@ -710,6 +820,7 @@ async fn run_flatten_legacy(
     entropy: &Arc<HyperliquidAdapter>,
     hl_main: &Arc<HyperliquidAdapter>,
     lighter: &Arc<LighterRhAdapter>,
+    popdex: &Arc<PopDexAdapter>,
     ignored: &std::collections::HashSet<String>,
 ) -> Result<()> {
     info!("=== FLATTEN LEGACY POSITIONS (REDUCE-ONLY IOC, IGNORING {:?}) ===", ignored);
@@ -727,10 +838,24 @@ async fn run_flatten_legacy(
     let sl = sl?;
     let se = se?;
     let sh = sh?;
-    let eq_before = sa.equity_usd + sl.equity_usd + se.equity_usd + sh.equity_usd;
+    let sp = if popdex.has_signer() {
+        popdex.fetch_account_snapshot().await.ok()
+    } else {
+        None
+    };
+    let eq_before = sa.equity_usd
+        + sl.equity_usd
+        + se.equity_usd
+        + sh.equity_usd
+        + sp.as_ref().map(|s| s.equity_usd).unwrap_or(0.0);
     info!(
-        "[FLATTEN BEFORE] Arcus=${:.4} | Lighter-RH=${:.4} | Entropy/HL=${:.4} (HLMain=${:.4}) | SUM=${:.4}",
-        sa.equity_usd, sl.equity_usd, se.equity_usd, sh.equity_usd, eq_before
+        "[FLATTEN BEFORE] Arcus=${:.4} | Lighter-RH=${:.4} | Entropy/HL=${:.4} (HLMain=${:.4}) | PopDEX=${:.4} | SUM=${:.4}",
+        sa.equity_usd,
+        sl.equity_usd,
+        se.equity_usd,
+        sh.equity_usd,
+        sp.as_ref().map(|s| s.equity_usd).unwrap_or(0.0),
+        eq_before
     );
 
     // Collect per-symbol map of venue -> signed_size
@@ -747,6 +872,17 @@ async fn run_flatten_legacy(
                 continue;
             }
             by_sym.entry(p.symbol.clone()).or_default().push((vid, p.size));
+        }
+    }
+    if let Some(ref s) = sp {
+        for p in &s.positions {
+            if p.size.abs() <= 1e-12 || ignored.contains(&p.symbol.to_uppercase()) {
+                continue;
+            }
+            by_sym
+                .entry(p.symbol.clone())
+                .or_default()
+                .push((VenueId::PopDex, p.size));
         }
     }
 
@@ -826,6 +962,7 @@ async fn run_flatten_legacy(
                     hl_main.send_taker_ioc(req).await
                 }
                 VenueId::LighterRh => lighter.send_taker_ioc(req).await,
+                VenueId::PopDex => popdex.send_taker_ioc(req).await,
                 VenueId::LighterMain | VenueId::BinanceF => continue,
             };
             info!(
@@ -865,5 +1002,124 @@ async fn run_flatten_legacy(
             .collect();
         info!("[FLATTEN REM   ] {} => {:?}", name, rem);
     }
+    Ok(())
+}
+
+async fn run_popdex_approve_agent(agent_addr_opt: Option<&str>, agent_name: &str) -> Result<()> {
+    let main_pk = env_req("POPDEX_MAIN_PRIVATE_KEY").map_err(|_| {
+        anyhow!(
+            "POPDEX_MAIN_PRIVATE_KEY must be provided ephemerally in env (NEVER save main wallet private key in .env!)"
+        )
+    })?;
+    let chain_id = std::env::var("POPDEX_CHAIN_ID")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(POPDEX_MAINNET_CHAIN_ID);
+    let agent_addr = if let Some(a) = agent_addr_opt {
+        a.trim().to_string()
+    } else if let Ok(agent_pk) =
+        env_req("ARB_POPDEX_AGENT_PRIVATE_KEY").or_else(|_| env_req("POPDEX_AGENT_PRIVATE_KEY"))
+    {
+        let s = PopDexSigner::from_hex(&agent_pk, None, chain_id, NonceParity::Even)?;
+        s.signer_address_hex()
+    } else {
+        return Err(anyhow!(
+            "provide --agent-address 0x... OR set POPDEX_AGENT_PRIVATE_KEY in .env"
+        ));
+    };
+
+    let tx = arb_venues::popdex::approve_agent_on_chain(&main_pk, &agent_addr, agent_name, chain_id)
+        .await?;
+    println!("PopDEX Agent authorization completed: {tx}");
+    Ok(())
+}
+
+async fn run_popdex_smoke(_config_path: &Path) -> Result<()> {
+    let main_addr = env_req("POPDEX_MAIN_ADDRESS")?;
+    let agent_pk =
+        env_req("ARB_POPDEX_AGENT_PRIVATE_KEY").or_else(|_| env_req("POPDEX_AGENT_PRIVATE_KEY"))?;
+    let chain_id = std::env::var("POPDEX_CHAIN_ID")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(POPDEX_MAINNET_CHAIN_ID);
+    let signer = Arc::new(PopDexSigner::from_hex(
+        &agent_pk,
+        Some(&main_addr),
+        chain_id,
+        NonceParity::Even,
+    )?);
+    let books: SharedBooks = Arc::new(RwLock::new(HashMap::new()));
+    let specs: SharedSpecs = Arc::new(RwLock::new(HashMap::new()));
+    let popdex = Arc::new(PopDexAdapter::new(
+        Some(signer),
+        Arc::clone(&books),
+        Arc::clone(&specs),
+    )?);
+
+    let (mtx, _mrx) = mpsc::unbounded_channel();
+    let (ptx, _prx) = mpsc::unbounded_channel();
+    let (sd_tx, sd_rx) = watch::channel(false);
+
+    let loaded = popdex
+        .load_markets(&[("BTC".into(), None), ("STRK".into(), None)])
+        .await?;
+    info!("[popdex-smoke] loaded {} markets", loaded);
+    let snap = popdex.fetch_account_snapshot().await?;
+    info!(
+        "[popdex-smoke] account equity=${:.2} free=${:.2} margin_used=${:.2} open_positions={}",
+        snap.equity_usd,
+        snap.free_collateral_usd,
+        snap.margin_used_usd,
+        snap.positions.len()
+    );
+
+    popdex.start_streams(mtx, ptx, sd_rx);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let sym = "STRK";
+    let bbo = books
+        .read()
+        .get(&(VenueId::PopDex, sym.to_string()))
+        .and_then(|b| b.bbo())
+        .ok_or_else(|| anyhow!("no live WS BBO received for PopDEX {sym}"))?;
+    let spec = specs
+        .read()
+        .get(&(VenueId::PopDex, sym.to_string()))
+        .cloned()
+        .ok_or_else(|| anyhow!("missing PopDEX spec for {sym}"))?;
+    info!(
+        "[popdex-smoke] live WS {sym} BBO bid={:.6} ask={:.6} spread={:.2}bp",
+        bbo.bid_px, bbo.ask_px, bbo.spread_bps
+    );
+
+    // Safe far-from-mid (-25% below bid) PostOnly order (~$12 notional, ZERO fill risk) -> immediate cancel
+    let safe_px = spec.round_price(bbo.bid_px * 0.75, false);
+    let qty = spec.floor_qty((12.0 / safe_px).max(spec.min_base));
+    let cloid = format!("arb-smoke-{}", now_us() % 1_000_000_000);
+    let out = popdex
+        .place_maker_alo(MakerOrderReq {
+            symbol: sym.into(),
+            side: Side::Buy,
+            price: safe_px,
+            qty,
+            reduce_only: false,
+            client_order_id: cloid.clone(),
+        })
+        .await;
+    info!(
+        "[popdex-smoke] PostOnly place -> status={:?} oid={:?} rtt={:.1}ms err={:?}",
+        out.status,
+        out.order_id,
+        out.rtt_us as f64 / 1000.0,
+        out.err
+    );
+    if let Some(oid) = out.order_id.as_deref() {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        match popdex.cancel_order(sym, oid, &cloid).await {
+            Ok(()) => info!("[popdex-smoke] cancel_order oid={oid} OK!"),
+            Err(e) => warn!("[popdex-smoke] cancel_order oid={oid} err={e}"),
+        }
+    }
+    let _ = sd_tx.send(true);
     Ok(())
 }

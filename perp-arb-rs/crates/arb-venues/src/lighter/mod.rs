@@ -779,13 +779,17 @@ impl LighterRhAdapter {
                         *this.priv_ws_tx.write() = None;
                         this.private_ready.store(false, Ordering::SeqCst);
                         this.pending_sendtx.lock().clear();
-                        let _ = private_tx.send(PrivateEvent::StreamDown(this.venue));
                         if planned_refresh && !*shutdown.borrow() {
+                            // Planned 50-minute auth-token rotation with zero pending orders (~30ms reconnect):
+                            // do NOT emit StreamDown or fire Level-3 emergency cancel across unrelated venues!
+                            // If reconnect fails on the next iteration, the Err branch emits StreamDown.
                             continue;
                         }
+                        let _ = private_tx.send(PrivateEvent::StreamDown(this.venue));
                     }
                     Err(e) => {
                         warn!("[{}] private WS connect err: {} — retry in {}ms", this.venue, e, backoff_ms);
+                        let _ = private_tx.send(PrivateEvent::StreamDown(this.venue));
                     }
                 }
                 if *shutdown.borrow() {

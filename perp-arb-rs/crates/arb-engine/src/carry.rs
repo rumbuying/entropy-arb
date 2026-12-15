@@ -1,12 +1,17 @@
 use crate::risk::RiskManager;
 use arb_core::{
-    now_ms, now_us, CarryCandidateConfig, CarryStrategyConfig, InstrumentSpec, Side, VenueId,
+    now_ms, now_us, AssetClass, CarryCandidateConfig, CarryStrategyConfig, InstrumentSpec, Side,
+    UsEquitySession, VenueId,
 };
 use arb_telemetry::{Telemetry, TradeLogRecord};
 use arb_venues::arcus::ARCUS_REST_URL;
 use arb_venues::hyperliquid::HL_API_URL;
 use arb_venues::lighter::{LIGHTER_MAIN_REST_URL, LIGHTER_RH_REST_URL};
+use arb_venues::popdex::{
+    fetch_popdex_all_tickers, fetch_popdex_funding_history, POPDEX_USER_AGENT,
+};
 use arb_venues::{ExchangeAdapter, SharedBooks, SharedSpecs, TakerOrderReq};
+use chrono::Utc;
 use parking_lot::Mutex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -98,8 +103,10 @@ pub struct CarryStateFile {
     pub total_est_accrued_usd: f64,
     pub active_positions: Vec<CarryPosition>,
     pub top_candidates: Vec<CarryCandidateQuote>,
-    /// Compact rolling observations for Arcus funding (epoch_sec, apr_pct)
-    #[serde(default)]
+    /// Compact rolling observations for Arcus funding (epoch_sec, apr_pct).
+    /// Persisted separately in `logs/arcus_funding_history.json` so `carry_state.json` stays tiny (~8KB);
+    /// `#[serde(default, skip_serializing)]` allows seamless one-time migration from legacy `carry_state.json`.
+    #[serde(default, skip_serializing)]
     pub arcus_history: HashMap<String, Vec<(i64, f64)>>,
 }
 
@@ -329,6 +336,7 @@ pub fn score_carry_pair(
 }
 
 /// Pure exit decision evaluator (unit-testable).
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_carry_exit(
     cfg: &CarryStrategyConfig,
     pos: &CarryPosition,
@@ -336,7 +344,7 @@ pub fn evaluate_carry_exit(
     live_spread_apr: f64,
     hist24_spread_apr: f64,
     exit_basis_bps: f64,
-    best_alt_score_apr: Option<f64>,
+    best_alt: Option<&CarryCandidateQuote>,
     portfolio_full: bool,
 ) -> ExitDecision {
     let held_hours = (now_us_val - pos.opened_ts_us).max(0) as f64 / 3_600_000_000.0;
@@ -360,16 +368,57 @@ pub fn evaluate_carry_exit(
         return ExitDecision::Exit("apr_decay");
     }
 
-    // 4. Smart rotation when portfolio is full and a dramatically better opportunity appears
+    // 3b. Stale zero-APR escape: if live spread collapsed (< 3% APR) after >= 12h even while stale
+    //     24h history hasn't decayed yet (e.g. converged pair), exit when exit basis is non-hostile.
+    let stale_live_hours = (cfg.min_hold_hours * 1.5).max(12.0);
+    let stale_live_apr = (cfg.exit_apr_pct * 0.5).min(3.0);
+    if held_hours >= stale_live_hours
+        && live_spread_apr < stale_live_apr
+        && (exit_basis_bps >= -8.0 || net_basis_pnl_bps >= 0.0)
+    {
+        return ExitDecision::Exit("apr_decay_live");
+    }
+
+    // 4. Cost-aware smart rotation: ONLY rotate when portfolio is full, current position is modest
+    //    (< 30% APR), exit basis is non-hostile (>= -8bp), replacement has durable historical APR
+    //    (>= 25%), AND total switching cost (exit + new entry/exit fees & basis) pays back <= max_payback_hours.
     if portfolio_full && held_hours >= (cfg.min_hold_hours * 2.0).max(16.0) {
-        if let Some(best_alt) = best_alt_score_apr {
-            if best_alt >= live_spread_apr.max(hist24_spread_apr) + 35.0 {
-                return ExitDecision::Exit("smart_rotation");
+        let cur_eff_apr = live_spread_apr.max(hist24_spread_apr);
+        if cur_eff_apr < 30.0 && exit_basis_bps >= -8.0 {
+            if let Some(alt) = best_alt {
+                let apr_gain = alt.score_apr_pct - cur_eff_apr;
+                if apr_gain >= 35.0 && alt.hist_apr_pct >= 25.0 {
+                    let exit_cost_bps = (0.5 * pos.roundtrip_fee_bps - exit_basis_bps).max(0.0);
+                    let enter_cost_bps = (alt.roundtrip_fee_bps - alt.entry_basis_bps).max(0.0);
+                    let switch_cost_bps = exit_cost_bps + enter_cost_bps;
+                    let hourly_gain_bps = apr_gain * 100.0 / HOURS_PER_YEAR;
+                    let rot_payback_h = if hourly_gain_bps > 1e-6 {
+                        switch_cost_bps / hourly_gain_bps
+                    } else {
+                        9999.0
+                    };
+                    if rot_payback_h <= cfg.max_payback_hours {
+                        return ExitDecision::Exit("smart_rotation");
+                    }
+                }
             }
         }
     }
 
     ExitDecision::Hold
+}
+
+/// Choose leg execution order for Carry opens & closes:
+/// 1. Execute `EntropyIo` (`hl:io`, ~800ms HIP-3 taker) FIRST so we never sit unhedged waiting on it;
+/// 2. Otherwise execute the non-Lighter leg FIRST (deterministic 6-90ms fill before 0bp Lighter leg).
+pub fn prefer_short_leg_first(short_venue: VenueId, long_venue: VenueId) -> bool {
+    if short_venue == VenueId::EntropyIo {
+        true
+    } else if long_venue == VenueId::EntropyIo {
+        false
+    } else {
+        !matches!(short_venue, VenueId::LighterRh | VenueId::LighterMain)
+    }
 }
 
 /// Compute exact common base quantity compatible with BOTH venues' step sizes & min bounds.
@@ -416,6 +465,9 @@ pub struct FundingCarryEngine {
     book_stale_ms: i64,
     shadow_mode: bool,
     state_path: String,
+    arcus_history_path: String,
+    candidate_symbols: HashSet<String>,
+    equity_symbols: HashSet<String>,
     excluded_symbols: HashSet<String>,
     http: Client,
     books: SharedBooks,
@@ -443,7 +495,19 @@ impl FundingCarryEngine {
         telemetry: Arc<Telemetry>,
     ) -> Arc<Self> {
         let state_path = format!("{}/carry_state.json", log_dir);
-        let mut loaded = Self::load_state(&state_path);
+        let arcus_history_path = format!("{}/arcus_funding_history.json", log_dir);
+        let candidate_symbols: HashSet<String> = cfg
+            .candidates
+            .iter()
+            .map(|c| c.symbol.to_uppercase())
+            .collect();
+        let equity_symbols: HashSet<String> = cfg
+            .candidates
+            .iter()
+            .filter(|c| c.asset_class == AssetClass::UsEquity)
+            .map(|c| c.symbol.to_uppercase())
+            .collect();
+        let mut loaded = Self::load_state(&state_path, &arcus_history_path, &candidate_symbols);
         loaded.enabled = cfg.enabled;
         loaded.rebalance_interval_sec = cfg.rebalance_interval_sec;
         loaded.max_active_positions = cfg.max_active_positions;
@@ -452,7 +516,7 @@ impl FundingCarryEngine {
         let http = Client::builder()
             .pool_idle_timeout(Duration::from_secs(75))
             .timeout(Duration::from_secs(10))
-            .user_agent("perp-arb-rs-carry/0.2")
+            .user_agent(POPDEX_USER_AGENT)
             .build()
             .expect("carry reqwest client");
 
@@ -461,6 +525,9 @@ impl FundingCarryEngine {
             book_stale_ms,
             shadow_mode,
             state_path,
+            arcus_history_path,
+            candidate_symbols,
+            equity_symbols,
             excluded_symbols,
             http,
             books,
@@ -474,21 +541,50 @@ impl FundingCarryEngine {
         })
     }
 
-    fn load_state(path: &str) -> CarryStateFile {
-        if let Ok(raw) = std::fs::read_to_string(path) {
+    fn load_state(
+        path: &str,
+        arcus_history_path: &str,
+        candidate_symbols: &HashSet<String>,
+    ) -> CarryStateFile {
+        let mut st = if let Ok(raw) = std::fs::read_to_string(path) {
             match serde_json::from_str::<CarryStateFile>(&raw) {
-                Ok(st) => {
+                Ok(parsed) => {
                     info!(
                         "[CARRY] restored {} active position(s) from {}",
-                        st.active_positions.len(),
+                        parsed.active_positions.len(),
                         path
                     );
-                    return st;
+                    parsed
                 }
-                Err(e) => warn!("[CARRY] failed to parse {}: {}", path, e),
+                Err(e) => {
+                    warn!("[CARRY] failed to parse {}: {}", path, e);
+                    CarryStateFile::default()
+                }
+            }
+        } else {
+            CarryStateFile::default()
+        };
+
+        // Load Arcus funding history from dedicated compact file if available; otherwise migrate
+        // any legacy embedded `arcus_history` loaded from `carry_state.json`.
+        if let Ok(raw_hist) = std::fs::read_to_string(arcus_history_path) {
+            match serde_json::from_str::<HashMap<String, Vec<(i64, f64)>>>(&raw_hist) {
+                Ok(h) => {
+                    st.arcus_history = h;
+                }
+                Err(e) => warn!("[CARRY] failed to parse {}: {}", arcus_history_path, e),
             }
         }
-        CarryStateFile::default()
+        if !candidate_symbols.is_empty() {
+            let active_syms: HashSet<String> = st
+                .active_positions
+                .iter()
+                .map(|p| p.symbol.to_uppercase())
+                .collect();
+            st.arcus_history
+                .retain(|sym, _| candidate_symbols.contains(sym) || active_syms.contains(sym));
+        }
+        st
     }
 
     fn persist_state(&self) {
@@ -502,6 +598,27 @@ impl FundingCarryEngine {
                 let _ = std::fs::rename(&tmp, &self.state_path);
             }
         }
+    }
+
+    fn persist_arcus_history(&self) {
+        let hist = self.state.lock().arcus_history.clone();
+        if let Ok(json) = serde_json::to_string(&hist) {
+            if let Some(parent) = std::path::Path::new(&self.arcus_history_path).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = format!("{}.tmp", self.arcus_history_path);
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &self.arcus_history_path);
+            }
+        }
+    }
+
+    pub fn is_active_symbol(&self, symbol: &str) -> bool {
+        self.state
+            .lock()
+            .active_positions
+            .iter()
+            .any(|p| p.symbol.eq_ignore_ascii_case(symbol))
     }
 
     pub fn summary(&self) -> CarryStatusSummary {
@@ -519,6 +636,7 @@ impl FundingCarryEngine {
         let id = self.cloid_seq.fetch_add(1, Ordering::Relaxed) + 1;
         match venue {
             VenueId::EntropyIo | VenueId::HlMain => format!("0x{:032x}", id),
+            VenueId::PopDex => format!("carry-pd-{id}"),
             _ => format!("carry-{id}"),
         }
     }
@@ -697,13 +815,22 @@ impl FundingCarryEngine {
             return Ok(());
         }
 
-        // Update Arcus rolling history cache with fresh live rates
+        // Update Arcus rolling history cache with fresh live rates (tracked candidates/active only!)
         {
             let now_s = now / 1_000_000;
             let cutoff_s = now_s - 72 * 3600;
             let mut st = self.state.lock();
+            let active_syms: HashSet<String> = st
+                .active_positions
+                .iter()
+                .map(|p| p.symbol.to_uppercase())
+                .collect();
             for ((v, sym), data) in &live_map {
-                if *v == VenueId::Arcus {
+                if *v == VenueId::Arcus
+                    && (self.candidate_symbols.is_empty()
+                        || self.candidate_symbols.contains(sym)
+                        || active_syms.contains(sym))
+                {
                     let hist = st.arcus_history.entry(sym.clone()).or_default();
                     let push = hist.last().map(|&(t, _)| now_s - t >= 240).unwrap_or(true);
                     if push {
@@ -713,6 +840,7 @@ impl FundingCarryEngine {
                 }
             }
         }
+        self.persist_arcus_history();
 
         // Gather active symbols + promising candidates that need 24h/72h history
         let mut need_hist: HashSet<(VenueId, String)> = HashSet::new();
@@ -790,6 +918,28 @@ impl FundingCarryEngine {
                 if already_held {
                     continue;
                 }
+                // Never collide with a live Mode B (or manual) inventory lot that has not finished unwinding
+                let ref_px = {
+                    let books = self.books.read();
+                    books
+                        .get(&(q.short_venue, q.symbol.clone()))
+                        .and_then(|b| b.bbo())
+                        .map(|b| b.mid)
+                        .or_else(|| {
+                            books
+                                .get(&(q.long_venue, q.symbol.clone()))
+                                .and_then(|b| b.bbo())
+                                .map(|b| b.mid)
+                        })
+                        .unwrap_or(0.0)
+                };
+                if self.risk.lock().has_any_open_position(&q.symbol, ref_px, 5.0) {
+                    debug!(
+                        "[CARRY] skip open {} — existing non-carry inventory still open (waiting for unwind)",
+                        q.symbol
+                    );
+                    continue;
+                }
                 // Check risk gate (unified HL + Lighter RH/Main RPM + free margin ratio)
                 let lighter_rpm_ok = [q.short_venue, q.long_venue]
                     .into_iter()
@@ -835,6 +985,7 @@ impl FundingCarryEngine {
         let need_lrh = self.adapters.contains_key(&VenueId::LighterRh);
         let need_lm = self.adapters.contains_key(&VenueId::LighterMain);
         let need_arc = self.adapters.contains_key(&VenueId::Arcus);
+        let need_pd = self.adapters.contains_key(&VenueId::PopDex);
 
         let f_hl = async {
             if !need_hl {
@@ -904,7 +1055,15 @@ impl FundingCarryEngine {
                 .ok()
         };
 
-        let (r_hl, r_io, r_lrh, r_lm, r_arc) = tokio::join!(f_hl, f_io, f_lrh, f_lm, f_arc);
+        let f_pd = async {
+            if !need_pd {
+                return None;
+            }
+            fetch_popdex_all_tickers(&self.http).await.ok()
+        };
+
+        let (r_hl, r_io, r_lrh, r_lm, r_arc, r_pd) =
+            tokio::join!(f_hl, f_io, f_lrh, f_lm, f_arc, f_pd);
 
         // Parse HL Main
         if let Some(arr) = r_hl.as_ref().and_then(|v| v.as_array()) {
@@ -1075,6 +1234,41 @@ impl FundingCarryEngine {
             }
         }
 
+        // Parse PopDEX (/api/v1/market/tickers: 1h fundingRate + turnover24h)
+        if let Some(tickers) = r_pd {
+            let mut venue_to_canon: HashMap<String, String> = HashMap::new();
+            for ((v, sym), sp) in self.specs.read().iter() {
+                if *v == VenueId::PopDex {
+                    venue_to_canon.insert(sp.venue_symbol.to_uppercase(), sym.clone());
+                }
+            }
+            for t in tickers {
+                let canon = venue_to_canon
+                    .get(&t.symbol)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        t.symbol
+                            .trim_end_matches("USDT")
+                            .trim_end_matches("USDC")
+                            .to_string()
+                    });
+                if canon.is_empty() {
+                    continue;
+                }
+                let apr = t.funding_rate_1h * HOURS_PER_YEAR * 100.0;
+                out.insert(
+                    (VenueId::PopDex, canon),
+                    VenueFundingData {
+                        live_apr_pct: apr,
+                        avg24_apr_pct: apr,
+                        avg72_apr_pct: apr,
+                        vol_24h_usd: Some(t.turnover_24h),
+                        has_hist: false,
+                    },
+                );
+            }
+        }
+
         out
     }
 
@@ -1162,6 +1356,25 @@ impl FundingCarryEngine {
                             .await
                     } else {
                         None
+                    }
+                }
+                VenueId::PopDex => {
+                    let venue_sym = spec
+                        .as_ref()
+                        .map(|s| s.venue_symbol.clone())
+                        .unwrap_or_else(|| format!("{sym}USDT"));
+                    match fetch_popdex_funding_history(&self.http, &venue_sym, 72).await {
+                        Ok(rates) if !rates.is_empty() => {
+                            let n24 = rates.len().min(24);
+                            let avg24 = (rates[..n24].iter().sum::<f64>() / n24 as f64)
+                                * HOURS_PER_YEAR
+                                * 100.0;
+                            let avg72 = (rates.iter().sum::<f64>() / rates.len() as f64)
+                                * HOURS_PER_YEAR
+                                * 100.0;
+                            Some((avg24, avg72))
+                        }
+                        _ => None,
                     }
                 }
                 _ => None,
@@ -1294,6 +1507,15 @@ impl FundingCarryEngine {
             for j in (i + 1)..cand.venues.len() {
                 let v1 = cand.venues[i];
                 let v2 = cand.venues[j];
+                // Disallow same-family Lighter Mainnet <-> Lighter-RH pairs: funding rates track
+                // closely and fleeting 1h divergences quickly collapse to 0% APR.
+                if matches!(
+                    (v1, v2),
+                    (VenueId::LighterMain, VenueId::LighterRh)
+                        | (VenueId::LighterRh, VenueId::LighterMain)
+                ) {
+                    continue;
+                }
                 if !self.adapters.contains_key(&v1) || !self.adapters.contains_key(&v2) {
                     continue;
                 }
@@ -1335,7 +1557,7 @@ impl FundingCarryEngine {
                 let s_depth = sb.top_bid_depth_usd(3);
                 let l_depth = lb.top_ask_depth_usd(3);
 
-                let q = score_carry_pair(
+                let mut q = score_carry_pair(
                     &self.cfg,
                     &cand.symbol,
                     sv,
@@ -1351,6 +1573,14 @@ impl FundingCarryEngine {
                     ss.taker_fee_bps,
                     ls.taker_fee_bps,
                 );
+                // US equity carry entries are strictly gated to US Regular session (09:30-15:50 ET)
+                // when equity perp orderbooks are tight and deep (never enter on thin after-hours spreads).
+                if cand.asset_class == AssetClass::UsEquity
+                    && UsEquitySession::at(Utc::now()) != UsEquitySession::Regular
+                {
+                    q.eligible = false;
+                    q.reason = "equity_session_closed".to_string();
+                }
 
                 let better = match &best {
                     None => true,
@@ -1377,14 +1607,15 @@ impl FundingCarryEngine {
             return;
         }
         let held_syms: HashSet<String> = active_snapshot.iter().map(|p| p.symbol.clone()).collect();
-        let best_alt_score = quotes
+        let best_alt = quotes
             .iter()
-            .find(|q| q.eligible && !held_syms.contains(&q.symbol))
-            .map(|q| q.score_apr_pct);
+            .find(|q| q.eligible && !held_syms.contains(&q.symbol));
         let portfolio_full = active_snapshot.len() >= self.cfg.max_active_positions;
 
         let mut to_prune: Vec<String> = Vec::new();
         let mut to_exit: Vec<(CarryPosition, &'static str, f64, f64)> = Vec::new();
+        // Track smart_rotation candidates separately so at most ONE weakest position rotates per cycle
+        let mut rot_candidates: Vec<(CarryPosition, f64, f64, f64)> = Vec::new();
 
         for mut pos in active_snapshot {
             // 1. Check live chain inventory (only prune after 45s post-open so reconcile has run)
@@ -1465,11 +1696,44 @@ impl FundingCarryEngine {
                 live_spr,
                 h24_spr,
                 exit_basis_bps,
-                best_alt_score,
+                best_alt,
                 portfolio_full,
             ) {
-                to_exit.push((pos, reason, live_spr, h24_spr));
+                // Routine (non-emergency) exits on US equities wait for US Regular session (09:30-15:50 ET)
+                // so we never cross thin/wide overnight spreads. (15s anti-liquidation valve still fires 24/7.)
+                if self.equity_symbols.contains(&pos.symbol.to_uppercase())
+                    && UsEquitySession::at(Utc::now()) != UsEquitySession::Regular
+                {
+                    debug!(
+                        "[CARRY] deferring routine exit ({}) on US equity {} until regular session",
+                        reason, pos.symbol
+                    );
+                    continue;
+                }
+                if reason == "smart_rotation" {
+                    rot_candidates.push((pos, live_spr, h24_spr, exit_basis_bps));
+                } else {
+                    to_exit.push((pos, reason, live_spr, h24_spr));
+                }
             }
+        }
+
+        // Only perform smart_rotation if NO slot is already freeing up via prune/hard/decay exit,
+        // and rotate AT MOST ONE weakest position per cycle (never close 2 positions for 1 candidate!).
+        if to_prune.is_empty() && to_exit.is_empty() && !rot_candidates.is_empty() {
+            rot_candidates.sort_by(|a, b| {
+                let eff_a = a.1.max(a.2);
+                let eff_b = b.1.max(b.2);
+                eff_a
+                    .partial_cmp(&eff_b)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| {
+                        b.3.partial_cmp(&a.3)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            });
+            let (pos, live_spr, h24_spr, _) = rot_candidates.remove(0);
+            to_exit.push((pos, "smart_rotation", live_spr, h24_spr));
         }
 
         if !to_prune.is_empty() {
@@ -1537,8 +1801,9 @@ impl FundingCarryEngine {
             return false;
         };
 
-        // Always execute non-Lighter leg FIRST (fast 6-20ms deterministic fill; if rate-limited, leg2 is never sent!)
-        let short_first = !matches!(q.short_venue, VenueId::LighterRh | VenueId::LighterMain);
+        // Leg ordering: execute slow EntropyIo (~800ms HIP-3) FIRST when involved so we never sit
+        // unhedged on a fast leg waiting for EntropyIo; otherwise execute non-Lighter leg FIRST!
+        let short_first = prefer_short_leg_first(q.short_venue, q.long_venue);
         let (v1, side1, adp1, spec1, px1_ref, v2, side2, adp2, spec2, px2_ref) = if short_first {
             (
                 q.short_venue,
@@ -1776,8 +2041,8 @@ impl FundingCarryEngine {
             return;
         }
 
-        // Close non-Lighter leg first (reduce_only = true), then close partner leg
-        let short_first = !matches!(pos.short_venue, VenueId::LighterRh | VenueId::LighterMain);
+        // Close slow EntropyIo / non-Lighter leg first (reduce_only = true), then close fast partner leg
+        let short_first = prefer_short_leg_first(pos.short_venue, pos.long_venue);
         let (v1, side1, adp1, spec1, px1_ref, v2, side2, adp2, spec2, px2_ref) = if short_first {
             (
                 pos.short_venue,
@@ -2117,11 +2382,77 @@ mod tests {
             ExitDecision::Exit("apr_decay")
         );
 
-        // 5. After 20 hours, full portfolio + +80% alt vs +25% current => smart rotation!
+        // 4b. Stale zero-APR escape: after 14h (>= 12h), live=0% (< 3%) exits even when stale h24=+22%
+        let t_14h = opened + 14 * 3_600_000_000;
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &pos, t_14h, 0.0, 22.0, 0.2, None, true),
+            ExitDecision::Exit("apr_decay_live")
+        );
+        // ...but holds if exit basis is severely hostile (-20bp) and net RT basis is negative
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &pos, t_14h, 0.0, 22.0, -20.0, None, true),
+            ExitDecision::Hold
+        );
+
+        let good_alt = CarryCandidateQuote {
+            symbol: "INJ".into(),
+            short_venue: VenueId::Arcus,
+            long_venue: VenueId::LighterRh,
+            live_apr_pct: 95.0,
+            hist24_apr_pct: 55.0,
+            hist72_apr_pct: 40.0,
+            hist_apr_pct: 50.0,
+            composite_apr_pct: 72.5,
+            score_apr_pct: 80.0,
+            entry_basis_bps: 2.0,
+            roundtrip_fee_bps: 9.0,
+            payback_hours: 10.0,
+            short_spread_bps: 3.0,
+            long_spread_bps: 3.0,
+            short_bid_depth_usd: 2000.0,
+            long_ask_depth_usd: 2000.0,
+            min_vol_usd: Some(500_000.0),
+            eligible: true,
+            reason: "ok".into(),
+        };
+
+        // 5. After 20 hours, full portfolio + durable +80% alt vs modest +22% current + clean exit basis => smart rotation!
         let t_20h = opened + 20 * 3_600_000_000;
         assert_eq!(
-            evaluate_carry_exit(&cfg, &pos, t_20h, 25.0, 22.0, -5.0, Some(80.0), true),
+            evaluate_carry_exit(&cfg, &pos, t_20h, 22.0, 20.0, -5.0, Some(&good_alt), true),
             ExitDecision::Exit("smart_rotation")
+        );
+
+        // 5b. BLOCK smart rotation when current position is already earning >= 30% APR (e.g. STRK +68%)
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &pos, t_20h, 40.0, 35.0, -2.0, Some(&good_alt), true),
+            ExitDecision::Hold
+        );
+
+        // 5c. BLOCK smart rotation when exit basis is hostile (< -8bp, e.g. STRK -20.8bp / ADA -13.1bp)
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &pos, t_20h, 18.0, 18.0, -13.0, Some(&good_alt), true),
+            ExitDecision::Hold
+        );
+
+        // 5d. BLOCK smart rotation when replacement has weak historical APR (< 25%) or slow switching payback (> 48h)
+        let weak_hist_alt = CarryCandidateQuote {
+            hist_apr_pct: 18.0,
+            ..good_alt.clone()
+        };
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &pos, t_20h, 18.0, 18.0, -3.0, Some(&weak_hist_alt), true),
+            ExitDecision::Hold
+        );
+        let costly_alt = CarryCandidateQuote {
+            score_apr_pct: 56.0, // gain = 36% (~0.41bp/h)
+            entry_basis_bps: -14.0,
+            roundtrip_fee_bps: 18.0, // switch_cost = (4.5+5)+(18+14) = 41.5bp => ~101h payback > 48h!
+            ..good_alt.clone()
+        };
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &pos, t_20h, 20.0, 18.0, -5.0, Some(&costly_alt), true),
+            ExitDecision::Hold
         );
     }
 
@@ -2228,5 +2559,18 @@ mod tests {
         );
         assert_eq!(d3, ExitDecision::Exit("low_venue_margin_guard"));
         assert_eq!(s3.distressed_venue, Some(VenueId::LighterRh));
+    }
+
+    #[test]
+    fn test_carry_leg_order_prefers_entropy_io_and_non_lighter_first() {
+        // EntropyIo (~800ms HIP-3) always runs FIRST whether short or long
+        assert!(prefer_short_leg_first(VenueId::EntropyIo, VenueId::LighterRh));
+        assert!(prefer_short_leg_first(VenueId::EntropyIo, VenueId::Arcus));
+        assert!(!prefer_short_leg_first(VenueId::Arcus, VenueId::EntropyIo));
+        assert!(!prefer_short_leg_first(VenueId::LighterRh, VenueId::EntropyIo));
+        // Crypto pairs: non-Lighter executes before 0bp Lighter
+        assert!(prefer_short_leg_first(VenueId::HlMain, VenueId::LighterMain));
+        assert!(!prefer_short_leg_first(VenueId::LighterMain, VenueId::HlMain));
+        assert!(prefer_short_leg_first(VenueId::Arcus, VenueId::LighterRh));
     }
 }

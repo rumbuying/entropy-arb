@@ -11,6 +11,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 import tomllib
 import urllib.request
@@ -31,13 +32,29 @@ BIND_PORT = int(os.environ.get("ARB_WEB_PORT", "9101"))
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 POS_RE = re.compile(r"pos=\[(.*?)\]")
 POS_ITEM_RE = re.compile(
-    r"([A-Z0-9]+)\((?:H:([^ ]+) )?(?:LM:([^ ]+) )?A:([^ ]+) E:([^ ]+) L:([^ ]+) net:([^)]+)\)"
+    r"([A-Z0-9]+)\((?:H:([^ ]+) )?(?:LM:([^ ]+) )?(?:PD:([^ ]+) )?A:([^ ]+) E:([^ ]+) L:([^ ]+) net:([^)]+)\)"
 )
 ET_TZ = ZoneInfo("America/New_York")
 CST_TZ = ZoneInfo("Asia/Shanghai")
 BASELINES_PATH = LOGS_DIR / "daily_baselines.json"
 CARRY_STATE_PATH = LOGS_DIR / "carry_state.json"
+_CACHE_LOCK = threading.Lock()
 _DAILY_CACHE: dict = {"ts": 0.0, "date": "", "data": None}
+_JSONL_INC_CACHE: dict[str, dict] = {}
+_EQUITY_CACHE: dict = {"sig": None, "data": None}
+_TRADES_CACHE: dict = {"sig": None, "data": None}
+_LOG_TAIL_CACHE: dict = {"sig": None, "data": ([], {})}
+_CARRY_CACHE: dict = {"sig": None, "data": None}
+_STATE_PAYLOAD_CACHE: dict = {"ts": 0.0, "payload": b""}
+STATE_CACHE_TTL_SEC = 2.0
+
+
+def _file_sig(path: Path):
+    try:
+        st = path.stat()
+        return (st.st_ino, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
 
 
 def collapse_venues(raw_venues: dict) -> dict[str, float]:
@@ -152,22 +169,61 @@ def read_health() -> dict | None:
 def read_jsonl(path: Path, max_lines: int | None = None) -> list[dict]:
     if not path.exists():
         return []
-    rows = []
+    key = str(path)
     try:
-        with path.open("r", errors="replace") as fh:
-            lines = fh.readlines()
-        if max_lines is not None and len(lines) > max_lines:
-            lines = lines[-max_lines:]
-        for ln in lines:
-            ln = ln.strip()
-            if not ln:
-                continue
-            try:
-                rows.append(json.loads(ln))
-            except json.JSONDecodeError:
-                continue
+        st = path.stat()
     except OSError:
-        pass
+        return []
+
+    entry = _JSONL_INC_CACHE.get(key)
+    if entry is not None and entry["ino"] == st.st_ino and st.st_size >= entry["offset"]:
+        if st.st_size > entry["offset"]:
+            try:
+                with path.open("rb") as fh:
+                    fh.seek(entry["offset"])
+                    chunk = fh.read()
+                last_nl = chunk.rfind(b"\n")
+                if last_nl >= 0:
+                    complete = chunk[: last_nl + 1].decode("utf-8", errors="replace")
+                    for ln in complete.splitlines():
+                        ln = ln.strip()
+                        if not ln:
+                            continue
+                        try:
+                            entry["rows"].append(json.loads(ln))
+                        except json.JSONDecodeError:
+                            continue
+                    entry["offset"] += last_nl + 1
+            except OSError:
+                pass
+        rows = entry["rows"]
+    else:
+        rows = []
+        offset = 0
+        try:
+            with path.open("rb") as fh:
+                raw = fh.read()
+            last_nl = raw.rfind(b"\n")
+            if last_nl >= 0:
+                complete = raw[: last_nl + 1].decode("utf-8", errors="replace")
+                offset = last_nl + 1
+            else:
+                complete = raw.decode("utf-8", errors="replace")
+                offset = len(raw)
+            for ln in complete.splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    rows.append(json.loads(ln))
+                except json.JSONDecodeError:
+                    continue
+        except OSError:
+            pass
+        _JSONL_INC_CACHE[key] = {"ino": st.st_ino, "offset": offset, "rows": rows}
+
+    if max_lines is not None and len(rows) > max_lines:
+        return rows[-max_lines:]
     return rows
 
 
@@ -180,7 +236,11 @@ def read_config() -> dict:
 
 
 def parse_equity() -> dict:
-    rows = read_jsonl(LOGS_DIR / "equity.jsonl")
+    eq_path = LOGS_DIR / "equity.jsonl"
+    sig = _file_sig(eq_path)
+    if sig is not None and _EQUITY_CACHE["sig"] == sig and _EQUITY_CACHE["data"] is not None:
+        return _EQUITY_CACHE["data"]
+    rows = read_jsonl(eq_path)
     if not rows:
         return {
             "samples": 0,
@@ -272,12 +332,22 @@ def parse_equity() -> dict:
         for r in sampled
     ]
 
-    return {
+    res = {
         "samples": n,
         "start_ts": float(first.get("ts_us") or 0) / 1e6,
         "last_ts": float(last.get("ts_us") or 0) / 1e6,
         "start_total_usd": round(start_tot, 4),
         "current_total_usd": round(cur_tot, 4),
+        "raw_total_equity_usd": (
+            round(float(last["raw_total_equity_usd"]), 4)
+            if last.get("raw_total_equity_usd") is not None
+            else None
+        ),
+        "vol_offset_usd": (
+            round(float(last["vol_offset_usd"]), 4)
+            if last.get("vol_offset_usd") is not None
+            else None
+        ),
         "delta_usd": round(delta, 4),
         "delta_bps": round(delta_bps, 2),
         "min_usd": round(min_eq, 4) if min_eq < 1e17 else None,
@@ -286,6 +356,9 @@ def parse_equity() -> dict:
         "venues": venues,
         "series": series,
     }
+    _EQUITY_CACHE["sig"] = sig
+    _EQUITY_CACHE["data"] = res
+    return res
 
 
 def _load_daily_baselines() -> dict:
@@ -321,14 +394,16 @@ def parse_daily_summary(current_equity: dict) -> dict:
     else:
         eq_paths = [LOGS_DIR / "equity.jsonl"]
         tr_paths = [LOGS_DIR / "trades.jsonl"]
+        day_start_epoch = datetime.now(CST_TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         try:
             for d in sorted(LOGS_DIR.iterdir()):
                 if d.is_dir() and d.name.startswith("archive-"):
+                    # Skip historical archives last modified before today's CST midnight
                     ep = d / "equity.jsonl"
-                    if ep.exists():
+                    if ep.exists() and ep.stat().st_mtime >= day_start_epoch:
                         eq_paths.append(ep)
                     tp = d / "trades.jsonl"
-                    if tp.exists():
+                    if tp.exists() and tp.stat().st_mtime >= day_start_epoch:
                         tr_paths.append(tp)
         except OSError:
             pass
@@ -505,8 +580,13 @@ def parse_daily_summary(current_equity: dict) -> dict:
 
 
 def parse_trades_and_markouts() -> tuple[dict, dict, dict]:
-    trades = read_jsonl(LOGS_DIR / "trades.jsonl")
-    markouts = read_jsonl(LOGS_DIR / "markouts.jsonl")
+    tr_path = LOGS_DIR / "trades.jsonl"
+    mo_path = LOGS_DIR / "markouts.jsonl"
+    sig = (_file_sig(tr_path), _file_sig(mo_path))
+    if _TRADES_CACHE["sig"] == sig and _TRADES_CACHE["data"] is not None:
+        return _TRADES_CACHE["data"]
+    trades = read_jsonl(tr_path)
+    markouts = read_jsonl(mo_path)
 
     ok_list = [t for t in trades if t.get("hedge_ok")]
     fail_list = [t for t in trades if not t.get("hedge_ok")]
@@ -582,16 +662,31 @@ def parse_trades_and_markouts() -> tuple[dict, dict, dict]:
         "avg_5s_bps": avg(m_5s),
         "avg_30s_bps": avg(m_30s),
     }
-    return trades_summary, markout_summary, sym_summary
+    res = (trades_summary, markout_summary, sym_summary)
+    _TRADES_CACHE["sig"] = sig
+    _TRADES_CACHE["data"] = res
+    return res
 
 
 def read_log_tail_and_positions(limit: int = 45) -> tuple[list[str], dict]:
     log_path = LOGS_DIR / "run-24h.log"
-    if not log_path.exists():
+    sig = _file_sig(log_path)
+    if sig is None:
         return [], {}
+    if _LOG_TAIL_CACHE["sig"] == (sig, limit):
+        return _LOG_TAIL_CACHE["data"]
     try:
-        with log_path.open("r", errors="replace") as fh:
-            lines = fh.readlines()
+        # Read only the trailing 128 KB instead of slurping the entire multi-MB log file
+        tail_bytes = 131072
+        with log_path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fsize = fh.tell()
+            start = max(0, fsize - tail_bytes)
+            fh.seek(start)
+            raw = fh.read().decode("utf-8", errors="replace")
+        lines = raw.splitlines()
+        if start > 0 and lines:
+            lines = lines[1:]  # drop partial first line
     except OSError:
         return [], {}
 
@@ -606,17 +701,22 @@ def read_log_tail_and_positions(limit: int = 45) -> tuple[list[str], dict]:
                     positions[pm.group(1)] = {
                         "hl_main": float(pm.group(2)) if pm.group(2) else 0.0,
                         "lighter_main": float(pm.group(3)) if pm.group(3) else 0.0,
-                        "arcus": float(pm.group(4)),
-                        "entropy": float(pm.group(5)),
-                        "lighter_rh": float(pm.group(6)),
-                        "net": float(pm.group(7)),
+                        "popdex": float(pm.group(4)) if pm.group(4) else 0.0,
+                        "arcus": float(pm.group(5)),
+                        "entropy": float(pm.group(6)),
+                        "lighter_rh": float(pm.group(7)),
+                        "net": float(pm.group(8)),
                     }
             break
-    return clean[-limit:], positions
+    res = (clean[-limit:], positions)
+    _LOG_TAIL_CACHE["sig"] = (sig, limit)
+    _LOG_TAIL_CACHE["data"] = res
+    return res
 
 
 def read_carry_state() -> dict:
-    if not CARRY_STATE_PATH.exists():
+    sig = _file_sig(CARRY_STATE_PATH)
+    if sig is None:
         return {
             "enabled": False,
             "active_positions": [],
@@ -627,10 +727,14 @@ def read_carry_state() -> dict:
             "est_daily_usd": 0.0,
             "total_est_accrued_usd": 0.0,
         }
+    if _CARRY_CACHE["sig"] == sig and _CARRY_CACHE["data"] is not None:
+        return _CARRY_CACHE["data"]
     try:
         data = json.loads(CARRY_STATE_PATH.read_text("utf-8"))
-        # Strip bulky arcus_history before sending over HTTP API
+        # Strip legacy arcus_history if still present before caching/sending over HTTP API
         data.pop("arcus_history", None)
+        _CARRY_CACHE["sig"] = sig
+        _CARRY_CACHE["data"] = data
         return data
     except Exception:
         return {"enabled": False, "active_positions": [], "top_candidates": []}
@@ -698,12 +802,15 @@ class Handler(BaseHTTPRequestHandler):
         return  # quiet access logs (nginx logs if needed)
 
     def _send(self, code: int, ctype: str, body: bytes):
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
@@ -715,8 +822,20 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(500, "text/plain; charset=utf-8", f"missing index.html: {e}".encode())
         elif path == "/api/state":
             try:
-                payload = json.dumps(build_state(), ensure_ascii=False).encode("utf-8")
+                now = time.time()
+                with _CACHE_LOCK:
+                    if (
+                        _STATE_PAYLOAD_CACHE["payload"]
+                        and now - _STATE_PAYLOAD_CACHE["ts"] < STATE_CACHE_TTL_SEC
+                    ):
+                        payload = _STATE_PAYLOAD_CACHE["payload"]
+                    else:
+                        payload = json.dumps(build_state(), ensure_ascii=False).encode("utf-8")
+                        _STATE_PAYLOAD_CACHE["ts"] = now
+                        _STATE_PAYLOAD_CACHE["payload"] = payload
                 self._send(200, "application/json; charset=utf-8", payload)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                pass
             except Exception as e:
                 self._send(500, "application/json; charset=utf-8", json.dumps({"error": str(e)}).encode())
         else:

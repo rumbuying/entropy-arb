@@ -12,6 +12,8 @@ pub enum VenueId {
     EntropyIo,
     HlMain,
     BinanceF,
+    #[serde(rename = "popdex")]
+    PopDex,
 }
 
 impl VenueId {
@@ -23,6 +25,7 @@ impl VenueId {
             VenueId::EntropyIo => "entropy-io",
             VenueId::HlMain => "hl-main",
             VenueId::BinanceF => "binance-f",
+            VenueId::PopDex => "popdex",
         }
     }
 

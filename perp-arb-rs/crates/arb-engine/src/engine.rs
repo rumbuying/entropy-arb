@@ -275,7 +275,10 @@ impl ArbEngine {
         let entry_basis = EntryBasisStore::load(entry_basis_path);
         let risk_arc = Arc::new(Mutex::new(risk));
 
-        // Mode A Carry engine: strictly disjoint from ignored_symbols AND Mode B symbols!
+        // Mode A Carry engine: strictly disjoint from ignored_symbols AND active opening Mode B symbols!
+        // Mode B symbols set to `reduce_only = true` are NOT statically excluded so they can graduate
+        // into Mode A Carry automatically once their remaining Mode B lot unwinds to flat (protected
+        // dynamically by `has_any_open_position` + `is_carry_active_symbol`).
         let carry = if cfg.carry.enabled {
             let mut excluded: HashSet<String> = cfg
                 .general
@@ -283,8 +286,10 @@ impl ArbEngine {
                 .iter()
                 .map(|s| s.to_uppercase())
                 .collect();
-            for s in sym_map.keys() {
-                excluded.insert(s.to_uppercase());
+            for (sym, sc) in &sym_map {
+                if !sc.reduce_only {
+                    excluded.insert(sym.to_uppercase());
+                }
             }
             Some(FundingCarryEngine::new(
                 cfg.carry.clone(),
@@ -329,6 +334,34 @@ impl ArbEngine {
         })
     }
 
+    fn load_external_vol_ledger(&self) -> Option<HashMap<VenueId, f64>> {
+        let path = self.cfg.general.vol_ledger_path.as_deref()?;
+        let raw = std::fs::read_to_string(path).ok()?;
+        let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let venues_obj = val.get("venues")?.as_object()?;
+        let mut out = HashMap::new();
+        for (slug, entry) in venues_obj {
+            let cashflow = entry
+                .get("net_cashflow_usd")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            let vid = match slug.as_str() {
+                "arcus" => Some(VenueId::Arcus),
+                "lighter-main" | "lighter" => Some(VenueId::LighterMain),
+                "lighter-rh" | "lighter_rh" => Some(VenueId::LighterRh),
+                "popdex" => Some(VenueId::PopDex),
+                "hl-main" => Some(VenueId::HlMain),
+                "entropy-io" => Some(VenueId::EntropyIo),
+                _ => None,
+            };
+            if let Some(v) = vid {
+                out.insert(v, cashflow);
+            }
+        }
+        Some(out)
+    }
+
     fn tracked_symbols(&self) -> Vec<String> {
         let mut set: HashSet<String> = self.sym_map.keys().cloned().collect();
         if self.cfg.carry.enabled {
@@ -348,6 +381,17 @@ impl ArbEngine {
         self.sym_map
             .values()
             .any(|sc| sc.maker_venues.contains(&vid))
+    }
+
+    fn is_mode_b_primary_hedge_venue(&self, vid: VenueId) -> bool {
+        self.sym_map.values().any(|sc| sc.primary_hedge == vid)
+    }
+
+    fn is_carry_active_symbol(&self, symbol: &str) -> bool {
+        self.carry
+            .as_ref()
+            .map(|c| c.is_active_symbol(symbol))
+            .unwrap_or(false)
     }
 
     fn hedge_lock(&self, symbol: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -382,6 +426,7 @@ impl ArbEngine {
             VenueId::LighterRh,
             VenueId::Arcus,
             VenueId::EntropyIo,
+            VenueId::PopDex,
         ] {
             if let Some(b) = books.get(&(v, symbol.to_string())).and_then(|b| b.bbo()) {
                 return Some(b.mid);
@@ -532,10 +577,10 @@ impl ArbEngine {
                 warn!("[engine] PUBLIC STREAM DOWN on {} — activating Level-3 protection", vid);
                 self.risk.lock().set_venue_circuit(vid, true);
                 if !self.shadow_mode {
-                    if vid == VenueId::LighterRh {
-                        self.emergency_cancel_all_makers("lighter_rh_stream_down").await;
+                    if self.is_mode_b_primary_hedge_venue(vid) {
+                        self.emergency_cancel_all_makers(&format!("{}_stream_down", vid)).await;
                     } else if let Some(adp) = self.adapters.get(&vid) {
-                        if adp.supports_maker() {
+                        if adp.supports_maker() && self.is_mode_b_maker_venue(vid) {
                             let _ = adp.cancel_all(None).await;
                             self.oms.lock().clear_venue(vid);
                         }
@@ -735,10 +780,10 @@ impl ArbEngine {
                 warn!("[engine] PRIVATE STREAM DOWN on {} — Level-3 emergency cancel!", vid);
                 self.risk.lock().set_venue_circuit(vid, true);
                 if !self.shadow_mode {
-                    if vid == VenueId::LighterRh {
-                        self.emergency_cancel_all_makers("lighter_rh_private_down").await;
+                    if self.is_mode_b_primary_hedge_venue(vid) {
+                        self.emergency_cancel_all_makers(&format!("{}_private_down", vid)).await;
                     } else if let Some(adp) = self.adapters.get(&vid) {
-                        if adp.supports_maker() {
+                        if adp.supports_maker() && self.is_mode_b_maker_venue(vid) {
                             let _ = adp.cancel_all(None).await;
                             self.oms.lock().clear_venue(vid);
                         }
@@ -783,7 +828,11 @@ impl ArbEngine {
 
                 // 2. If this was a Maker fill on a configured maker venue -> 0ms immediate hedge!
                 if let Some(sc) = self.sym_map.get(&fill.symbol).cloned() {
-                    if sc.maker_venues.contains(&fill.venue) && fill.is_maker && !self.shadow_mode {
+                    if sc.maker_venues.contains(&fill.venue)
+                        && fill.is_maker
+                        && !self.shadow_mode
+                        && !self.is_carry_active_symbol(&fill.symbol)
+                    {
                         self.last_fill_side_us.lock().insert(
                             (fill.venue, fill.symbol.clone(), fill.side),
                             fill.recv_ts_us,
@@ -1117,6 +1166,22 @@ impl ArbEngine {
         if self.risk.lock().global_halted {
             return;
         }
+        // Strict Mode A / Mode B isolation: if Mode A Carry currently owns this symbol,
+        // Mode B must NEVER place or modify maker quotes on it.
+        if self.is_carry_active_symbol(&sc.symbol) {
+            if !self.shadow_mode {
+                for &mv in &sc.maker_venues {
+                    if let Some(madp) = self.adapters.get(&mv).cloned() {
+                        if madp.supports_maker() {
+                            for side in [Side::Buy, Side::Sell] {
+                                self.reconcile_quote_slot(&madp, mv, &sc.symbol, side, None, 0.0, false, false, now).await;
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let hedge_venue = sc.primary_hedge;
         let stale_ms = self.cfg.general.book_stale_ms;
         let (hedge_bbo, hedge_spec) = {
@@ -1187,7 +1252,16 @@ impl ArbEngine {
             }
         };
 
-        let markout_stats = self.telemetry.rolling_5s_markout(&sc.symbol);
+        // Enforce BOTH per-symbol AND portfolio-wide rolling 5s markout circuit breakers
+        let sym_markout = self.telemetry.rolling_5s_markout(&sc.symbol);
+        let global_markout = self.telemetry.rolling_5s_markout_global();
+        let markout_stats = if global_markout.0 >= self.cfg.risk.markout_min_fills
+            && global_markout.1 < self.cfg.risk.markout_halt_bps
+        {
+            global_markout
+        } else {
+            sym_markout
+        };
         let markout_widen = self.telemetry.per_side_markout_widen(
             &sc.symbol,
             now,
@@ -1934,14 +2008,19 @@ impl ArbEngine {
                 Err(e) => debug!("[reconcile] {} snapshot err: {}", vid, e),
             }
         }
+        // Load co-located perp-vol-rs cumulative per-venue realized cashflow ledger (local atomic JSON, <0.05ms)
+        let ext_vol_cashflows = self.load_external_vol_ledger();
         let mut venue_map = HashMap::new();
         let mut synced_venues = Vec::new();
-        let (tot, delta, live_positions) = {
+        let (tot, delta, raw_tot, vol_off, live_positions) = {
             let mut rm = self.risk.lock();
+            if let Some(ext_map) = ext_vol_cashflows {
+                rm.set_external_realized_cashflows(ext_map);
+            }
             for snap in &snaps {
                 rm.adopt_snapshot(snap, self.cfg.general.reconcile_grace_sec, tracked);
                 if let Some(v) = snap.venue {
-                    venue_map.insert(v.as_str().to_string(), snap.equity_usd);
+                    venue_map.insert(v.as_str().to_string(), rm.isolated_venue_equity(v));
                     synced_venues.push(v);
                 }
             }
@@ -1953,6 +2032,7 @@ impl ArbEngine {
                     VenueId::HlMain,
                     VenueId::LighterRh,
                     VenueId::LighterMain,
+                    VenueId::PopDex,
                 ] {
                     let q = rm.position(v, sym);
                     if q.abs() > 1e-9 {
@@ -1960,7 +2040,13 @@ impl ArbEngine {
                     }
                 }
             }
-            (rm.total_equity_usd(), rm.total_pnl_delta_usd(), lp)
+            (
+                rm.total_equity_usd(),
+                rm.total_pnl_delta_usd(),
+                rm.total_raw_equity_usd(),
+                rm.total_external_offset_usd(),
+                lp,
+            )
         };
         if !synced_venues.is_empty() {
             self.entry_basis
@@ -1973,6 +2059,8 @@ impl ArbEngine {
                 total_equity_usd: tot,
                 delta_from_start_usd: delta,
                 venues: venue_map,
+                raw_total_equity_usd: Some(raw_tot),
+                vol_offset_usd: Some(vol_off),
             });
         }
         // Audit live open orders ONLY on active Mode B maker venues every reconcile cycle
@@ -2008,13 +2096,17 @@ impl ArbEngine {
                 let hlm = rm.position(VenueId::HlMain, sym);
                 let lrh = rm.position(VenueId::LighterRh, sym);
                 let lmn = rm.position(VenueId::LighterMain, sym);
-                if arc.abs() + ent.abs() + hlm.abs() + lrh.abs() + lmn.abs() > 1e-9 {
+                let pdx = rm.position(VenueId::PopDex, sym);
+                if arc.abs() + ent.abs() + hlm.abs() + lrh.abs() + lmn.abs() + pdx.abs() > 1e-9 {
                     let mut p = String::new();
                     if hlm.abs() > 1e-9 {
                         p.push_str(&format!("H:{hlm:+.4} "));
                     }
                     if lmn.abs() > 1e-9 {
                         p.push_str(&format!("LM:{lmn:+.4} "));
+                    }
+                    if pdx.abs() > 1e-9 {
+                        p.push_str(&format!("PD:{pdx:+.4} "));
                     }
                     ps.push(format!("{sym}({p}A:{arc:+.4} E:{ent:+.4} L:{lrh:+.4} net:{net:+.4})"));
                 }

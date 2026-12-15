@@ -1558,6 +1558,14 @@ impl ExchangeAdapter for ArcusAdapter {
                         if !target_ids.contains(&mid) {
                             continue;
                         }
+                        let cloid = o.get("clientId").and_then(|v| v.as_str()).unwrap_or("");
+                        if cloid.starts_with("vol_")
+                            || cloid.starts_with("vol-")
+                            || cloid.starts_with("grid_")
+                            || cloid.starts_with("grid-")
+                        {
+                            continue;
+                        }
                         let oid = o.get("orderId").and_then(|v| v.as_str()).unwrap_or("");
                         let mname = o.get("marketDisplayName").and_then(|v| v.as_str()).unwrap_or("");
                         let sym = self.market_to_sym.read().get(mname).cloned();
@@ -1627,6 +1635,14 @@ impl ExchangeAdapter for ArcusAdapter {
         for o in arr {
             let oid = o.get("orderId").and_then(|v| v.as_str()).unwrap_or("");
             if oid.is_empty() || tracked_order_ids.contains(oid) {
+                continue;
+            }
+            let cloid = o.get("clientId").and_then(|v| v.as_str()).unwrap_or("");
+            if cloid.starts_with("vol_")
+                || cloid.starts_with("vol-")
+                || cloid.starts_with("grid_")
+                || cloid.starts_with("grid-")
+            {
                 continue;
             }
             // Grace window (5s) so newly in-flight PendingPlace orders are never falsely pruned

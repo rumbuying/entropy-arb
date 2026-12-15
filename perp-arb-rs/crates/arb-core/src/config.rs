@@ -107,6 +107,8 @@ impl Default for CarryStrategyConfig {
 pub struct CarryCandidateConfig {
     pub symbol: String,
     pub venues: Vec<VenueId>,
+    #[serde(default = "default_asset_class_crypto")]
+    pub asset_class: AssetClass,
     #[serde(default)]
     pub lighter_symbol: Option<String>,
     #[serde(default)]
@@ -115,6 +117,12 @@ pub struct CarryCandidateConfig {
     pub arcus_symbol: Option<String>,
     #[serde(default)]
     pub entropy_symbol: Option<String>,
+    #[serde(default)]
+    pub popdex_symbol: Option<String>,
+}
+
+fn default_asset_class_crypto() -> AssetClass {
+    AssetClass::Crypto
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,9 +137,12 @@ pub struct GeneralConfig {
     pub funding_poll_sec: u64,
     #[serde(default = "default_book_stale_ms")]
     pub book_stale_ms: i64,
-    /// Optional symbol blacklist (e.g. symbols with pre-existing manual positions like NEAR)
+    /// Optional symbol blacklist (e.g. symbols reserved for co-located perp-vol-rs / perp-grid-rs)
     #[serde(default)]
     pub ignored_symbols: Vec<String>,
+    /// Optional path to co-located `perp-vol-rs` venue-ledger.json for exact shared-account PnL isolation
+    #[serde(default)]
+    pub vol_ledger_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -287,6 +298,8 @@ pub struct SymbolConfig {
     pub arcus_symbol: Option<String>,
     #[serde(default)]
     pub entropy_symbol: Option<String>,
+    #[serde(default)]
+    pub popdex_symbol: Option<String>,
 }
 
 fn default_lighter_so() -> String { "vendor/lighter/lighter-signer-linux-amd64.so".into() }
