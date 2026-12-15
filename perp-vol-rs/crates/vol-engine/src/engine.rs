@@ -68,6 +68,10 @@ struct CoalescedMarket {
 
 const ENTRY_CANCEL_CONFIRM_GRACE_MS: i64 = 400;
 const ENTRY_CANCEL_POLL_MS: i64 = 2_500;
+const HEDGE_IOC_INFLIGHT_GRACE_MS: i64 = 2_500;
+const CHASE_CANCEL_GRACE_MS: i64 = 450;
+const ESCAPE_INFLIGHT_GRACE_MS: i64 = 3_000;
+const ESCAPE_RECONCILE_EVERY: u32 = 2;
 const MAX_CONSECUTIVE_HEDGE_ERRORS: u32 = 5;
 
 #[derive(Debug, Clone)]
@@ -88,6 +92,7 @@ pub struct ActiveCycleState {
     pub next_hedge_retry_ms: i64,
     pub consecutive_escape_errors: u32,
     pub next_escape_retry_ms: i64,
+    pub escape_attempts: u32,
 }
 
 impl ActiveCycleState {
@@ -109,6 +114,7 @@ impl ActiveCycleState {
             next_hedge_retry_ms: 0,
             consecutive_escape_errors: 0,
             next_escape_retry_ms: 0,
+            escape_attempts: 0,
         }
     }
 }
@@ -1194,7 +1200,9 @@ impl VolEngine {
                 CyclePhase::ChasingHedge | CyclePhase::ChasingExitHedge
             ) {
                 // 2. Chase adverse escape check!
-                if let Some(start_mid) = ac.chase_start_leader_mid.filter(|m| *m > 0.0) {
+                if now_ms() < ac.next_hedge_retry_ms {
+                    None
+                } else if let Some(start_mid) = ac.chase_start_leader_mid.filter(|m| *m > 0.0) {
                     let is_exit = ac.cycle.phase == CyclePhase::ChasingExitHedge;
                     let hedge_side = if is_exit {
                         ac.cycle.primary_side
@@ -1204,14 +1212,17 @@ impl VolEngine {
                     // Buying hedge suffers if leader jumps UP; Selling hedge suffers if leader drops DOWN
                     let adverse_bps = ((leader_mid / start_mid) - 1.0) * 10_000.0 * hedge_side.sign();
                     if adverse_bps >= tr.stored.config.chase_adverse_bps {
-                        let rem = if is_exit {
-                            (ac.cycle.primary_exit_qty - ac.cycle.hedge_exit_qty).max(0.0)
-                        } else {
-                            (ac.cycle.primary_entry_qty - ac.cycle.hedge_entry_qty).max(0.0)
-                        };
+                        let p_dust = Self::qty_step_for(
+                            &self.specs,
+                            ac.cycle.primary_venue,
+                            &ac.cycle.symbol,
+                        );
+                        let rem = Self::remaining_hedge_qty(&ac.cycle, is_exit, p_dust);
                         let ord = ac.active_order.take();
-                        ac.cycle.chase_escape_count += 1;
                         if let Some(o) = ord {
+                            ac.cycle.chase_escape_count += 1;
+                            // Force immediate IOC mode once cancel settles
+                            ac.chase_started_ts_ms = Some(0);
                             Some(("chase_escape", o, rem, hedge_side, is_exit))
                         } else {
                             None
@@ -1232,11 +1243,26 @@ impl VolEngine {
             if kind == "pull" {
                 info!("[vol-engine] [{}] toxic hard-pull {} {:?}", task_id, symbol, ord.side);
             } else if kind == "chase_escape" && rem_qty > 1e-12 {
-                warn!(
-                    "[vol-engine] [{}] leader adverse escape during chase ({} {:?} qty={:.6}) -> firing IOC",
-                    task_id, symbol, hedge_side, rem_qty
-                );
-                self.fire_hedge_ioc(task_id, rem_qty, hedge_side, is_exit).await;
+                if self.sim_mode {
+                    warn!(
+                        "[vol-engine] [{}] leader adverse escape during chase ({} {:?} qty={:.6}) -> firing IOC",
+                        task_id, symbol, hedge_side, rem_qty
+                    );
+                    self.fire_hedge_ioc(task_id, rem_qty, hedge_side, is_exit).await;
+                } else {
+                    // Wait CHASE_CANCEL_GRACE_MS so any in-flight fill on the cancelled PostOnly
+                    // arrives over WS before drive_hedge_step fires IOC (prevents double-hedge!).
+                    warn!(
+                        "[vol-engine] [{}] leader adverse escape during chase ({} {:?} qty={:.6}) -> cancelled chase, arming IOC after {}ms grace",
+                        task_id, symbol, hedge_side, rem_qty, CHASE_CANCEL_GRACE_MS
+                    );
+                    if let Some(tr) = self.tasks.get_mut(task_id) {
+                        if let Some(ref mut ac) = tr.active_cycle {
+                            ac.next_hedge_retry_ms =
+                                ac.next_hedge_retry_ms.max(now_ms() + CHASE_CANCEL_GRACE_MS);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1401,8 +1427,26 @@ impl VolEngine {
                     ac.cycle.entry_hedge_was_maker = true;
                 }
                 let unhedged = (ac.cycle.primary_entry_qty - ac.cycle.hedge_entry_qty).max(0.0);
+                let over_hedged = ac.cycle.hedge_entry_qty - ac.cycle.primary_entry_qty;
                 let dust = Self::qty_step_for(&self.specs, ac.cycle.hedge_venue, &ac.cycle.symbol);
-                if unhedged < dust {
+                if over_hedged >= dust {
+                    let msg = format!(
+                        "OVER-HEDGE detected on {} {} (hedge={:.6} > primary={:.6}) -> flattening cycle",
+                        ac.cycle.hedge_venue,
+                        ac.cycle.symbol,
+                        ac.cycle.hedge_entry_qty,
+                        ac.cycle.primary_entry_qty
+                    );
+                    error!("[vol-engine] [{}] {}", task_id, msg);
+                    self.store.log_event("ERROR", Some(&task_id), &msg);
+                    ac.active_order = None;
+                    ac.chase_started_ts_ms = None;
+                    ac.flatten_requested = true;
+                    ac.cycle.phase = CyclePhase::Escaping;
+                    ac.cycle.close_reason = Some("over_hedge_escape".into());
+                    ac.cycle.recompute_attribution(Some(fill.price));
+                    let _ = self.store.upsert_cycle(&ac.cycle);
+                } else if unhedged < dust {
                     ac.active_order = None;
                     ac.chase_started_ts_ms = None;
                     ac.cycle.entered_ts_ms = Some(now_ms());
@@ -2149,6 +2193,26 @@ impl VolEngine {
         }
     }
 
+    /// Compute remaining hedge quantity for entry or exit.
+    /// When `is_exit` and the primary leg is already flat (`p_open < primary_dust`),
+    /// always close the ENTIRE remaining open hedge leg (`h_open`) — even if an earlier
+    /// over-hedge made `hedge_entry_qty > primary_entry_qty`!
+    fn remaining_hedge_qty(cycle: &CycleRecord, is_exit: bool, primary_dust: f64) -> f64 {
+        if is_exit {
+            let p_open = (cycle.primary_entry_qty - cycle.primary_exit_qty).max(0.0);
+            let h_open = (cycle.hedge_entry_qty - cycle.hedge_exit_qty).max(0.0);
+            if p_open < primary_dust {
+                h_open
+            } else {
+                (cycle.primary_exit_qty - cycle.hedge_exit_qty)
+                    .max(0.0)
+                    .min(h_open)
+            }
+        } else {
+            (cycle.primary_entry_qty - cycle.hedge_entry_qty).max(0.0)
+        }
+    }
+
     async fn drive_hedge_step(&mut self, task_id: &str, is_exit: bool) {
         let now = now_ms();
         let plan = {
@@ -2162,16 +2226,12 @@ impl VolEngine {
                 return;
             }
             let cfg = tr.stored.config.clone();
-            let rem_qty = if is_exit {
-                (ac.cycle.primary_exit_qty - ac.cycle.hedge_exit_qty).max(0.0)
-            } else {
-                (ac.cycle.primary_entry_qty - ac.cycle.hedge_entry_qty).max(0.0)
-            };
+            let p_dust = Self::qty_step_for(&self.specs, cfg.primary_venue, &ac.cycle.symbol);
             let dust = Self::qty_step_for(&self.specs, cfg.hedge_venue, &ac.cycle.symbol);
+            let rem_qty = Self::remaining_hedge_qty(&ac.cycle, is_exit, p_dust);
             if rem_qty < dust {
                 let p_open = (ac.cycle.primary_entry_qty - ac.cycle.primary_exit_qty).max(0.0);
                 let h_open = (ac.cycle.hedge_entry_qty - ac.cycle.hedge_exit_qty).max(0.0);
-                let p_dust = Self::qty_step_for(&self.specs, cfg.primary_venue, &ac.cycle.symbol);
                 if is_exit && p_open < p_dust && h_open < dust {
                     ac.active_order = None;
                     ac.cycle.phase = CyclePhase::Settled;
@@ -2221,9 +2281,6 @@ impl VolEngine {
 
             if use_ioc {
                 let prev_ord = ac.active_order.take();
-                if cfg.mode != VolMode::CrossMakerTaker && elapsed_ms >= cfg.chase_timeout_ms {
-                    ac.cycle.chase_escape_count += 1;
-                }
                 Some((
                     true,
                     prev_ord,
@@ -2283,8 +2340,27 @@ impl VolEngine {
         };
         if let Some(o) = prev_ord {
             self.cancel_tracked_order(&o).await;
+            // In live mode, pause CHASE_CANCEL_GRACE_MS after cancelling a resting chase order
+            // so any in-flight WS fill on the cancelled order lands before placing a replacement
+            // or firing IOC — eliminating cancel-vs-fill double-hedges.
+            if !self.sim_mode {
+                if let Some(tr) = self.tasks.get_mut(task_id) {
+                    if let Some(ref mut ac) = tr.active_cycle {
+                        ac.next_hedge_retry_ms =
+                            ac.next_hedge_retry_ms.max(now_ms() + CHASE_CANCEL_GRACE_MS);
+                    }
+                }
+                return;
+            }
         }
         if use_ioc {
+            if cfg.mode != VolMode::CrossMakerTaker {
+                if let Some(tr) = self.tasks.get_mut(task_id) {
+                    if let Some(ref mut ac) = tr.active_cycle {
+                        ac.cycle.chase_escape_count += 1;
+                    }
+                }
+            }
             self.fire_hedge_ioc(task_id, rem_qty, hedge_side, is_exit).await;
         } else {
             self.place_chase_maker(task_id, &cfg, &cycle_id, &symbol, hedge_side, rem_qty, is_exit)
@@ -2500,7 +2576,14 @@ impl VolEngine {
             if let Some(tr) = self.tasks.get_mut(task_id) {
                 if let Some(ref mut ac) = tr.active_cycle {
                     ac.consecutive_hedge_errors = 0;
-                    ac.next_hedge_retry_ms = 0;
+                    // In live mode, wait HEDGE_IOC_INFLIGHT_GRACE_MS for the WS fill event
+                    // before allowing another hedge retry (prevents duplicate IOC double-hedges
+                    // on async-sequencer venues like Lighter/Lighter-RH).
+                    ac.next_hedge_retry_ms = if self.sim_mode {
+                        0
+                    } else {
+                        now_ms() + HEDGE_IOC_INFLIGHT_GRACE_MS
+                    };
                 }
             }
             self.replay_buffered_fills(
@@ -2546,7 +2629,26 @@ impl VolEngine {
                                 ac.next_hedge_retry_ms = 0;
                                 ac.consecutive_escape_errors = 0;
                                 ac.next_escape_retry_ms = 0;
-                                ac.cycle.hedge_exit_qty = ac.cycle.hedge_entry_qty;
+                                let missing_h = (ac.cycle.hedge_entry_qty - ac.cycle.hedge_exit_qty).max(0.0);
+                                if missing_h > 0.0 {
+                                    let est_px = self
+                                        .bbos
+                                        .read()
+                                        .get(&(cfg.hedge_venue, ac.cycle.symbol.clone()))
+                                        .filter(|b| b.is_valid())
+                                        .map(|b| b.mid())
+                                        .or_else(|| {
+                                            (ac.cycle.primary_exit_qty > 1e-12)
+                                                .then(|| ac.cycle.primary_exit_notional / ac.cycle.primary_exit_qty)
+                                        })
+                                        .or_else(|| {
+                                            (ac.cycle.hedge_entry_qty > 1e-12)
+                                                .then(|| ac.cycle.hedge_entry_notional / ac.cycle.hedge_entry_qty)
+                                        })
+                                        .unwrap_or(0.0);
+                                    ac.cycle.hedge_exit_qty = ac.cycle.hedge_entry_qty;
+                                    ac.cycle.hedge_exit_notional += missing_h * est_px;
+                                }
                                 let p_open =
                                     (ac.cycle.primary_entry_qty - ac.cycle.primary_exit_qty).max(0.0);
                                 let p_dust = Self::qty_step_for(
@@ -2821,12 +2923,112 @@ impl VolEngine {
                 ac.cycle.primary_side,
                 if p_rem >= p_dust { p_rem } else { 0.0 },
                 if h_rem >= h_dust { h_rem } else { 0.0 },
+                p_dust,
+                h_dust,
+                ac.escape_attempts,
             )
         };
 
-        let (prev, cfg, cycle_id, symbol, primary_side, p_rem, h_rem) = escape_plan;
+        let (prev, cfg, cycle_id, symbol, primary_side, mut p_rem, mut h_rem, p_dust, h_dust, attempts) =
+            escape_plan;
         if let Some(o) = prev {
             self.cancel_tracked_order(&o).await;
+        }
+
+        // Periodically verify live exchange positions during escape so a missed WS close fill
+        // (e.g. Lighter-RH WS drop during reduce-only IOC) reconciles and settles cleanly instead
+        // of hammering reduce-only IOCs and exhausting venue pacer limits!
+        if attempts > 0 && attempts % ESCAPE_RECONCILE_EVERY == 0 && (p_rem > 0.0 || h_rem > 0.0) {
+            if p_rem > 0.0 {
+                if let Some(v) = self.venues.get(&cfg.primary_venue).cloned() {
+                    if let Ok(snap) = v.fetch_account_snapshot().await {
+                        let live_qty = snap
+                            .positions
+                            .iter()
+                            .find(|p| p.symbol == symbol)
+                            .map(|p| p.qty)
+                            .unwrap_or(0.0);
+                        let open_same_dir = live_qty * primary_side.sign();
+                        self.accounts.insert(cfg.primary_venue, snap);
+                        if open_same_dir < p_dust {
+                            info!(
+                                "[vol-engine] [{}] escape reconcile: primary {} confirmed flat for {} (live={:.6}) -> clearing remaining {:.6}",
+                                task_id, cfg.primary_venue, symbol, live_qty, p_rem
+                            );
+                            if let Some(tr) = self.tasks.get_mut(task_id) {
+                                if let Some(ref mut ac) = tr.active_cycle {
+                                    let missing_p =
+                                        (ac.cycle.primary_entry_qty - ac.cycle.primary_exit_qty).max(0.0);
+                                    let est_px = self
+                                        .bbos
+                                        .read()
+                                        .get(&(cfg.primary_venue, symbol.clone()))
+                                        .filter(|b| b.is_valid())
+                                        .map(|b| b.mid())
+                                        .or_else(|| {
+                                            (ac.cycle.hedge_exit_qty > 1e-12)
+                                                .then(|| ac.cycle.hedge_exit_notional / ac.cycle.hedge_exit_qty)
+                                        })
+                                        .or_else(|| {
+                                            (ac.cycle.primary_entry_qty > 1e-12)
+                                                .then(|| ac.cycle.primary_entry_notional / ac.cycle.primary_entry_qty)
+                                        })
+                                        .unwrap_or(0.0);
+                                    ac.cycle.primary_exit_qty = ac.cycle.primary_entry_qty;
+                                    ac.cycle.primary_exit_notional += missing_p * est_px;
+                                    let _ = self.store.upsert_cycle(&ac.cycle);
+                                }
+                            }
+                            p_rem = 0.0;
+                        }
+                    }
+                }
+            }
+            if h_rem > 0.0 {
+                if let Some(v) = self.venues.get(&cfg.hedge_venue).cloned() {
+                    if let Ok(snap) = v.fetch_account_snapshot().await {
+                        let live_qty = snap
+                            .positions
+                            .iter()
+                            .find(|p| p.symbol == symbol)
+                            .map(|p| p.qty)
+                            .unwrap_or(0.0);
+                        let open_same_dir = live_qty * primary_side.opposite().sign();
+                        self.accounts.insert(cfg.hedge_venue, snap);
+                        if open_same_dir < h_dust {
+                            info!(
+                                "[vol-engine] [{}] escape reconcile: hedge {} confirmed flat for {} (live={:.6}) -> clearing remaining {:.6}",
+                                task_id, cfg.hedge_venue, symbol, live_qty, h_rem
+                            );
+                            if let Some(tr) = self.tasks.get_mut(task_id) {
+                                if let Some(ref mut ac) = tr.active_cycle {
+                                    let missing_h =
+                                        (ac.cycle.hedge_entry_qty - ac.cycle.hedge_exit_qty).max(0.0);
+                                    let est_px = self
+                                        .bbos
+                                        .read()
+                                        .get(&(cfg.hedge_venue, symbol.clone()))
+                                        .filter(|b| b.is_valid())
+                                        .map(|b| b.mid())
+                                        .or_else(|| {
+                                            (ac.cycle.primary_exit_qty > 1e-12)
+                                                .then(|| ac.cycle.primary_exit_notional / ac.cycle.primary_exit_qty)
+                                        })
+                                        .or_else(|| {
+                                            (ac.cycle.hedge_entry_qty > 1e-12)
+                                                .then(|| ac.cycle.hedge_entry_notional / ac.cycle.hedge_entry_qty)
+                                        })
+                                        .unwrap_or(0.0);
+                                    ac.cycle.hedge_exit_qty = ac.cycle.hedge_entry_qty;
+                                    ac.cycle.hedge_exit_notional += missing_h * est_px;
+                                    let _ = self.store.upsert_cycle(&ac.cycle);
+                                }
+                            }
+                            h_rem = 0.0;
+                        }
+                    }
+                }
+            }
         }
 
         if p_rem <= 0.0 && h_rem <= 0.0 {
@@ -2916,16 +3118,20 @@ impl VolEngine {
                 }
             }
         }
-        if any_error && !self.sim_mode {
-            if let Some(tr) = self.tasks.get_mut(task_id) {
-                if let Some(ref mut ac) = tr.active_cycle {
+        if let Some(tr) = self.tasks.get_mut(task_id) {
+            if let Some(ref mut ac) = tr.active_cycle {
+                ac.escape_attempts = ac.escape_attempts.saturating_add(1);
+                if any_error && !self.sim_mode {
                     ac.consecutive_escape_errors += 1;
                     let backoff_ms = if ac.consecutive_escape_errors >= 10 {
                         60_000
                     } else {
                         (1_000u64 << ac.consecutive_escape_errors.min(4)).min(15_000) as i64
                     };
-                    ac.next_escape_retry_ms = now_ms() + backoff_ms;
+                    ac.next_escape_retry_ms = ac.next_escape_retry_ms.max(now_ms() + backoff_ms);
+                } else if !self.sim_mode {
+                    ac.next_escape_retry_ms =
+                        ac.next_escape_retry_ms.max(now_ms() + ESCAPE_INFLIGHT_GRACE_MS);
                 }
             }
         }
@@ -3714,5 +3920,128 @@ mod tests {
             engine.tasks.get("t-sync").unwrap().active_cycle.is_none(),
             "flat cycle in ChasingExitHedge must auto-settle on next tick!"
         );
+    }
+
+    #[tokio::test]
+    async fn over_hedge_escapes_and_exit_hedge_closes_full_open_qty() {
+        let (mut engine, _handle, sim_a, sim_b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+        engine
+            .create_task_inner(base_sim_task("t-over", vec!["ETH"]), true)
+            .unwrap();
+        engine.reconcile_all().await;
+
+        // Open entry on SimA
+        engine.step_once_for_test().await;
+        sim_a.force_fill_resting("ETH");
+        engine.step_once_for_test().await; // ChasingHedge
+        let (cyc_id, qty) = {
+            let ac = engine.tasks.get("t-over").unwrap().active_cycle.as_ref().unwrap();
+            (ac.cycle.cycle_id.clone(), ac.cycle.primary_entry_qty)
+        };
+
+        // Case 1: Verify remaining_hedge_qty returns full h_open when primary is flat (no deadlock!)
+        {
+            let ac = engine.tasks.get_mut("t-over").unwrap().active_cycle.as_mut().unwrap();
+            ac.cycle.hedge_entry_qty = qty * 2.0;
+            ac.cycle.primary_exit_qty = qty;
+            ac.cycle.hedge_exit_qty = qty;
+            let p_dust = VolEngine::qty_step_for(&engine.specs, VenueId::SimA, "ETH");
+            let rem = VolEngine::remaining_hedge_qty(&ac.cycle, true, p_dust);
+            assert!(
+                (rem - qty).abs() < 1e-9,
+                "must close full remaining over-hedged qty {}, got {}",
+                qty,
+                rem
+            );
+            // Reset to test over-hedge detection in handle_fill
+            ac.cycle.hedge_entry_qty = qty;
+            ac.cycle.primary_exit_qty = 0.0;
+            ac.cycle.hedge_exit_qty = 0.0;
+            ac.cycle.phase = CyclePhase::Holding;
+        }
+
+        // Case 2: Second duplicate hedge fill arrives while Holding -> MUST trigger Escaping!
+        engine.register_owned_order(
+            VenueId::SimB,
+            Some("dup_h2"),
+            &["vol_dup_h2"],
+            OrderOwnership {
+                task_id: "t-over".into(),
+                cycle_id: cyc_id,
+                symbol: "ETH".into(),
+                side: Side::Sell,
+                is_hedge: true,
+                is_exit: false,
+            },
+        );
+        engine
+            .handle_fill(FillEvent {
+                venue: VenueId::SimB,
+                symbol: "ETH".into(),
+                trade_id: "dup_fill_2".into(),
+                order_id: "dup_h2".into(),
+                client_order_id: Some("vol_dup_h2".into()),
+                side: Side::Sell,
+                price: 3000.0,
+                qty,
+                fee_usd: 0.0,
+                is_maker: false,
+                ts_ms: now_ms(),
+            })
+            .await;
+
+        let ac = engine.tasks.get("t-over").unwrap().active_cycle.as_ref().unwrap();
+        assert_eq!(ac.cycle.phase, CyclePhase::Escaping);
+        assert_eq!(ac.cycle.close_reason.as_deref(), Some("over_hedge_escape"));
+        let _ = sim_b;
+    }
+
+    #[tokio::test]
+    async fn escaping_reconciles_already_flat_hedge_and_settles() {
+        let (mut engine, _handle, sim_a, sim_b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+        engine
+            .create_task_inner(base_sim_task("t-esc", vec!["ETH"]), true)
+            .unwrap();
+        engine.reconcile_all().await;
+
+        // Seed a cycle in Escaping where primary is flat and hedge is already flat on SimB
+        // (simulating a missed Lighter-RH WS close fill during emergency flatten!)
+        let cfg = engine.tasks.get("t-esc").unwrap().stored.config.clone();
+        let mut cyc = CycleRecord::new("vcyc_esc_1".into(), &cfg, "ETH".into(), Side::Buy, 0.1, 60, now_ms());
+        cyc.primary_entry_qty = 0.1;
+        cyc.primary_entry_notional = 300.0;
+        cyc.primary_exit_qty = 0.1;
+        cyc.primary_exit_notional = 300.0;
+        cyc.hedge_entry_qty = 0.2;
+        cyc.hedge_entry_notional = 600.0;
+        cyc.hedge_exit_qty = 0.0;
+        cyc.phase = CyclePhase::Escaping;
+        cyc.close_reason = Some("emergency_free_margin".into());
+        let mut ac = ActiveCycleState::new(cyc, None, now_ms());
+        ac.escape_attempts = ESCAPE_RECONCILE_EVERY;
+        engine.tasks.get_mut("t-esc").unwrap().active_cycle = Some(ac);
+
+        // Ensure SimB is actually flat on-chain
+        assert!(sim_b.fetch_account_snapshot().await.unwrap().positions.is_empty());
+
+        engine.tick_escaping("t-esc").await;
+        assert!(
+            engine.tasks.get("t-esc").unwrap().active_cycle.is_none(),
+            "escape reconcile must settle cycle when exchange confirms flat!"
+        );
+        // Must backfill hedge_exit_notional so venue-ledger never records a fake +$600 windfall!
+        let settled = engine.store.load_recent_cycles(Some("t-esc"), None, 5).unwrap();
+        assert!(!settled.is_empty());
+        assert!(
+            (settled[0].hedge_exit_notional - 600.0).abs() < 10.0,
+            "hedge_exit_notional must be backfilled near 600, got {}",
+            settled[0].hedge_exit_notional
+        );
+        assert!(
+            settled[0].net_pnl_usd.abs() < 10.0,
+            "net_pnl_usd must not have fake notional windfall, got {}",
+            settled[0].net_pnl_usd
+        );
+        let _ = sim_a;
     }
 }
