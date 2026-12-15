@@ -1,0 +1,149 @@
+# perp-vol-rs Configuration (Shared-Account Safe Mode for Bulk + Arcus + Lighter)
+# Defaults to DRY-RUN unless `--live` is explicitly passed on CLI.
+
+[server]
+bind = "127.0.0.1:8795"
+db_path = "data/perp-vol.sqlite3"
+lighter_so_path = "vendor/lighter/lighter-signer-linux-amd64.so"
+reconcile_interval_secs = 15
+
+[venues]
+mainnet = true
+# Keep true while sharing API keys with perp-arb-rs / perp-grid-rs:
+# - Lighter fetches fresh nextNonce before signing (+ auto-retry on 21104)
+# - Conservative rate-limit slices leave ample headroom for arb & grid
+shared_api_mode = true
+bulk = true
+arcus = true
+lighter = true
+lighter_rh = true
+binance_leader = true
+
+# Conservative shared rate-limit slices (raise when moved to dedicated subaccounts)
+bulk_max_writes_per_10s = 4
+arcus_max_reqs_per_10s = 8
+lighter_max_rpm = 12
+
+[risk]
+min_free_margin_open_ratio = 0.30
+emergency_free_margin_ratio = 0.22
+max_global_daily_burn_usd = 25.0
+
+# Static exclusions for symbols actively traded by perp-grid-rs & perp-arb-rs
+# (In addition, SharedAccountGuard dynamically detects ANY foreign position/order every 15s!)
+excluded_venue_symbols = [
+    "bulk:BTC",
+    "bulk:HYPE",
+    "arcus:NVDA",
+    "arcus:AAPL",
+    "arcus:GOOGL",
+    "arcus:SNDK",
+    "arcus:MU",
+    "lighter_rh:NVDA",
+    "lighter_rh:AAPL",
+    "lighter_rh:GOOGL",
+    "lighter_rh:SNDK",
+    "lighter_rh:MU",
+]
+
+# ==================== RECOMMENDED PHASE-1 DUAL-TRACK TASKS (SEEDED PAUSED) ====================
+
+# Track A: Bulk <-> Arcus Dual-Target OI + Volume (200% target OI efficiency, M2 Maker-Maker chase)
+[[tasks]]
+id = "bulk-arcus-oi"
+name = "Bulk ↔ Arcus 双目标互刷 (OI主力)"
+mode = "cross_maker_maker"
+primary_venue = "bulk"
+hedge_venue = "arcus"
+count_hedge_as_target = true
+symbols = ["ETH", "SOL", "XRP"]
+notional_per_cycle_usd = 200.0
+size_jitter_pct = 0.20
+daily_target_volume_usd = 45000.0
+daily_burn_cap_usd = 9.0
+rolling_wear_warn_bps = 2.2
+rolling_wear_halt_bps = 3.5
+rolling_wear_window_usd = 12000.0
+hold_min_secs = 2400
+hold_max_secs = 5400
+cooldown_min_secs = 90
+cooldown_max_secs = 240
+entry_offset_bps = 0.0
+max_entry_adverse_basis_bps = 2.5
+exit_start_edge_bps = 1.5
+exit_end_edge_bps = -0.5
+chase_timeout_ms = 2500
+chase_adverse_bps = 2.0
+toxic_jump_bps = 1.8
+ioc_slippage_bps = 25.0
+max_order_age_secs = 120
+direction_policy = "auto"
+leverage = 4
+
+# Track B: Bulk <-> Lighter-Main 0bp Volume Booster (0.00bp explicit fee!)
+[[tasks]]
+id = "bulk-lighter-0bp"
+name = "Bulk ↔ Lighter 零费冲量机"
+mode = "cross_maker_maker"
+asset_class = "crypto"
+primary_venue = "bulk"
+hedge_venue = "lighter"
+count_hedge_as_target = false
+symbols = ["ETH", "SOL"]
+notional_per_cycle_usd = 200.0
+size_jitter_pct = 0.20
+daily_target_volume_usd = 60000.0
+daily_burn_cap_usd = 8.0
+rolling_wear_warn_bps = 1.5
+rolling_wear_halt_bps = 2.5
+rolling_wear_window_usd = 12000.0
+hold_min_secs = 900
+hold_max_secs = 2100
+cooldown_min_secs = 60
+cooldown_max_secs = 180
+entry_offset_bps = 0.0
+max_entry_adverse_basis_bps = 2.0
+exit_start_edge_bps = 1.0
+exit_end_edge_bps = -0.5
+chase_timeout_ms = 2000
+chase_adverse_bps = 1.8
+toxic_jump_bps = 1.8
+ioc_slippage_bps = 25.0
+max_order_age_secs = 120
+direction_policy = "auto"
+leverage = 4
+
+# Track C (Phase 2): Arcus US Equities & Index ETFs (0.00bp Maker) <-> Lighter-RH (0.00/0.00bp)
+# 100% DISJOINT from perp-arb-rs (NVDA/AAPL/GOOGL/SNDK/MU). Auto-gated to Mon-Fri 09:30-15:48 ET + USDG FX strip!
+[[tasks]]
+id = "arcus-rwa-0bp"
+name = "Arcus 美股/指数 ↔ Lighter-RH 零费冲量 (Phase 2)"
+mode = "cross_maker_maker"
+asset_class = "us_equity"
+primary_venue = "arcus"
+hedge_venue = "lighter_rh"
+count_hedge_as_target = false
+symbols = ["SPY", "QQQ", "META", "TSLA", "AMZN", "MSFT"]
+notional_per_cycle_usd = 220.0
+size_jitter_pct = 0.20
+daily_target_volume_usd = 60000.0
+daily_burn_cap_usd = 8.0
+rolling_wear_warn_bps = 1.2
+rolling_wear_halt_bps = 2.2
+rolling_wear_window_usd = 12000.0
+hold_min_secs = 600
+hold_max_secs = 1800
+cooldown_min_secs = 45
+cooldown_max_secs = 150
+entry_offset_bps = 0.0
+max_entry_adverse_basis_bps = 2.0
+exit_start_edge_bps = 1.2
+exit_end_edge_bps = -0.3
+chase_timeout_ms = 2200
+chase_adverse_bps = 2.5
+equity_jump_pull_bps = 4.5
+eod_flatten_equity = true
+ioc_slippage_bps = 25.0
+max_order_age_secs = 120
+direction_policy = "auto"
+leverage = 4

@@ -1,0 +1,21 @@
+[package]
+name = "vol-bot"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+dotenvy.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+vol-core = { path = "../../crates/vol-core" }
+vol-engine = { path = "../../crates/vol-engine" }
+vol-store = { path = "../../crates/vol-store" }
+vol-venues = { path = "../../crates/vol-venues" }
+vol-web = { path = "../../crates/vol-web" }

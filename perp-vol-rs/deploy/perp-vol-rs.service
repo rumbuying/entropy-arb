@@ -1,0 +1,23 @@
+[Unit]
+Description=Entropy Perp Volume & OI Farming Engine (Rust)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/code/entropy/perp-vol-rs
+ExecStart=/root/code/entropy/perp-vol-rs/target/release/vol-bot \
+    --config /root/code/entropy/perp-vol-rs/config/vol.toml \
+    --env-file /root/code/entropy/perp-grid-rs/.env \
+    --env-file /root/code/entropy/.env \
+    --live
+Restart=always
+RestartSec=3
+KillSignal=SIGINT
+TimeoutStopSec=15
+LimitNOFILE=65536
+MemoryMax=512M
+Environment=RUST_LOG=info,vol_engine=info,vol_venues=info,vol_web=info
+
+[Install]
+WantedBy=multi-user.target
