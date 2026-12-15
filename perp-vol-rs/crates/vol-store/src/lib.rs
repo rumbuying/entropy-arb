@@ -16,6 +16,9 @@ pub struct StoredTask {
     pub cycle_seq: u64,
     pub created_ts_ms: i64,
     pub updated_ts_ms: i64,
+    /// Anchor timestamp for rolling-wear circuit breaker (reset when resuming from HALTED_WEAR/HALTED_RISK).
+    #[serde(default)]
+    pub wear_reset_ts_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,7 +84,8 @@ impl VolStore {
                 config_json TEXT NOT NULL,
                 cycle_seq INTEGER NOT NULL DEFAULT 0,
                 created_ts_ms INTEGER NOT NULL,
-                updated_ts_ms INTEGER NOT NULL
+                updated_ts_ms INTEGER NOT NULL,
+                wear_reset_ts_ms INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS cycles (
@@ -138,6 +142,11 @@ impl VolStore {
             CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts_ms DESC);
             "#,
         )?;
+        // Forward-compatible migration for existing SQLite databases
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN wear_reset_ts_ms INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(Self {
             conn: Mutex::new(conn),
             ledger_path,
@@ -184,14 +193,15 @@ impl VolStore {
         let conn = self.conn.lock();
         conn.execute(
             r#"
-            INSERT INTO tasks (id, status, status_reason, config_json, cycle_seq, created_ts_ms, updated_ts_ms)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            INSERT INTO tasks (id, status, status_reason, config_json, cycle_seq, created_ts_ms, updated_ts_ms, wear_reset_ts_ms)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
             ON CONFLICT(id) DO UPDATE SET
                 status = excluded.status,
                 status_reason = excluded.status_reason,
                 config_json = excluded.config_json,
                 cycle_seq = excluded.cycle_seq,
-                updated_ts_ms = excluded.updated_ts_ms
+                updated_ts_ms = excluded.updated_ts_ms,
+                wear_reset_ts_ms = excluded.wear_reset_ts_ms
             "#,
             params![
                 task.config.id,
@@ -200,7 +210,8 @@ impl VolStore {
                 cfg_json,
                 task.cycle_seq as i64,
                 task.created_ts_ms,
-                task.updated_ts_ms
+                task.updated_ts_ms,
+                task.wear_reset_ts_ms
             ],
         )?;
         Ok(())
@@ -209,7 +220,7 @@ impl VolStore {
     pub fn load_tasks(&self) -> Result<Vec<StoredTask>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT status, status_reason, config_json, cycle_seq, created_ts_ms, updated_ts_ms FROM tasks ORDER BY created_ts_ms ASC",
+            "SELECT status, status_reason, config_json, cycle_seq, created_ts_ms, updated_ts_ms, wear_reset_ts_ms FROM tasks ORDER BY created_ts_ms ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             let status_s: String = row.get(0)?;
@@ -218,6 +229,7 @@ impl VolStore {
             let cycle_seq: i64 = row.get(3)?;
             let created_ts_ms: i64 = row.get(4)?;
             let updated_ts_ms: i64 = row.get(5)?;
+            let wear_reset_ts_ms: i64 = row.get(6)?;
             Ok((
                 status_s,
                 status_reason,
@@ -225,11 +237,20 @@ impl VolStore {
                 cycle_seq,
                 created_ts_ms,
                 updated_ts_ms,
+                wear_reset_ts_ms,
             ))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            let (status_s, status_reason, cfg_json, cycle_seq, created_ts_ms, updated_ts_ms) = r?;
+            let (
+                status_s,
+                status_reason,
+                cfg_json,
+                cycle_seq,
+                created_ts_ms,
+                updated_ts_ms,
+                wear_reset_ts_ms,
+            ) = r?;
             if let Ok(config) = serde_json::from_str::<VolTaskConfig>(&cfg_json) {
                 out.push(StoredTask {
                     config,
@@ -238,6 +259,7 @@ impl VolStore {
                     cycle_seq: cycle_seq.max(0) as u64,
                     created_ts_ms,
                     updated_ts_ms,
+                    wear_reset_ts_ms,
                 });
             }
         }
@@ -584,6 +606,7 @@ mod tests {
                 cycle_seq: 1,
                 created_ts_ms: 1000,
                 updated_ts_ms: 1000,
+                wear_reset_ts_ms: 0,
             })
             .unwrap();
         let tasks = store.load_tasks().unwrap();

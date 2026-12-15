@@ -815,6 +815,7 @@ impl VolEngine {
             cycle_seq: 0,
             created_ts_ms: now,
             updated_ts_ms: now,
+            wear_reset_ts_ms: 0,
         };
         self.store.upsert_task(&stored)?;
         self.store.log_event(
@@ -853,11 +854,20 @@ impl VolEngine {
             .tasks
             .get_mut(id)
             .ok_or_else(|| anyhow!("task '{id}' not found"))?;
+        let prev_status = tr.stored.status;
         tr.stored.status = status;
         tr.stored.status_reason = reason.clone();
         tr.stored.updated_ts_ms = now;
         if status == TaskStatus::Running {
             tr.wear_widen_bps = 0.0;
+            // When explicitly resuming a halted task, anchor a fresh rolling-wear evaluation
+            // window so old pre-halt cycles don't immediately re-trip HALTED_WEAR (historical
+            // cycles still remain in today/all-time attribution and venue-ledger.json!).
+            if matches!(prev_status, TaskStatus::HaltedWear | TaskStatus::HaltedRisk) {
+                tr.stored.wear_reset_ts_ms = now;
+                tr.rolling_wear_bps = 0.0;
+                tr.rolling_window_vol_usd = 0.0;
+            }
         }
         self.store.upsert_task(&tr.stored)?;
         self.store.log_event(
@@ -3221,8 +3231,18 @@ impl VolEngine {
             let today_sum = AttributionSummary::from_cycles(&today_cycles);
 
             if let Some(tr) = self.tasks.get_mut(&tid) {
+                let reset_ts = tr.stored.wear_reset_ts_ms;
+                let wear_cycles: Vec<CycleRecord> = if reset_ts > 0 {
+                    recent
+                        .iter()
+                        .filter(|c| c.started_ts_ms >= reset_ts)
+                        .cloned()
+                        .collect()
+                } else {
+                    recent.clone()
+                };
                 let (win_vol, wear_bps, _, cnt) =
-                    evaluate_rolling_wear(&recent, tr.stored.config.rolling_wear_window_usd);
+                    evaluate_rolling_wear(&wear_cycles, tr.stored.config.rolling_wear_window_usd);
                 tr.rolling_window_vol_usd = win_vol;
                 tr.rolling_wear_bps = wear_bps;
                 tr.today_target_vol_usd = today_sum.target_volume_usd;
@@ -4043,5 +4063,50 @@ mod tests {
             settled[0].net_pnl_usd
         );
         let _ = sim_a;
+    }
+
+    #[tokio::test]
+    async fn resuming_halted_wear_task_resets_rolling_wear_window() {
+        let (mut engine, _handle, _sim_a, _sim_b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+        engine
+            .create_task_inner(base_sim_task("t-resume", vec!["ETH"]), true)
+            .unwrap();
+        let cfg = engine.tasks.get("t-resume").unwrap().stored.config.clone();
+
+        // Seed 3 historical high-wear cycles -> triggers HALTED_WEAR
+        let old_ts = now_ms() - 60_000;
+        for i in 0..3 {
+            let mut cyc = CycleRecord::new(
+                format!("old_cyc_{i}"),
+                &cfg,
+                "ETH".into(),
+                Side::Buy,
+                0.5,
+                60,
+                old_ts + i * 1000,
+            );
+            cyc.phase = CyclePhase::Settled;
+            cyc.settled_ts_ms = Some(old_ts + i * 1000 + 500);
+            cyc.target_volume_usd = 1000.0;
+            cyc.net_pnl_usd = -1.5; // 15bp wear >> 3.5bp halt
+            cyc.wear_bps = 15.0;
+            engine.store.upsert_cycle(&cyc).unwrap();
+        }
+        engine.refresh_task_stats();
+        assert_eq!(
+            engine.tasks.get("t-resume").unwrap().stored.status,
+            TaskStatus::HaltedWear
+        );
+
+        // Explicitly resume task -> must reset rolling wear window and NOT re-halt on old cycles!
+        engine
+            .set_task_status("t-resume", TaskStatus::Running, None)
+            .unwrap();
+        engine.refresh_task_stats();
+        let tr = engine.tasks.get("t-resume").unwrap();
+        assert_eq!(tr.stored.status, TaskStatus::Running);
+        assert_eq!(tr.rolling_window_vol_usd, 0.0);
+        // Historical PnL is STILL preserved in today_net_pnl_usd!
+        assert!(tr.today_net_pnl_usd < -4.0);
     }
 }

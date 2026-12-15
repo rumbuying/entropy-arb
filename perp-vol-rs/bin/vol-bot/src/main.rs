@@ -288,6 +288,7 @@ async fn main() -> Result<()> {
                 cycle_seq: 0,
                 created_ts_ms: now,
                 updated_ts_ms: now,
+                wear_reset_ts_ms: 0,
             });
         }
     }
