@@ -25,6 +25,11 @@ use tracing::{debug, error, info, warn};
 
 const HOURS_PER_YEAR: f64 = 8760.0;
 const HIST_CACHE_TTL_US: i64 = 15 * 60 * 1_000_000; // 15 min historical funding cache
+const STALE_LIVE_MIN_HOURS: f64 = 24.0;
+const STALE_LIVE_MAX_HIST24_APR: f64 = 20.0;
+const STALE_LIVE_REQUIRED_STREAK: u32 = 6; // 6 consecutive 5-min scans (30 min sustained collapse)
+const STALE_LIVE_MIN_EXIT_BASIS_BPS: f64 = -4.0;
+const STALE_LIVE_MIN_NET_BASIS_BPS: f64 = -2.0;
 
 /// Live + historical funding snapshot for a single (venue, symbol).
 #[derive(Debug, Clone, Default)]
@@ -62,6 +67,9 @@ pub struct CarryPosition {
     pub min_liq_dist_pct: Option<f64>,
     #[serde(default)]
     pub min_venue_free_ratio: Option<f64>,
+    /// Consecutive 5-min scans where live spread APR fell below `stale_live_apr` (< 3%).
+    #[serde(default)]
+    pub stale_live_streak: u32,
 }
 
 /// Scanned candidate summary surfaced to logs and the read-only dashboard.
@@ -368,13 +376,18 @@ pub fn evaluate_carry_exit(
         return ExitDecision::Exit("apr_decay");
     }
 
-    // 3b. Stale zero-APR escape: if live spread collapsed (< 3% APR) after >= 12h even while stale
-    //     24h history hasn't decayed yet (e.g. converged pair), exit when exit basis is non-hostile.
-    let stale_live_hours = (cfg.min_hold_hours * 1.5).max(12.0);
+    // 3b. Stale zero-APR escape: ONLY after >= 24h hold, when 24h history has also cooled (< 20%),
+    //     live spread has stayed collapsed (< 3% APR) for >= 6 consecutive scans (30 min),
+    //     AND exit basis is clean (>= -4bp) or round-trip net basis is near breakeven (>= -2bp).
+    //     Prevents single-scan 1h dips from whipsawing durable high-hist24 positions into wide spreads.
+    let stale_live_hours = (cfg.min_hold_hours * 3.0).max(STALE_LIVE_MIN_HOURS);
     let stale_live_apr = (cfg.exit_apr_pct * 0.5).min(3.0);
     if held_hours >= stale_live_hours
         && live_spread_apr < stale_live_apr
-        && (exit_basis_bps >= -8.0 || net_basis_pnl_bps >= 0.0)
+        && hist24_spread_apr < STALE_LIVE_MAX_HIST24_APR
+        && pos.stale_live_streak >= STALE_LIVE_REQUIRED_STREAK
+        && (exit_basis_bps >= STALE_LIVE_MIN_EXIT_BASIS_BPS
+            || net_basis_pnl_bps >= STALE_LIVE_MIN_NET_BASIS_BPS)
     {
         return ExitDecision::Exit("apr_decay_live");
     }
@@ -1642,21 +1655,31 @@ impl FundingCarryEngine {
             }
 
             // 2. Update live funding & accrued estimate
-            let (live_spr, h24_spr, h72_spr) = match (
+            let (has_live_funding, live_spr, h24_spr, h72_spr) = match (
                 funding.get(&(pos.short_venue, pos.symbol.clone())),
                 funding.get(&(pos.long_venue, pos.symbol.clone())),
             ) {
                 (Some(sf), Some(lf)) => (
+                    true,
                     sf.live_apr_pct - lf.live_apr_pct,
                     sf.avg24_apr_pct - lf.avg24_apr_pct,
                     sf.avg72_apr_pct - lf.avg72_apr_pct,
                 ),
                 _ => (
+                    false,
                     pos.last_live_apr_pct,
                     pos.last_hist24_apr_pct,
                     pos.last_hist72_apr_pct,
                 ),
             };
+            if has_live_funding {
+                let stale_live_apr = (self.cfg.exit_apr_pct * 0.5).min(3.0);
+                if live_spr < stale_live_apr {
+                    pos.stale_live_streak = pos.stale_live_streak.saturating_add(1);
+                } else {
+                    pos.stale_live_streak = 0;
+                }
+            }
             let dt_hours =
                 ((now - pos.last_update_ts_us).max(0) as f64 / 3_600_000_000.0).min(1.0);
             pos.est_cum_funding_usd += pos.notional_usd * (live_spr / 100.0) * (dt_hours / HOURS_PER_YEAR);
@@ -1979,6 +2002,7 @@ impl FundingCarryEngine {
             short_move_pct: 0.0,
             min_liq_dist_pct: None,
             min_venue_free_ratio: None,
+            stale_live_streak: 0,
         };
         {
             let mut st = self.state.lock();
@@ -2354,6 +2378,7 @@ mod tests {
             short_move_pct: 0.0,
             min_liq_dist_pct: None,
             min_venue_free_ratio: None,
+            stale_live_streak: 0,
         };
 
         // 1. After 2 hours (< min_hold 8h) soft decay to +4% should HOLD (don't churn fees!)
@@ -2382,16 +2407,47 @@ mod tests {
             ExitDecision::Exit("apr_decay")
         );
 
-        // 4b. Stale zero-APR escape: after 14h (>= 12h), live=0% (< 3%) exits even when stale h24=+22%
+        // 4b. Stale zero-APR escape: MUST NOT whipsaw on single-scan dips, <24h hold, high hist24 (>=20%),
+        //     or hostile exit basis (< -4bp).
         let t_14h = opened + 14 * 3_600_000_000;
+        let t_25h = opened + 25 * 3_600_000_000;
+        let mut stale_pos = pos.clone();
+        stale_pos.stale_live_streak = 6;
+        // Too early (< 24h) => HOLD even with streak=6 and cooled hist24
         assert_eq!(
-            evaluate_carry_exit(&cfg, &pos, t_14h, 0.0, 22.0, 0.2, None, true),
+            evaluate_carry_exit(&cfg, &stale_pos, t_14h, 0.0, 12.0, 0.2, None, true),
+            ExitDecision::Hold
+        );
+        // High hist24 (+67%, e.g. INJ/WLFI/LIT transient 1h dip) => HOLD even after 25h & streak=6
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &stale_pos, t_25h, 0.0, 67.4, 0.2, None, true),
+            ExitDecision::Hold
+        );
+        // Transient dip (streak < 6) => HOLD even after 25h & cooled hist24
+        let mut transient_pos = pos.clone();
+        transient_pos.stale_live_streak = 5;
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &transient_pos, t_25h, 0.0, 12.0, 0.2, None, true),
+            ExitDecision::Hold
+        );
+        // Sustained collapse (>= 24h, streak >= 6, hist24 < 20%, clean exit basis >= -4bp) => EXIT
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &stale_pos, t_25h, 0.0, 12.0, -3.5, None, true),
             ExitDecision::Exit("apr_decay_live")
         );
-        // ...but holds if exit basis is severely hostile (-20bp) and net RT basis is negative
+        // ...but holds when exit basis is hostile (< -4bp, e.g. -6bp) and net RT basis < -2bp
+        let mut bad_entry_pos = stale_pos.clone();
+        bad_entry_pos.entry_basis_bps = -14.4; // like INJ
         assert_eq!(
-            evaluate_carry_exit(&cfg, &pos, t_14h, 0.0, 22.0, -20.0, None, true),
+            evaluate_carry_exit(&cfg, &bad_entry_pos, t_25h, 0.0, 12.0, -6.0, None, true),
             ExitDecision::Hold
+        );
+        // ...while still allowing exit if strong positive entry basis kept net RT basis >= -2bp
+        let mut windfall_entry_pos = stale_pos.clone();
+        windfall_entry_pos.entry_basis_bps = 13.0; // 13 - 5 - 9 = -1.0bp >= -2.0bp
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &windfall_entry_pos, t_25h, 0.0, 12.0, -5.0, None, true),
+            ExitDecision::Exit("apr_decay_live")
         );
 
         let good_alt = CarryCandidateQuote {
@@ -2504,6 +2560,7 @@ mod tests {
             short_move_pct: 0.0,
             min_liq_dist_pct: None,
             min_venue_free_ratio: None,
+            stale_live_streak: 0,
         };
 
         // 1. Healthy normal move (+10%, liq at $5.6 -> +154% dist, free margin 56% / 86%) => HOLD
