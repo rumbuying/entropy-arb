@@ -1024,7 +1024,21 @@ impl ArbEngine {
             }
             if !ok {
                 d.fail_streak = (d.fail_streak + 1).min(5);
-                let backoff_us = 3_000_000i64 * (1i64 << d.fail_streak.min(4));
+                let is_auth_err = outcome
+                    .err
+                    .as_deref()
+                    .map(|e| {
+                        let lo = e.to_ascii_lowercase();
+                        lo.contains("does not exist")
+                            || lo.contains("unauthorized")
+                            || lo.contains("invalid signature")
+                    })
+                    .unwrap_or(false);
+                let backoff_us = if is_auth_err {
+                    300_000_000i64 // 5 min backoff on expired/unauthorized API wallet
+                } else {
+                    3_000_000i64 * (1i64 << d.fail_streak.min(4))
+                };
                 d.retry_after_us = now + backoff_us;
             } else {
                 d.fail_streak = 0;
@@ -1116,26 +1130,30 @@ impl ArbEngine {
             ok
         );
 
-        self.telemetry.record_trade(TradeLogRecord {
-            ts_us: now_us(),
-            symbol: sc.symbol.clone(),
-            maker_venue,
-            hedge_venue,
-            maker_side: fill.side,
-            hedge_side,
-            qty: outcome.filled_qty,
-            maker_px: maker_avg_px,
-            hedge_px: outcome.avg_px,
-            maker_fee_usd,
-            hedge_fee_usd,
-            gross_edge_bps: gross_bps,
-            net_edge_bps: net_bps,
-            fill_recv_to_hedge_send_ms: recv_to_send_ms,
-            fill_to_hedge_ack_ms: to_ack_ms,
-            fill_to_hedge_done_ms: to_done_ms,
-            hedge_ok: ok,
-            hedge_err: outcome.err,
-        });
+        // Skip flooding trades.jsonl / ledger with repeated 0-fill synthetic dust-retry failures
+        // (e.g. expired API wallet), while always recording genuine maker fills and successful hedges.
+        if ok || fill.qty_delta > 1e-12 {
+            self.telemetry.record_trade(TradeLogRecord {
+                ts_us: now_us(),
+                symbol: sc.symbol.clone(),
+                maker_venue,
+                hedge_venue,
+                maker_side: fill.side,
+                hedge_side,
+                qty: outcome.filled_qty,
+                maker_px: maker_avg_px,
+                hedge_px: outcome.avg_px,
+                maker_fee_usd,
+                hedge_fee_usd,
+                gross_edge_bps: gross_bps,
+                net_edge_bps: net_bps,
+                fill_recv_to_hedge_send_ms: recv_to_send_ms,
+                fill_to_hedge_ack_ms: to_ack_ms,
+                fill_to_hedge_done_ms: to_done_ms,
+                hedge_ok: ok,
+                hedge_err: outcome.err,
+            });
+        }
     }
 
     fn select_hedge_venue(&self, sc: &SymbolConfig) -> VenueId {
