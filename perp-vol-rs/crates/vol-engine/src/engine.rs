@@ -1556,6 +1556,7 @@ impl VolEngine {
                 let h_open = (ac.cycle.hedge_entry_qty - ac.cycle.hedge_exit_qty).max(0.0);
                 let p_dust = Self::qty_step_for(&self.specs, ac.cycle.primary_venue, &ac.cycle.symbol);
                 let h_dust = Self::qty_step_for(&self.specs, ac.cycle.hedge_venue, &ac.cycle.symbol);
+                let rem_exit_hedge = Self::remaining_hedge_qty(&ac.cycle, true, p_dust);
                 if p_open < p_dust && h_open < h_dust {
                     ac.active_order = None;
                     ac.cycle.phase = CyclePhase::Settled;
@@ -1596,8 +1597,11 @@ impl VolEngine {
                             settled.wear_bps
                         ),
                     );
-                } else if h_open < h_dust && p_open >= p_dust && ac.cycle.phase != CyclePhase::Escaping {
-                    // Partial exit hedged, resume QuotingExit for remaining primary open qty
+                } else if rem_exit_hedge < h_dust
+                    && p_open >= p_dust
+                    && ac.cycle.phase != CyclePhase::Escaping
+                {
+                    // Exited primary portion is fully hedged while primary still has open qty -> resume QuotingExit!
                     ac.active_order = None;
                     ac.cycle.phase = CyclePhase::QuotingExit;
                     let _ = self.store.upsert_cycle(&ac.cycle);
@@ -2266,7 +2270,8 @@ impl VolEngine {
                         task_id, settled.cycle_id, settled.target_volume_usd, settled.net_pnl_usd
                     );
                     let _ = self.store.compute_and_write_venue_ledger();
-                } else if is_exit && p_open >= p_dust && h_open < dust {
+                } else if is_exit && p_open >= p_dust {
+                    // All exited primary qty is hedged (`rem_qty < dust`), resume QuotingExit for remaining primary qty!
                     ac.active_order = None;
                     ac.cycle.phase = CyclePhase::QuotingExit;
                     let _ = self.store.upsert_cycle(&ac.cycle);
@@ -4108,5 +4113,35 @@ mod tests {
         assert_eq!(tr.rolling_window_vol_usd, 0.0);
         // Historical PnL is STILL preserved in today_net_pnl_usd!
         assert!(tr.today_net_pnl_usd < -4.0);
+    }
+
+    #[tokio::test]
+    async fn partial_exit_hedge_resumes_quoting_exit_without_deadlock() {
+        let (mut engine, _handle, _sim_a, _sim_b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+        engine
+            .create_task_inner(base_sim_task("t-part", vec!["ETH"]), true)
+            .unwrap();
+        engine.reconcile_all().await;
+
+        // Reproduce arcus-rwa-0bp SPY partial exit rounding case:
+        // p_entry=0.3367, p_exit=0.32069 (p_open=0.01601 >= dust),
+        // h_entry=0.3367, h_exit=0.32070 (h_open=0.01600 >= dust, rem_qty=0 < dust)
+        let cfg = engine.tasks.get("t-part").unwrap().stored.config.clone();
+        let mut cyc = CycleRecord::new("vcyc_part_1".into(), &cfg, "ETH".into(), Side::Buy, 0.3367, 60, now_ms());
+        cyc.primary_entry_qty = 0.3367;
+        cyc.primary_exit_qty = 0.32069;
+        cyc.hedge_entry_qty = 0.3367;
+        cyc.hedge_exit_qty = 0.32070;
+        cyc.phase = CyclePhase::ChasingExitHedge;
+        engine.tasks.get_mut("t-part").unwrap().active_cycle =
+            Some(ActiveCycleState::new(cyc, None, now_ms()));
+
+        engine.drive_hedge_step("t-part", true).await;
+        let ac = engine.tasks.get("t-part").unwrap().active_cycle.as_ref().unwrap();
+        assert_eq!(
+            ac.cycle.phase,
+            CyclePhase::QuotingExit,
+            "partial exit with rem_qty < dust and p_open >= dust MUST resume QuotingExit!"
+        );
     }
 }
