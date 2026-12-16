@@ -803,6 +803,8 @@ pub struct AttributionSummary {
     pub arcus_volume_usd: f64,
     pub lighter_volume_usd: f64,
     #[serde(default)]
+    pub lighter_rh_volume_usd: f64,
+    #[serde(default)]
     pub popdex_volume_usd: f64,
     pub target_volume_usd: f64,
     pub total_volume_usd: f64,
@@ -822,6 +824,17 @@ pub struct AttributionSummary {
 }
 
 impl AttributionSummary {
+    pub fn venue_volume(&self, v: VenueId) -> f64 {
+        match v {
+            VenueId::Bulk => self.bulk_volume_usd,
+            VenueId::Arcus => self.arcus_volume_usd,
+            VenueId::Lighter => self.lighter_volume_usd,
+            VenueId::LighterRh => self.lighter_rh_volume_usd,
+            VenueId::PopDex => self.popdex_volume_usd,
+            _ => 0.0,
+        }
+    }
+
     pub fn from_cycles(cycles: &[CycleRecord]) -> Self {
         let mut s = Self::default();
         let mut markout_sum = 0.0;
@@ -830,14 +843,16 @@ impl AttributionSummary {
             match c.primary_venue {
                 VenueId::Bulk => s.bulk_volume_usd += c.primary_volume_usd,
                 VenueId::Arcus => s.arcus_volume_usd += c.primary_volume_usd,
-                VenueId::Lighter | VenueId::LighterRh => s.lighter_volume_usd += c.primary_volume_usd,
+                VenueId::Lighter => s.lighter_volume_usd += c.primary_volume_usd,
+                VenueId::LighterRh => s.lighter_rh_volume_usd += c.primary_volume_usd,
                 VenueId::PopDex => s.popdex_volume_usd += c.primary_volume_usd,
                 _ => {}
             }
             match c.hedge_venue {
                 VenueId::Bulk => s.bulk_volume_usd += c.hedge_volume_usd,
                 VenueId::Arcus => s.arcus_volume_usd += c.hedge_volume_usd,
-                VenueId::Lighter | VenueId::LighterRh => s.lighter_volume_usd += c.hedge_volume_usd,
+                VenueId::Lighter => s.lighter_volume_usd += c.hedge_volume_usd,
+                VenueId::LighterRh => s.lighter_rh_volume_usd += c.hedge_volume_usd,
                 VenueId::PopDex => s.popdex_volume_usd += c.hedge_volume_usd,
                 _ => {}
             }

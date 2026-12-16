@@ -531,10 +531,11 @@ impl VolStore {
         Ok(out)
     }
 
-    /// Helper to sum active target OI by venue from non-settled cycles.
-    pub fn summarize_open_oi(cycles: &[CycleRecord]) -> (f64, f64) {
+    /// Helper to sum active target OI by venue from non-settled cycles: (bulk, arcus, popdex).
+    pub fn summarize_open_oi(cycles: &[CycleRecord]) -> (f64, f64, f64) {
         let mut bulk_oi = 0.0;
         let mut arcus_oi = 0.0;
+        let mut popdex_oi = 0.0;
         for c in cycles {
             if c.phase == CyclePhase::Settled {
                 continue;
@@ -544,15 +545,17 @@ impl VolStore {
             match c.primary_venue {
                 VenueId::Bulk => bulk_oi += p_oi,
                 VenueId::Arcus => arcus_oi += p_oi,
+                VenueId::PopDex => popdex_oi += p_oi,
                 _ => {}
             }
             match c.hedge_venue {
                 VenueId::Bulk => bulk_oi += h_oi,
                 VenueId::Arcus => arcus_oi += h_oi,
+                VenueId::PopDex => popdex_oi += h_oi,
                 _ => {}
             }
         }
-        (bulk_oi, arcus_oi)
+        (bulk_oi, arcus_oi, popdex_oi)
     }
 }
 

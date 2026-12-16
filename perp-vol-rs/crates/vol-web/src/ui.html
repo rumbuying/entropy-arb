@@ -313,11 +313,11 @@
   <section class="grid-4">
     <div class="card">
       <div class="card-title">
-        <span>今日有效目标刷量</span>
+        <span>今日有效目标刷量 (CST)</span>
         <span id="kpiVolPct" class="card-meta">0%</span>
       </div>
       <div id="kpiTodayVol" class="big">$0</div>
-      <div id="kpiVenueSplit" class="subline"><span>Bulk <b>$0</b></span><span>Arcus <b>$0</b></span></div>
+      <div id="kpiVenueSplit" class="subline"><span>PopDEX <b>$0</b></span><span>Bulk <b>$0</b></span><span>Arcus <b>$0</b></span></div>
       <div class="bar-wrap"><div id="barVol" class="bar-fill" style="width:0%"></div></div>
     </div>
 
@@ -327,7 +327,7 @@
         <span id="kpiActiveCount" class="card-meta">0 轮持仓</span>
       </div>
       <div id="kpiActiveOi" class="big">$0</div>
-      <div id="kpiOiSplit" class="subline"><span>Bulk OI <b>$0</b></span><span>Arcus OI <b>$0</b></span></div>
+      <div id="kpiOiSplit" class="subline"><span>PopDEX <b>$0</b></span><span>Bulk <b>$0</b></span><span>Arcus <b>$0</b></span></div>
       <div class="bar-wrap"><div id="barOi" class="bar-fill" style="width:0%"></div></div>
     </div>
 
@@ -421,7 +421,7 @@
   <section class="grid-2">
     <div class="card">
       <div class="card-title">
-        <span>三轨刷量任务（双所互刷 + Bulk 0bp + Arcus 美股/指数 0bp）</span>
+        <span>多轨刷量任务（PopDEX + Bulk + Arcus 0bp）</span>
         <span id="taskCount" class="card-meta">0 个任务</span>
       </div>
       <div class="scroll">
@@ -444,20 +444,22 @@
 
     <div class="card">
       <div class="card-title">
-        <span>成本归因 & 共享账号资源</span>
+        <span>各交易所实刷量 & 共享账号资源</span>
         <span id="tsBadge" class="card-meta">--</span>
       </div>
       <div id="attrGrid" class="attr-grid"></div>
       <div id="wearChart" class="chart-wrap"></div>
-      <div class="scroll" style="max-height:200px;">
+      <div class="scroll" style="max-height:230px;">
         <table>
           <thead>
             <tr>
               <th>交易所</th>
               <th>WS</th>
+              <th class="num">今日实刷(CST)</th>
+              <th class="num">累计实刷</th>
               <th class="num">账户权益</th>
               <th class="num">可用保证金</th>
-              <th class="num">限频占用</th>
+              <th class="num">限频</th>
             </tr>
           </thead>
           <tbody id="venuesBody"></tbody>
@@ -546,15 +548,20 @@
     </div>
     <div class="form-grid">
       <label>候选币种 (逗号分隔)<input id="eSymbols" /></label>
-      <label>单轮名义金额 USD<input id="eNotional" type="number" /></label>
-      <label>每日目标刷量 USD<input id="eDailyVol" type="number" /></label>
+      <label>单轮名义金额 USD<input id="eNotional" type="number" oninput="updateEditEstimate()" /></label>
+      <label>每日目标刷量 USD<input id="eDailyVol" type="number" oninput="updateEditEstimate()" /></label>
       <label>日磨损硬顶 USD<input id="eBurnCap" type="number" /></label>
       <label>磨损预警 (bps)<input id="eWearWarn" type="number" step="0.1" /></label>
       <label>磨损熔断 (bps)<input id="eWearHalt" type="number" step="0.1" /></label>
-      <label>持仓最小 (秒)<input id="eHoldMin" type="number" /></label>
-      <label>持仓最大 (秒)<input id="eHoldMax" type="number" /></label>
+      <label>持仓最小 (秒)<input id="eHoldMin" type="number" oninput="updateEditEstimate()" /></label>
+      <label>持仓最大 (秒)<input id="eHoldMax" type="number" oninput="updateEditEstimate()" /></label>
+      <label>冷却最小 (秒)<input id="eCdMin" type="number" oninput="updateEditEstimate()" /></label>
+      <label>冷却最大 (秒)<input id="eCdMax" type="number" oninput="updateEditEstimate()" /></label>
+      <label>追单超时 (ms)<input id="eChaseMs" type="number" /></label>
+      <label>追单避让 (bp)<input id="eChaseAdv" type="number" step="0.1" /></label>
       <label>最大不利基差 (bp)<input id="eMaxBasis" type="number" step="0.1" /></label>
     </div>
+    <div id="editEstimate" class="preview-box muted" style="margin:8px 0 12px;"></div>
     <div style="display:flex;gap:8px;justify-content:flex-end;">
       <button class="btn" onclick="closeEdit()">取消</button>
       <button class="btn primary" onclick="saveEdit()">保存立即生效</button>
@@ -689,12 +696,29 @@ async function submitCreateTask() {
   refresh();
 }
 
+function updateEditEstimate() {
+  const el = document.getElementById('editEstimate');
+  if (!el || !editingTaskId || !latestTasksMap[editingTaskId]) return;
+  const c = latestTasksMap[editingTaskId].config;
+  const ntl = Math.max(0, Number(document.getElementById('eNotional').value) || 0);
+  const hMin = Math.max(10, Number(document.getElementById('eHoldMin').value) || 60);
+  const hMax = Math.max(hMin, Number(document.getElementById('eHoldMax').value) || hMin);
+  const cMin = Math.max(5, Number(document.getElementById('eCdMin').value) || 15);
+  const cMax = Math.max(cMin, Number(document.getElementById('eCdMax').value) || cMin);
+  const avgSec = 0.5 * (hMin + hMax) + 0.5 * (cMin + cMax) + 30;
+  const cycPerHr = 3600 / avgSec;
+  const hrsPerDay = c.asset_class === 'us_equity' ? 6.3 : 24;
+  const mult = c.count_hedge_as_target ? 4 : 2;
+  const maxDaily = ntl * mult * cycPerHr * hrsPerDay;
+  el.innerHTML = `提速预估：单轮有效刷量约 <b class="mono">${fmtUsd(ntl * mult, 0)}</b> · 约 <b class="mono">${cycPerHr.toFixed(1)} 轮/时</b> · 理论上限 <b class="mono pos">${fmtUsd(maxDaily, 0)}/天</b>（实盘含避让约 <b class="mono">${fmtUsd(maxDaily * 0.55, 0)} ~ ${fmtUsd(maxDaily * 0.8, 0)}/天</b>）`;
+}
+
 function openEdit(id) {
   const t = latestTasksMap[id];
   if (!t) return;
   editingTaskId = id;
   const c = t.config;
-  document.getElementById('editTitle').textContent = `调整参数 · ${c.name} (${c.id})`;
+  document.getElementById('editTitle').textContent = `调整参数 / 提速 · ${c.name} (${c.id})`;
   document.getElementById('eSymbols').value = (c.symbols || []).join(',');
   document.getElementById('eNotional').value = c.notional_per_cycle_usd;
   document.getElementById('eDailyVol').value = c.daily_target_volume_usd;
@@ -703,7 +727,12 @@ function openEdit(id) {
   document.getElementById('eWearHalt').value = c.rolling_wear_halt_bps;
   document.getElementById('eHoldMin').value = c.hold_min_secs;
   document.getElementById('eHoldMax').value = c.hold_max_secs;
+  document.getElementById('eCdMin').value = c.cooldown_min_secs;
+  document.getElementById('eCdMax').value = c.cooldown_max_secs;
+  document.getElementById('eChaseMs').value = c.chase_timeout_ms;
+  document.getElementById('eChaseAdv').value = c.chase_adverse_bps;
   document.getElementById('eMaxBasis').value = c.max_entry_adverse_basis_bps;
+  updateEditEstimate();
   document.getElementById('editModal').style.display = 'flex';
 }
 function closeEdit() { document.getElementById('editModal').style.display = 'none'; editingTaskId = null; }
@@ -719,6 +748,10 @@ async function saveEdit() {
   cfg.rolling_wear_halt_bps = Number(document.getElementById('eWearHalt').value);
   cfg.hold_min_secs = Number(document.getElementById('eHoldMin').value);
   cfg.hold_max_secs = Number(document.getElementById('eHoldMax').value);
+  cfg.cooldown_min_secs = Number(document.getElementById('eCdMin').value);
+  cfg.cooldown_max_secs = Number(document.getElementById('eCdMax').value);
+  cfg.chase_timeout_ms = Number(document.getElementById('eChaseMs').value);
+  cfg.chase_adverse_bps = Number(document.getElementById('eChaseAdv').value);
   cfg.max_entry_adverse_basis_bps = Number(document.getElementById('eMaxBasis').value);
   const resp = await fetch(`./api/tasks/${editingTaskId}/update`, {
     method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(cfg)
@@ -803,14 +836,14 @@ async function refresh() {
 
     document.getElementById('kpiTodayVol').textContent = fmtUsd(ts.target_volume_usd, 0);
     document.getElementById('kpiVolPct').textContent = `${volPct.toFixed(1)}% / ${fmtUsd(totalTargetDaily, 0)}`;
-    document.getElementById('kpiVenueSplit').innerHTML = `<span>Bulk <b>${fmtUsd(ts.bulk_volume_usd,0)}</b></span><span>Arcus <b>${fmtUsd(ts.arcus_volume_usd,0)}</b></span>`;
+    document.getElementById('kpiVenueSplit').innerHTML = `<span>PopDEX <b class="pos">${fmtUsd(ts.popdex_volume_usd,0)}</b></span><span>Bulk <b>${fmtUsd(ts.bulk_volume_usd,0)}</b></span><span>Arcus <b>${fmtUsd(ts.arcus_volume_usd,0)}</b></span>`;
     document.getElementById('barVol').style.width = volPct.toFixed(1) + '%';
 
-    const totOi = (st.active_bulk_oi_usd || 0) + (st.active_arcus_oi_usd || 0);
+    const totOi = (st.active_popdex_oi_usd || 0) + (st.active_bulk_oi_usd || 0) + (st.active_arcus_oi_usd || 0);
     const activeCycles = tasks.filter(t => t.active_cycle).length;
     document.getElementById('kpiActiveOi').textContent = fmtUsd(totOi, 0);
     document.getElementById('kpiActiveCount').textContent = `${activeCycles} 轮活跃`;
-    document.getElementById('kpiOiSplit').innerHTML = `<span>Bulk OI <b>${fmtUsd(st.active_bulk_oi_usd,0)}</b></span><span>Arcus OI <b>${fmtUsd(st.active_arcus_oi_usd,0)}</b></span>`;
+    document.getElementById('kpiOiSplit').innerHTML = `<span>PopDEX <b>${fmtUsd(st.active_popdex_oi_usd,0)}</b></span><span>Bulk <b>${fmtUsd(st.active_bulk_oi_usd,0)}</b></span><span>Arcus <b>${fmtUsd(st.active_arcus_oi_usd,0)}</b></span>`;
     document.getElementById('barOi').style.width = Math.min(100, totOi / 3000 * 100).toFixed(1) + '%';
 
     const wear = ts.wear_bps || 0;
@@ -868,7 +901,7 @@ async function refresh() {
         <td>
           <div class="act-row">
             ${t.status !== 'RUNNING' ? `<button class="btn sm ok" onclick="taskAct('${t.config.id}','start')">启动</button>` : `<button class="btn sm" onclick="taskAct('${t.config.id}','pause')">暂停</button>`}
-            <button class="btn sm" onclick="openEdit('${t.config.id}')">调参</button>
+            <button class="btn sm primary" onclick="openEdit('${t.config.id}')">调参/提速</button>
             <button class="btn sm danger" onclick="taskAct('${t.config.id}','stop',{flatten:true,reason:'ui_flatten'})">平仓</button>
           </div>
         </td>
@@ -879,6 +912,8 @@ async function refresh() {
       <tr>
         <td><b>${v.venue}</b></td>
         <td><span class="pill ${v.stream_healthy?'on':'bad'}"><span class="dot"></span>${v.stream_healthy?'在线':'断开'}</span></td>
+        <td class="num pos"><b>${fmtUsd(v.today_volume_usd || 0, 0)}</b></td>
+        <td class="num">${fmtUsd(v.all_time_volume_usd || 0, 0)}</td>
         <td class="num">${fmtUsd(v.equity_usd, 2)}</td>
         <td class="num ${v.free_margin_ratio<0.30?'neg':'pos'}">${(v.free_margin_ratio*100).toFixed(1)}%</td>
         <td class="num">${v.pacer.used_in_window}/${v.pacer.max_per_window}</td>

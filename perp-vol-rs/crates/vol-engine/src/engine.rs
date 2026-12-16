@@ -159,6 +159,10 @@ pub struct VenueHealthView {
     pub free_margin_ratio: f64,
     pub open_positions_count: usize,
     pub pacer: PacerStats,
+    #[serde(default)]
+    pub today_volume_usd: f64,
+    #[serde(default)]
+    pub all_time_volume_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +174,8 @@ pub struct EngineStatusSnapshot {
     pub usdg_fx_bps: f64,
     pub active_bulk_oi_usd: f64,
     pub active_arcus_oi_usd: f64,
+    #[serde(default)]
+    pub active_popdex_oi_usd: f64,
     pub today_summary: AttributionSummary,
     pub all_time_summary: AttributionSummary,
     pub global_daily_burn_cap_usd: f64,
@@ -274,6 +280,7 @@ impl VolEngine {
             usdg_fx_bps: 0.0,
             active_bulk_oi_usd: 0.0,
             active_arcus_oi_usd: 0.0,
+            active_popdex_oi_usd: 0.0,
             today_summary: AttributionSummary::default(),
             all_time_summary: AttributionSummary::default(),
             global_daily_burn_cap_usd: risk.max_global_daily_burn_usd,
@@ -681,7 +688,7 @@ impl VolEngine {
             self.last_wear_snap_ms = now;
             self.refresh_task_stats();
             let (today_sum, _) = self.compute_summaries();
-            let (bulk_oi, arcus_oi) = self.compute_active_oi();
+            let (bulk_oi, arcus_oi, _) = self.compute_active_oi();
             let _ = self.store.record_wear_snapshot(&WearSnapshot {
                 ts_ms: now,
                 bulk_volume_usd: today_sum.bulk_volume_usd,
@@ -3213,15 +3220,21 @@ impl VolEngine {
         }
     }
 
+    /// Midnight of the current CST (UTC+8) day in epoch milliseconds, matching arb & ledger dashboards.
+    fn cst_today_start_ms() -> i64 {
+        let cst_offset_ms: i64 = 8 * 3_600 * 1_000;
+        let now_cst = Utc::now() + chrono::Duration::hours(8);
+        let midnight_cst_as_utc = now_cst
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        midnight_cst_as_utc - cst_offset_ms
+    }
+
     fn refresh_task_stats(&mut self) {
-        let today_start_ms = {
-            let now = Utc::now();
-            now.date_naive()
-                .and_hms_opt(0, 0, 0)
-                .unwrap()
-                .and_utc()
-                .timestamp_millis()
-        };
+        let today_start_ms = Self::cst_today_start_ms();
         let task_ids: Vec<String> = self.tasks.keys().cloned().collect();
         for tid in task_ids {
             let recent = self
@@ -3277,12 +3290,7 @@ impl VolEngine {
     }
 
     fn compute_summaries(&self) -> (AttributionSummary, AttributionSummary) {
-        let today_start_ms = Utc::now()
-            .date_naive()
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_millis();
+        let today_start_ms = Self::cst_today_start_ms();
         let all = self
             .store
             .load_recent_cycles(None, None, 3000)
@@ -3298,7 +3306,7 @@ impl VolEngine {
         )
     }
 
-    fn compute_active_oi(&self) -> (f64, f64) {
+    fn compute_active_oi(&self) -> (f64, f64, f64) {
         let active: Vec<CycleRecord> = self
             .tasks
             .values()
@@ -3328,7 +3336,8 @@ impl VolEngine {
     fn publish_snapshot(&self) {
         let now = now_ms();
         let (today_summary, all_time_summary) = self.compute_summaries();
-        let (active_bulk_oi_usd, active_arcus_oi_usd) = self.compute_active_oi();
+        let (active_bulk_oi_usd, active_arcus_oi_usd, active_popdex_oi_usd) =
+            self.compute_active_oi();
 
         let mut venues_view = Vec::new();
         for (vid, v) in &self.venues {
@@ -3342,9 +3351,18 @@ impl VolEngine {
                 free_margin_ratio: acc.map(|a| a.free_margin_ratio()).unwrap_or(0.0),
                 open_positions_count: acc.map(|a| a.positions.len()).unwrap_or(0),
                 pacer: v.pacer_stats(),
+                today_volume_usd: today_summary.venue_volume(*vid),
+                all_time_volume_usd: all_time_summary.venue_volume(*vid),
             });
         }
-        venues_view.sort_by_key(|v| v.venue.as_str());
+        venues_view.sort_by_key(|v| match v.venue {
+            VenueId::PopDex => 0,
+            VenueId::Bulk => 1,
+            VenueId::Arcus => 2,
+            VenueId::Lighter => 3,
+            VenueId::LighterRh => 4,
+            _ => 5,
+        });
 
         let mut tasks_view: Vec<TaskView> = self
             .tasks
@@ -3401,6 +3419,7 @@ impl VolEngine {
         snap.usdg_fx_bps = fx_bps;
         snap.active_bulk_oi_usd = active_bulk_oi_usd;
         snap.active_arcus_oi_usd = active_arcus_oi_usd;
+        snap.active_popdex_oi_usd = active_popdex_oi_usd;
         snap.today_summary = today_summary;
         snap.all_time_summary = all_time_summary;
         snap.global_daily_burn_cap_usd = self.risk.max_global_daily_burn_usd;
