@@ -740,6 +740,97 @@ def read_carry_state() -> dict:
         return {"enabled": False, "active_positions": [], "top_candidates": []}
 
 
+def compute_pnl_breakdown(equity: dict, daily: dict, carry: dict) -> dict:
+    """Decompose total MTM equity delta into realized/accrued core PnL vs open unrealized basis MTM."""
+    active_positions = carry.get("active_positions") or []
+    open_basis_usd = 0.0
+    open_entry_fees_usd = 0.0
+    open_rt_fees_usd = 0.0
+    open_accrued_funding_usd = 0.0
+    open_notional_usd = 0.0
+
+    for p in active_positions:
+        ntl = float(p.get("notional_usd") or 0.0)
+        ent_b = float(p.get("entry_basis_bps") or 0.0)
+        ex_b = float(p.get("last_exit_basis_bps") or 0.0)
+        rt_fee_bps = float(p.get("roundtrip_fee_bps") or 0.0)
+        fund = float(p.get("est_cum_funding_usd") or 0.0)
+
+        rt_b_bps = ent_b + ex_b
+        rt_b_usd = ntl * rt_b_bps / 1e4
+        ent_fee = ntl * (rt_fee_bps * 0.5) / 1e4
+        rt_fee = ntl * rt_fee_bps / 1e4
+        net_after_entry = fund - ent_fee
+        close_now_net = fund - rt_fee + rt_b_usd
+
+        # Annotate each open position for per-row dashboard display
+        p["open_basis_mtm_bps"] = round(rt_b_bps, 2)
+        p["open_basis_mtm_usd"] = round(rt_b_usd, 4)
+        p["entry_fee_usd"] = round(ent_fee, 4)
+        p["exit_fee_usd"] = round(rt_fee - ent_fee, 4)
+        p["carry_net_after_entry_fee_usd"] = round(net_after_entry, 4)
+        p["close_now_net_usd"] = round(close_now_net, 4)
+
+        open_notional_usd += ntl
+        open_basis_usd += rt_b_usd
+        open_entry_fees_usd += ent_fee
+        open_rt_fees_usd += rt_fee
+        open_accrued_funding_usd += fund
+
+    # Closed trade attribution from trades.jsonl (informational split)
+    closed_carry_count = 0
+    closed_carry_basis_fee_usd = 0.0
+    mode_b_count = 0
+    mode_b_net_usd = 0.0
+    for t in read_jsonl(LOGS_DIR / "trades.jsonl"):
+        if not t.get("hedge_ok"):
+            continue
+        ntl = float(t.get("qty") or 0.0) * float(t.get("maker_px") or 0.0)
+        nbp = t.get("net_edge_bps")
+        if nbp is None or ntl <= 0:
+            continue
+        tag = str(t.get("hedge_err") or "")
+        if tag.startswith("CARRY_CLOSE"):
+            closed_carry_count += 1
+            closed_carry_basis_fee_usd += ntl * float(nbp) / 1e4
+        elif not tag.startswith("CARRY_OPEN"):
+            mode_b_count += 1
+            mode_b_net_usd += ntl * float(nbp) / 1e4
+
+    run_total_pnl = float(equity.get("delta_usd") or 0.0)
+    daily_total_pnl = float(daily.get("pnl_usd") or 0.0)
+    open_carry_net_after_entry = open_accrued_funding_usd - open_entry_fees_usd
+    open_exit_fees_usd = open_rt_fees_usd - open_entry_fees_usd
+    open_if_close_now_net = open_accrued_funding_usd - open_rt_fees_usd + open_basis_usd
+
+    # Exact accounting identity:
+    # run_total_pnl = historical_closed_net + open_carry_net_after_entry + open_basis_usd
+    # (note: minor mark-vs-BBO residual is absorbed in historical_closed_net / run_realized_ex_basis)
+    run_realized_ex_basis = run_total_pnl - open_basis_usd
+    historical_closed_net = run_realized_ex_basis - open_carry_net_after_entry
+    open_basis_bps = (open_basis_usd / open_notional_usd * 1e4) if open_notional_usd > 1e-6 else 0.0
+
+    return {
+        "run_total_pnl_usd": round(run_total_pnl, 4),
+        "daily_total_pnl_usd": round(daily_total_pnl, 4),
+        "open_positions_count": len(active_positions),
+        "open_notional_usd": round(open_notional_usd, 2),
+        "open_accrued_funding_usd": round(open_accrued_funding_usd, 4),
+        "open_entry_fees_usd": round(open_entry_fees_usd, 4),
+        "open_exit_fees_usd": round(open_exit_fees_usd, 4),
+        "open_carry_net_after_entry_fee_usd": round(open_carry_net_after_entry, 4),
+        "open_unrealized_basis_usd": round(open_basis_usd, 4),
+        "open_unrealized_basis_bps": round(open_basis_bps, 2),
+        "open_if_close_now_net_usd": round(open_if_close_now_net, 4),
+        "run_realized_ex_basis_usd": round(run_realized_ex_basis, 4),
+        "historical_closed_net_usd": round(historical_closed_net, 4),
+        "closed_carry_count": closed_carry_count,
+        "closed_carry_basis_fee_usd": round(closed_carry_basis_fee_usd, 4),
+        "mode_b_count": mode_b_count,
+        "mode_b_net_usd": round(mode_b_net_usd, 4),
+    }
+
+
 def build_state() -> dict:
     svc = read_systemd_status()
     health = read_health()
@@ -748,7 +839,11 @@ def build_state() -> dict:
     trades, markouts, sym_stats = parse_trades_and_markouts()
     cfg = read_config()
     logs_tail, live_pos = read_log_tail_and_positions(45)
-    carry = read_carry_state()
+    # Shallow-copy carry & its active_positions so per-position annotations don't mutate cache
+    carry_raw = read_carry_state()
+    carry = dict(carry_raw)
+    carry["active_positions"] = [dict(p) for p in (carry_raw.get("active_positions") or [])]
+    pnl_breakdown = compute_pnl_breakdown(equity, daily, carry)
 
     # Merge config symbols with live positions & stats
     eq_sess = us_equity_session()
@@ -788,6 +883,7 @@ def build_state() -> dict:
         "maker_cfg": cfg.get("maker", {}),
         "carry_cfg": cfg.get("carry", {}),
         "carry": carry,
+        "pnl_breakdown": pnl_breakdown,
         "equity": equity,
         "daily": daily,
         "trades": trades,

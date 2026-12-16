@@ -129,14 +129,14 @@
   }
   .btn:hover { color: var(--text); border-color: var(--border-strong); background: var(--panel-soft); }
 
-  main { max-width: 1260px; margin: 0 auto; padding: 22px 24px 48px; }
+  main { max-width: 1320px; margin: 0 auto; padding: 22px 24px 48px; }
 
   .grid-4 {
     display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px;
     margin-bottom: 16px;
   }
   .grid-2 {
-    display: grid; grid-template-columns: 1.68fr 1fr; gap: 16px;
+    display: grid; grid-template-columns: minmax(0, 1.68fr) minmax(0, 1fr); gap: 16px;
     margin-bottom: 16px;
   }
   .card {
@@ -145,6 +145,7 @@
     border-radius: var(--radius);
     padding: 18px 20px;
     box-shadow: var(--shadow);
+    min-width: 0;
   }
   .card-title {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -271,10 +272,20 @@
   }
   .ckpi {
     background: var(--panel-soft); border: 1px solid var(--border);
-    border-radius: 9px; padding: 10px 12px;
+    border-radius: 9px; padding: 10px 12px; min-width: 0;
   }
   .ckpi .lbl { font-size: 11px; color: var(--muted); margin-bottom: 3px; }
   .ckpi .val { font-family: var(--mono); font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .ckpi .sub { font-family: var(--mono); font-size: 11px; color: var(--dim); margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .pnl-split-grid {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px;
+  }
+  @media (max-width: 1020px) {
+    .pnl-split-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 640px) {
+    .pnl-split-grid { grid-template-columns: 1fr; }
+  }
   .sub-hd {
     font-size: 11.5px; font-weight: 500; color: var(--muted);
     margin: 14px 0 6px; display: flex; justify-content: space-between; align-items: center;
@@ -312,7 +323,7 @@
   <div class="grid-4">
     <div class="card">
       <div class="card-title">
-        <span>四所总资金</span>
+        <span>五所总资金</span>
         <span class="card-meta" id="eq-samples">0 次采样</span>
       </div>
       <div class="big" id="total-eq">--</div>
@@ -335,7 +346,11 @@
       <div class="big" id="daily-pnl-usd">--</div>
       <div class="subline">
         <span>日初 <b id="daily-open-eq">--</b></span>
-        <span>本轮 <b id="pnl-usd">--</b></span>
+        <span>本轮账面 <b id="pnl-usd">--</b></span>
+      </div>
+      <div class="subline">
+        <span>在仓净息 <b id="kpi-carry-net">--</b></span>
+        <span>未平浮亏 <b id="kpi-open-basis">--</b></span>
       </div>
       <div class="subline">
         <span>今日成交 <b id="daily-vol-usd">$0</b></span>
@@ -378,7 +393,7 @@
     <div class="card">
       <div class="card-title">
         <span style="display:inline-flex;align-items:center;gap:10px">
-          <span>四所合并权益走势 (USD)</span>
+          <span>五所合并权益走势 (USD)</span>
           <span class="seg">
             <button id="chart-tab-daily" class="active" type="button">今日全天</button>
             <button id="chart-tab-run" type="button">本轮运行</button>
@@ -407,6 +422,36 @@
     </div>
   </div>
 
+  <!-- Row 2.2: Realized Strategy Yield vs Open Unrealized Basis MTM -->
+  <div class="card section" id="pnl-split-section">
+    <div class="card-title">
+      <span>策略收益拆解 · 实际净收益 vs 未平仓跨所基差浮盈亏（验证策略有效性）</span>
+      <span class="card-meta" id="pb-formula">本轮总账面 = 历史已平 + 在仓扣费净息 + 未平基差浮亏</span>
+    </div>
+    <div class="pnl-split-grid">
+      <div class="ckpi">
+        <div class="lbl">① 当前在仓 · 资金费净收益（扣开仓费）</div>
+        <div class="val" id="pb-carry-net">--</div>
+        <div class="sub" id="pb-carry-net-sub">累计息 -- · 已付开仓费 --</div>
+      </div>
+      <div class="ckpi">
+        <div class="lbl">② 未平仓 · 跨所基差浮盈亏（实时 MTM）</div>
+        <div class="val" id="pb-open-basis">--</div>
+        <div class="sub" id="pb-open-basis-sub">非实亏 · 行情企稳后会均值回归</div>
+      </div>
+      <div class="ckpi">
+        <div class="lbl">③ 历史已平仓 · 实际净损益（含旧误杀/美股）</div>
+        <div class="val" id="pb-hist-closed">--</div>
+        <div class="sub" id="pb-hist-closed-sub">剔除在仓浮亏后本轮实际 --</div>
+      </div>
+      <div class="ckpi">
+        <div class="lbl">④ 当前在仓 · 若立刻全平预估净盈亏</div>
+        <div class="val" id="pb-close-now">--</div>
+        <div class="sub" id="pb-close-now-sub">含待付平仓费 -- · 建议继续吃息</div>
+      </div>
+    </div>
+  </div>
+
   <!-- Row 2.5: Mode A 24/7 Funding-Rate + Basis Carry Portfolio -->
   <div class="card section" id="carry-section">
     <div class="card-title">
@@ -425,24 +470,24 @@
         <thead>
           <tr>
             <th>标的</th>
-            <th>配对方向（做空收息 → 做多付/收）</th>
+            <th>配对方向（做空收息 → 做多）</th>
             <th class="r">单边名义</th>
-            <th class="r">实时 APR</th>
-            <th class="r">24h / 72h APR</th>
-            <th class="r">入场基差</th>
-            <th class="r">空腿涨幅 / 距强平</th>
-            <th class="r">持仓时长</th>
-            <th class="r">预计日收</th>
-            <th class="r">预估累计</th>
+            <th class="r">实时 / 24h APR</th>
+            <th class="r">入场 / 平仓基差</th>
+            <th class="r">未平基差浮盈</th>
+            <th class="r">累计息 (扣开仓费)</th>
+            <th class="r">若现平净盈</th>
+            <th class="r">空腿涨幅 / 强平</th>
+            <th class="r">持仓 / 日收</th>
           </tr>
         </thead>
         <tbody id="carry-pos-tbody">
-          <tr><td colspan="10" style="text-align:center;color:var(--muted);padding:14px;font-family:var(--sans)">等待首轮 4 所费率扫描建仓…</td></tr>
+          <tr><td colspan="10" style="text-align:center;color:var(--muted);padding:14px;font-family:var(--sans)">等待首轮 5 所费率扫描建仓…</td></tr>
         </tbody>
       </table>
     </div>
     <div class="sub-hd">
-      <span>实时 4 所费率机会扫描榜（Top 8）</span>
+      <span>实时 5 所费率机会扫描榜（Top 8）</span>
       <span class="mono" id="carry-rules">门槛: 实时≥20% · 历史≥15% · 回本≤48h</span>
     </div>
     <div class="table-wrap">
@@ -679,6 +724,7 @@
       const risk = d.risk_cfg || {};
       const mkr = d.maker_cfg || {};
       const carry = d.carry || {};
+      const pb = d.pnl_breakdown || {};
       const ccfg = d.carry_cfg || {};
 
       const pill = $("svc-pill");
@@ -716,6 +762,40 @@
       const runEl = $("pnl-usd");
       runEl.textContent = fmtUsd(deltaUsd, true);
       runEl.className = clsSign(deltaUsd);
+
+      const pbCarryNet = Number(pb.open_carry_net_after_entry_fee_usd || 0);
+      const pbOpenBasis = Number(pb.open_unrealized_basis_usd || 0);
+      const pbAccFund = Number(pb.open_accrued_funding_usd || 0);
+      const pbEntFee = Number(pb.open_entry_fees_usd || 0);
+      const pbExitFee = Number(pb.open_exit_fees_usd || 0);
+      const pbHistClosed = Number(pb.historical_closed_net_usd || 0);
+      const pbRunExBasis = Number(pb.run_realized_ex_basis_usd || 0);
+      const pbCloseNow = Number(pb.open_if_close_now_net_usd || 0);
+
+      const kcn = $("kpi-carry-net");
+      kcn.textContent = fmtUsd(pbCarryNet, true);
+      kcn.className = clsSign(pbCarryNet);
+      const kob = $("kpi-open-basis");
+      kob.textContent = fmtUsd(pbOpenBasis, true);
+      kob.className = clsSign(pbOpenBasis);
+
+      $("pb-carry-net").textContent = `${pbCarryNet >= 0 ? "+" : "-"}$${Math.abs(pbCarryNet).toFixed(3)}`;
+      $("pb-carry-net").className = "val " + clsSign(pbCarryNet);
+      $("pb-carry-net-sub").textContent = `累计资金费 +$${pbAccFund.toFixed(3)} · 已付开仓费 -$${pbEntFee.toFixed(2)}`;
+
+      $("pb-open-basis").textContent = fmtUsd(pbOpenBasis, true);
+      $("pb-open-basis").className = "val " + clsSign(pbOpenBasis);
+      $("pb-open-basis-sub").textContent = `${pb.open_positions_count || 0} 仓合计 ${fmtBps(pb.open_unrealized_basis_bps)} · 非实亏`;
+
+      $("pb-hist-closed").textContent = fmtUsd(pbHistClosed, true);
+      $("pb-hist-closed").className = "val " + clsSign(pbHistClosed);
+      $("pb-hist-closed-sub").textContent = `已平 Carry ${pb.closed_carry_count || 0}笔 / 美股 ${pb.mode_b_count || 0}笔 · 剔除浮亏本轮 ${fmtUsd(pbRunExBasis, true)}`;
+
+      $("pb-close-now").textContent = fmtUsd(pbCloseNow, true);
+      $("pb-close-now").className = "val " + clsSign(pbCloseNow);
+      $("pb-close-now-sub").textContent = `含待付平仓费 -$${pbExitFee.toFixed(2)} · 拿住继续吃息`;
+
+      $("pb-formula").textContent = `本轮总账面 ${fmtUsd(deltaUsd, true)} = 历史已平 ${fmtUsd(pbHistClosed, true)} + 在仓净息 ${fmtUsd(pbCarryNet, true)} + 未平基差 ${fmtUsd(pbOpenBasis, true)}`;
 
       const lossLimit = risk.daily_loss_limit_usd || 20;
       $("loss-limit").textContent = `-$${lossLimit}`;
@@ -811,17 +891,22 @@
           const smv = Number(p.short_move_pct || 0);
           const liqStr = p.min_liq_dist_pct != null ? `+${Number(p.min_liq_dist_pct).toFixed(0)}%` : "安全";
           const liqCls = (p.min_liq_dist_pct != null && p.min_liq_dist_pct < 80) || smv >= 25 ? "neg" : "pos";
+          const bUsd = Number(p.open_basis_mtm_usd || 0);
+          const bBps = Number(p.open_basis_mtm_bps || 0);
+          const fund = Number(p.est_cum_funding_usd || 0);
+          const netCar = Number(p.carry_net_after_entry_fee_usd || 0);
+          const clsNow = Number(p.close_now_net_usd || 0);
           return `<tr>
             <td><b>${esc(p.symbol)}</b></td>
-            <td><span class="neg">SHORT</span> ${esc(p.short_venue)} → <span class="pos">LONG</span> ${esc(p.long_venue)}</td>
-            <td class="r">$${Number(p.notional_usd || 0).toFixed(1)}</td>
-            <td class="r ${clsSign(p.last_live_apr_pct)}">${p.last_live_apr_pct >= 0 ? "+" : ""}${Number(p.last_live_apr_pct || 0).toFixed(1)}%</td>
-            <td class="r">${Number(p.last_hist24_apr_pct || 0).toFixed(1)}% / ${Number(p.last_hist72_apr_pct || 0).toFixed(1)}%</td>
-            <td class="r ${clsSign(p.entry_basis_bps)}">${fmtBps(p.entry_basis_bps)}</td>
+            <td><span class="neg">S</span> ${esc(p.short_venue)} → <span class="pos">L</span> ${esc(p.long_venue)}</td>
+            <td class="r">$${Number(p.notional_usd || 0).toFixed(0)}</td>
+            <td class="r"><span class="${clsSign(p.last_live_apr_pct)}">${p.last_live_apr_pct >= 0 ? "+" : ""}${Number(p.last_live_apr_pct || 0).toFixed(1)}%</span> / ${Number(p.last_hist24_apr_pct || 0).toFixed(0)}%</td>
+            <td class="r">${fmtBps(p.entry_basis_bps)} / <span class="${clsSign(p.last_exit_basis_bps)}">${fmtBps(p.last_exit_basis_bps)}</span></td>
+            <td class="r ${clsSign(bUsd)}"><b>${fmtUsd(bUsd, true)}</b> <span class="neu">(${bBps >= 0 ? "+" : ""}${bBps.toFixed(1)}bp)</span></td>
+            <td class="r"><span class="${clsSign(fund)}">${fund >= 0 ? "+" : "-"}$${Math.abs(fund).toFixed(3)}</span> <span class="${clsSign(netCar)}">(净${netCar >= 0 ? "+" : "-"}$${Math.abs(netCar).toFixed(2)})</span></td>
+            <td class="r ${clsSign(clsNow)}">${fmtUsd(clsNow, true)}</td>
             <td class="r"><span class="${smv >= 25 ? "neg" : "neu"}">${smv >= 0 ? "+" : ""}${smv.toFixed(1)}%</span> / <span class="${liqCls}">${liqStr}</span></td>
-            <td class="r">${heldH.toFixed(1)}h</td>
-            <td class="r ${clsSign(dailyP)}">${dailyP >= 0 ? "+" : "-"}$${Math.abs(dailyP).toFixed(2)}/d</td>
-            <td class="r ${clsSign(p.est_cum_funding_usd)}">${p.est_cum_funding_usd >= 0 ? "+" : "-"}$${Math.abs(p.est_cum_funding_usd || 0).toFixed(3)}</td>
+            <td class="r">${heldH.toFixed(1)}h · <span class="${clsSign(dailyP)}">${dailyP >= 0 ? "+" : "-"}$${Math.abs(dailyP).toFixed(2)}/d</span></td>
           </tr>`;
         }).join("");
       } else {
