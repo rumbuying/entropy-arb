@@ -26,10 +26,16 @@ use tracing::{debug, error, info, warn};
 const HOURS_PER_YEAR: f64 = 8760.0;
 const HIST_CACHE_TTL_US: i64 = 15 * 60 * 1_000_000; // 15 min historical funding cache
 const STALE_LIVE_MIN_HOURS: f64 = 24.0;
-const STALE_LIVE_MAX_HIST24_APR: f64 = 20.0;
+const STALE_LIVE_MAX_HIST24_APR: f64 = 12.0;
 const STALE_LIVE_REQUIRED_STREAK: u32 = 6; // 6 consecutive 5-min scans (30 min sustained collapse)
 const STALE_LIVE_MIN_EXIT_BASIS_BPS: f64 = -4.0;
 const STALE_LIVE_MIN_NET_BASIS_BPS: f64 = -2.0;
+const MAX_DEFAULT_RT_FEE_BPS: f64 = 10.0; // Default to <=10bp RT pairs (at least one 0bp Lighter leg)
+const HIGH_FEE_MIN_ENTRY_BASIS_BPS: f64 = 8.0; // Allow >10bp RT pair when positive entry basis offsets extra fee
+const HIGH_FEE_MIN_HIST24_APR: f64 = 80.0; // ...or durable 24h APR >= 80% justifies >10bp RT fee
+const SMART_ROT_MAX_CUR_APR: f64 = 10.0; // Never rotate out of a position still earning >= 10% APR
+const SMART_ROT_MIN_EXIT_BASIS_BPS: f64 = -4.0;
+const SMART_ROT_MIN_NET_PROFIT_BPS: f64 = 0.0; // Never realize a net loss (funding + net basis <= 0) just to rotate
 
 /// Live + historical funding snapshot for a single (venue, symbol).
 #[derive(Debug, Clone, Default)]
@@ -303,6 +309,12 @@ pub fn score_carry_pair(
     } else if entry_basis_bps < -cfg.max_entry_adverse_basis_bps {
         eligible = false;
         reason = format!("basis<{:.0}bp", -cfg.max_entry_adverse_basis_bps);
+    } else if roundtrip_fee_bps > MAX_DEFAULT_RT_FEE_BPS
+        && entry_basis_bps < HIGH_FEE_MIN_ENTRY_BASIS_BPS
+        && hist24 < HIGH_FEE_MIN_HIST24_APR
+    {
+        eligible = false;
+        reason = format!("high_fee({:.1}bp)", roundtrip_fee_bps);
     } else if payback_hours > cfg.max_payback_hours {
         eligible = false;
         reason = format!("payback>{:.0}h", cfg.max_payback_hours);
@@ -364,6 +376,12 @@ pub fn evaluate_carry_exit(
 
     // 2. Basis windfall take-profit when funding has softened below 12% APR
     let net_basis_pnl_bps = (pos.entry_basis_bps + exit_basis_bps) - pos.roundtrip_fee_bps;
+    let est_cum_funding_bps = if pos.notional_usd > 1e-6 {
+        pos.est_cum_funding_usd / pos.notional_usd * 1e4
+    } else {
+        0.0
+    };
+    let total_exit_net_bps = net_basis_pnl_bps + est_cum_funding_bps;
     if net_basis_pnl_bps >= cfg.take_profit_basis_bps && live_spread_apr < 12.0 {
         return ExitDecision::Exit("basis_take_profit");
     }
@@ -376,7 +394,7 @@ pub fn evaluate_carry_exit(
         return ExitDecision::Exit("apr_decay");
     }
 
-    // 3b. Stale zero-APR escape: ONLY after >= 24h hold, when 24h history has also cooled (< 20%),
+    // 3b. Stale zero-APR escape: ONLY after >= 24h hold, when 24h history has also cooled (< 12%),
     //     live spread has stayed collapsed (< 3% APR) for >= 6 consecutive scans (30 min),
     //     AND exit basis is clean (>= -4bp) or round-trip net basis is near breakeven (>= -2bp).
     //     Prevents single-scan 1h dips from whipsawing durable high-hist24 positions into wide spreads.
@@ -392,12 +410,17 @@ pub fn evaluate_carry_exit(
         return ExitDecision::Exit("apr_decay_live");
     }
 
-    // 4. Cost-aware smart rotation: ONLY rotate when portfolio is full, current position is modest
-    //    (< 30% APR), exit basis is non-hostile (>= -8bp), replacement has durable historical APR
-    //    (>= 25%), AND total switching cost (exit + new entry/exit fees & basis) pays back <= max_payback_hours.
+    // 4. Cost-aware smart rotation: ONLY rotate when portfolio is full, current position has
+    //    decayed (< 10% APR), closing now is strictly net-profitable (accrued funding + round-trip
+    //    net basis > 0bp — never realize a loss just to chase another pair!), exit basis is clean
+    //    (>= -4bp), replacement has durable historical APR (>= 25%), AND switching cost pays back
+    //    <= max_payback_hours.
     if portfolio_full && held_hours >= (cfg.min_hold_hours * 2.0).max(16.0) {
         let cur_eff_apr = live_spread_apr.max(hist24_spread_apr);
-        if cur_eff_apr < 30.0 && exit_basis_bps >= -8.0 {
+        if cur_eff_apr < SMART_ROT_MAX_CUR_APR
+            && exit_basis_bps >= SMART_ROT_MIN_EXIT_BASIS_BPS
+            && total_exit_net_bps > SMART_ROT_MIN_NET_PROFIT_BPS
+        {
             if let Some(alt) = best_alt {
                 let apr_gain = alt.score_apr_pct - cur_eff_apr;
                 if apr_gain >= 35.0 && alt.hist_apr_pct >= 25.0 {
@@ -2274,7 +2297,7 @@ mod tests {
             min_24h_vol_usd: 50_000.0,
             max_leg_spread_bps: 15.0,
             position_notional_usd: 180.0,
-            take_profit_basis_bps: 25.0,
+            take_profit_basis_bps: 15.0,
             ..Default::default()
         }
     }
@@ -2352,6 +2375,122 @@ mod tests {
         );
         assert!(!q_spike.eligible);
         assert!(q_spike.reason.contains("hist_apr"));
+
+        // 3. Dual-high-fee Taker gate (> 10bp RT, e.g. PopDEX 3.2bp + Arcus 4.5bp = 15.4bp RT):
+        //    REJECT unless entry_basis >= +8bp OR hist24 >= 80%.
+        let med_s = VenueFundingData {
+            live_apr_pct: 64.0,
+            avg24_apr_pct: 58.0,
+            avg72_apr_pct: 50.0,
+            vol_24h_usd: Some(5_000_000.0),
+            has_hist: true,
+        };
+        let med_l = VenueFundingData {
+            live_apr_pct: 10.0,
+            avg24_apr_pct: 10.0,
+            avg72_apr_pct: 10.0,
+            vol_24h_usd: Some(5_000_000.0),
+            has_hist: true,
+        };
+        // 3a. LIT-like PopDEX<->Arcus (15.4bp RT, +3.7bp basis, +48% hist24) => BLOCKED by high_fee!
+        let q_hf_block = score_carry_pair(
+            &cfg,
+            "LIT",
+            VenueId::PopDex,
+            VenueId::Arcus,
+            &med_s,
+            &med_l,
+            100.037,
+            100.0,
+            3.0,
+            3.0,
+            5000.0,
+            5000.0,
+            3.2,
+            4.5,
+        );
+        assert!(!q_hf_block.eligible);
+        assert!(
+            q_hf_block.reason.contains("high_fee"),
+            "expected high_fee rejection, got {}",
+            q_hf_block.reason
+        );
+
+        // 3b. Same 15.4bp RT pair WITH positive entry basis (+9bp >= +8bp) => ALLOWED!
+        let q_hf_basis_ok = score_carry_pair(
+            &cfg,
+            "LIT",
+            VenueId::PopDex,
+            VenueId::Arcus,
+            &med_s,
+            &med_l,
+            100.09,
+            100.0,
+            3.0,
+            3.0,
+            5000.0,
+            5000.0,
+            3.2,
+            4.5,
+        );
+        assert!(
+            q_hf_basis_ok.eligible,
+            "expected +9bp basis high-fee pair eligible, got {}",
+            q_hf_basis_ok.reason
+        );
+
+        // 3c. Same 15.4bp RT pair WITH durable hist24 (+85% >= 80%) => ALLOWED!
+        let strong_s = VenueFundingData {
+            live_apr_pct: 95.0,
+            avg24_apr_pct: 95.0,
+            avg72_apr_pct: 80.0,
+            vol_24h_usd: Some(5_000_000.0),
+            has_hist: true,
+        };
+        let q_hf_apr_ok = score_carry_pair(
+            &cfg,
+            "STRK",
+            VenueId::PopDex,
+            VenueId::Arcus,
+            &strong_s,
+            &med_l,
+            100.01,
+            100.0,
+            3.0,
+            3.0,
+            5000.0,
+            5000.0,
+            3.2,
+            4.5,
+        );
+        assert!(
+            q_hf_apr_ok.eligible,
+            "expected +85% hist24 high-fee pair eligible, got {}",
+            q_hf_apr_ok.reason
+        );
+
+        // 3d. Low-fee PopDEX<->Lighter (6.4bp RT <= 10bp) with modest basis/hist24 => ALLOWED!
+        let q_low_fee = score_carry_pair(
+            &cfg,
+            "TRUMP",
+            VenueId::PopDex,
+            VenueId::LighterMain,
+            &med_s,
+            &med_l,
+            100.01,
+            100.0,
+            3.0,
+            3.0,
+            5000.0,
+            5000.0,
+            3.2,
+            0.0,
+        );
+        assert!(
+            q_low_fee.eligible,
+            "expected 6.4bp PopDEX<->Lighter eligible, got {}",
+            q_low_fee.reason
+        );
     }
 
     #[test]
@@ -2394,10 +2533,15 @@ mod tests {
             ExitDecision::Exit("funding_flip")
         );
 
-        // 3. Basis take-profit (+35bp exit => net 5.5 + 35 - 9 = +31.5bp >= 25bp) while live < 12%
+        // 3. Basis take-profit (+20bp exit => net 5.5 + 20 - 9 = +16.5bp >= 15bp) while live < 12%
         assert_eq!(
-            evaluate_carry_exit(&cfg, &pos, t_2h, 8.0, 15.0, 35.0, None, false),
+            evaluate_carry_exit(&cfg, &pos, t_2h, 8.0, 15.0, 20.0, None, false),
             ExitDecision::Exit("basis_take_profit")
+        );
+        // ...and holds when net basis is below 15bp (+17bp exit => net 5.5 + 17 - 9 = +13.5bp < 15bp)
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &pos, t_2h, 8.0, 15.0, 17.0, None, false),
+            ExitDecision::Hold
         );
 
         // 4. After 9 hours (>= min_hold 8h) soft decay below 6% exits cleanly
@@ -2407,7 +2551,7 @@ mod tests {
             ExitDecision::Exit("apr_decay")
         );
 
-        // 4b. Stale zero-APR escape: MUST NOT whipsaw on single-scan dips, <24h hold, high hist24 (>=20%),
+        // 4b. Stale zero-APR escape: MUST NOT whipsaw on single-scan dips, <24h hold, hist24 >= 12%,
         //     or hostile exit basis (< -4bp).
         let t_14h = opened + 14 * 3_600_000_000;
         let t_25h = opened + 25 * 3_600_000_000;
@@ -2415,38 +2559,38 @@ mod tests {
         stale_pos.stale_live_streak = 6;
         // Too early (< 24h) => HOLD even with streak=6 and cooled hist24
         assert_eq!(
-            evaluate_carry_exit(&cfg, &stale_pos, t_14h, 0.0, 12.0, 0.2, None, true),
+            evaluate_carry_exit(&cfg, &stale_pos, t_14h, 0.0, 10.0, 0.2, None, true),
             ExitDecision::Hold
         );
-        // High hist24 (+67%, e.g. INJ/WLFI/LIT transient 1h dip) => HOLD even after 25h & streak=6
+        // Hist24 still >= 12% (e.g. ONDO +19.4% / INJ +67.4%) => HOLD even after 25h & streak=6
         assert_eq!(
-            evaluate_carry_exit(&cfg, &stale_pos, t_25h, 0.0, 67.4, 0.2, None, true),
+            evaluate_carry_exit(&cfg, &stale_pos, t_25h, 0.0, 18.0, 0.2, None, true),
             ExitDecision::Hold
         );
         // Transient dip (streak < 6) => HOLD even after 25h & cooled hist24
         let mut transient_pos = pos.clone();
         transient_pos.stale_live_streak = 5;
         assert_eq!(
-            evaluate_carry_exit(&cfg, &transient_pos, t_25h, 0.0, 12.0, 0.2, None, true),
+            evaluate_carry_exit(&cfg, &transient_pos, t_25h, 0.0, 10.0, 0.2, None, true),
             ExitDecision::Hold
         );
-        // Sustained collapse (>= 24h, streak >= 6, hist24 < 20%, clean exit basis >= -4bp) => EXIT
+        // Sustained collapse (>= 24h, streak >= 6, hist24 < 12%, clean exit basis >= -4bp) => EXIT
         assert_eq!(
-            evaluate_carry_exit(&cfg, &stale_pos, t_25h, 0.0, 12.0, -3.5, None, true),
+            evaluate_carry_exit(&cfg, &stale_pos, t_25h, 0.0, 10.0, -3.5, None, true),
             ExitDecision::Exit("apr_decay_live")
         );
         // ...but holds when exit basis is hostile (< -4bp, e.g. -6bp) and net RT basis < -2bp
         let mut bad_entry_pos = stale_pos.clone();
         bad_entry_pos.entry_basis_bps = -14.4; // like INJ
         assert_eq!(
-            evaluate_carry_exit(&cfg, &bad_entry_pos, t_25h, 0.0, 12.0, -6.0, None, true),
+            evaluate_carry_exit(&cfg, &bad_entry_pos, t_25h, 0.0, 10.0, -6.0, None, true),
             ExitDecision::Hold
         );
         // ...while still allowing exit if strong positive entry basis kept net RT basis >= -2bp
         let mut windfall_entry_pos = stale_pos.clone();
         windfall_entry_pos.entry_basis_bps = 13.0; // 13 - 5 - 9 = -1.0bp >= -2.0bp
         assert_eq!(
-            evaluate_carry_exit(&cfg, &windfall_entry_pos, t_25h, 0.0, 12.0, -5.0, None, true),
+            evaluate_carry_exit(&cfg, &windfall_entry_pos, t_25h, 0.0, 10.0, -5.0, None, true),
             ExitDecision::Exit("apr_decay_live")
         );
 
@@ -2472,22 +2616,35 @@ mod tests {
             reason: "ok".into(),
         };
 
-        // 5. After 20 hours, full portfolio + durable +80% alt vs modest +22% current + clean exit basis => smart rotation!
+        // 5. Smart rotation: ONLY when decayed (< 10% APR), clean exit basis (>= -4bp), AND
+        //    strictly net-profitable on exit (accrued funding + net basis > 0bp).
         let t_20h = opened + 20 * 3_600_000_000;
+        let mut profitable_pos = pos.clone();
+        profitable_pos.est_cum_funding_usd = 0.20; // +11.1bp on $180; net_basis(5.5 - 2.0 - 9.0 = -5.5bp) => total +5.6bp > 0
         assert_eq!(
-            evaluate_carry_exit(&cfg, &pos, t_20h, 22.0, 20.0, -5.0, Some(&good_alt), true),
+            evaluate_carry_exit(&cfg, &profitable_pos, t_20h, 8.0, 9.0, -2.0, Some(&good_alt), true),
             ExitDecision::Exit("smart_rotation")
         );
 
-        // 5b. BLOCK smart rotation when current position is already earning >= 30% APR (e.g. STRK +68%)
+        // 5a. BLOCK smart rotation when closing would realize a NET LOSS (like WLD: +$0.066 funding < fees/basis!)
+        let mut losing_pos = pos.clone();
+        losing_pos.est_cum_funding_usd = 0.066; // +3.67bp on $180; net_basis = -5.5bp => total -1.83bp <= 0
         assert_eq!(
-            evaluate_carry_exit(&cfg, &pos, t_20h, 40.0, 35.0, -2.0, Some(&good_alt), true),
+            evaluate_carry_exit(&cfg, &losing_pos, t_20h, 8.0, 9.0, -2.0, Some(&good_alt), true),
             ExitDecision::Hold
         );
 
-        // 5c. BLOCK smart rotation when exit basis is hostile (< -8bp, e.g. STRK -20.8bp / ADA -13.1bp)
+        // 5b. BLOCK smart rotation when current position is still earning >= 10% APR (e.g. WLD +23%)
         assert_eq!(
-            evaluate_carry_exit(&cfg, &pos, t_20h, 18.0, 18.0, -13.0, Some(&good_alt), true),
+            evaluate_carry_exit(&cfg, &profitable_pos, t_20h, 23.0, 12.0, -2.0, Some(&good_alt), true),
+            ExitDecision::Hold
+        );
+
+        // 5c. BLOCK smart rotation when exit basis is hostile (< -4bp, e.g. -6bp) even if net profitable
+        let mut rich_pos = pos.clone();
+        rich_pos.est_cum_funding_usd = 0.50; // +27.8bp
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &rich_pos, t_20h, 8.0, 8.0, -6.0, Some(&good_alt), true),
             ExitDecision::Hold
         );
 
@@ -2497,17 +2654,17 @@ mod tests {
             ..good_alt.clone()
         };
         assert_eq!(
-            evaluate_carry_exit(&cfg, &pos, t_20h, 18.0, 18.0, -3.0, Some(&weak_hist_alt), true),
+            evaluate_carry_exit(&cfg, &profitable_pos, t_20h, 8.0, 8.0, -2.0, Some(&weak_hist_alt), true),
             ExitDecision::Hold
         );
         let costly_alt = CarryCandidateQuote {
-            score_apr_pct: 56.0, // gain = 36% (~0.41bp/h)
+            score_apr_pct: 45.0, // gain = 37% (~0.42bp/h)
             entry_basis_bps: -14.0,
-            roundtrip_fee_bps: 18.0, // switch_cost = (4.5+5)+(18+14) = 41.5bp => ~101h payback > 48h!
+            roundtrip_fee_bps: 18.0, // switch_cost = (4.5+2)+(18+14) = 38.5bp => ~91h payback > 48h!
             ..good_alt.clone()
         };
         assert_eq!(
-            evaluate_carry_exit(&cfg, &pos, t_20h, 20.0, 18.0, -5.0, Some(&costly_alt), true),
+            evaluate_carry_exit(&cfg, &profitable_pos, t_20h, 8.0, 8.0, -2.0, Some(&costly_alt), true),
             ExitDecision::Hold
         );
     }

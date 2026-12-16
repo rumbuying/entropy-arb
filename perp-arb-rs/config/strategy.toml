@@ -46,7 +46,7 @@ max_leg_spread_bps = 15.0
 slippage_bps = 35.0
 # 16s spacing guarantees HL & Arcus drip pools + 15s reconcile refresh between sequential entries
 entry_spacing_sec = 16
-take_profit_basis_bps = 25.0
+take_profit_basis_bps = 15.0
 # Single-leg anti-liquidation auto-escape valve (evaluated every 15s with zero REST overhead)
 emergency_free_margin_ratio = 0.22
 max_adverse_move_pct = 45.0
