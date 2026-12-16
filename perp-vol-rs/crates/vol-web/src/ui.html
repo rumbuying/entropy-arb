@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>perp-vol-rs · 低磨损三轨刷量与 OI 控制台</title>
+<title>perp-vol-rs · 低磨损多轨刷量与 OI 控制台</title>
 <script>
 (function () {
   try {
@@ -76,7 +76,7 @@
   html { background: var(--bg); color-scheme: light; }
   html.dark { color-scheme: dark; }
   body {
-    margin: 0; min-height: 100vh;
+    margin: 0; min-height: 100vh; overflow-x: hidden;
     background: var(--bg); color: var(--text);
     font: 13.5px/1.55 var(--sans);
     -webkit-font-smoothing: antialiased;
@@ -147,19 +147,19 @@
   .btn.danger:hover { background: var(--red-soft); border-color: var(--red); }
   .btn.sm { padding: 3px 8px; font-size: 11.5px; border-radius: 6px; }
 
-  main { max-width: 1280px; margin: 0 auto; padding: 20px 24px 48px; }
+  main { max-width: 1320px; margin: 0 auto; padding: 20px 24px 48px; }
 
   .grid-4 {
     display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px;
     margin-bottom: 16px;
   }
   .grid-2 {
-    display: grid; grid-template-columns: 1.52fr 1fr; gap: 16px;
-    margin-bottom: 16px;
+    display: grid; grid-template-columns: minmax(0, 1.42fr) minmax(0, 1fr); gap: 16px;
+    margin-bottom: 16px; align-items: stretch;
   }
-  @media (max-width: 1080px) {
+  @media (max-width: 1120px) {
     .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .grid-2 { grid-template-columns: 1fr; }
+    .grid-2 { grid-template-columns: minmax(0, 1fr); }
   }
   @media (max-width: 640px) {
     .grid-4 { grid-template-columns: 1fr; }
@@ -173,6 +173,7 @@
     border-radius: var(--radius);
     padding: 18px 20px;
     box-shadow: var(--shadow);
+    min-width: 0;
   }
   .card-title {
     display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
@@ -295,7 +296,7 @@
   <span class="brand">
     <span class="mark"></span>
     <b>perp-vol-rs</b>
-    <span class="sub">低磨损三轨刷量与 OI 引擎</span>
+    <span class="sub">低磨损多轨刷量与 OI 引擎</span>
   </span>
   <span id="modePill" class="pill warn"><span class="dot"></span>连接中</span>
   <span id="leaderPill" class="pill"><span class="dot"></span>Binance --</span>
@@ -417,39 +418,38 @@
     <div id="previewOut" class="preview-box muted">点击「刷新预估」计算目标 OI、日/月刷量、预估磨损 bps 与日损耗。</div>
   </section>
 
-  <!-- Main 2-Column Workbench -->
-  <section class="grid-2">
-    <div class="card">
-      <div class="card-title">
-        <span>多轨刷量任务（PopDEX + Bulk + Arcus 0bp）</span>
-        <span id="taskCount" class="card-meta">0 个任务</span>
-      </div>
-      <div class="scroll">
-        <table>
-          <thead>
-            <tr>
-              <th>任务 / 通道</th>
-              <th>状态 / 阶段</th>
-              <th>当前币种 / 备注</th>
-              <th class="num">今日量 / 目标</th>
-              <th class="num">滚动磨损</th>
-              <th class="num">今日净PnL</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody id="tasksBody"></tbody>
-        </table>
-      </div>
+  <!-- Full-Width Tasks Card (spacious 7-col table, zero overflow) -->
+  <section class="card" style="margin-bottom:16px;">
+    <div class="card-title">
+      <span>多轨刷量任务（PopDEX + Bulk + Arcus 0bp）</span>
+      <span id="taskCount" class="card-meta">0 个任务</span>
     </div>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>任务 / 通道</th>
+            <th>状态 / 阶段</th>
+            <th>当前币种 / 备注</th>
+            <th class="num">今日量 / 目标</th>
+            <th class="num">滚动磨损</th>
+            <th class="num">今日净PnL</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="tasksBody"></tbody>
+      </table>
+    </div>
+  </section>
 
+  <!-- Balanced 2-Column Row: Left = Per-Venue Volume & Resources | Right = Cost Attribution & Wear Trend -->
+  <section class="grid-2">
     <div class="card">
       <div class="card-title">
         <span>各交易所实刷量 & 共享账号资源</span>
         <span id="tsBadge" class="card-meta">--</span>
       </div>
-      <div id="attrGrid" class="attr-grid"></div>
-      <div id="wearChart" class="chart-wrap"></div>
-      <div class="scroll" style="max-height:230px;">
+      <div class="scroll" style="max-height:300px;">
         <table>
           <thead>
             <tr>
@@ -465,6 +465,15 @@
           <tbody id="venuesBody"></tbody>
         </table>
       </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>今日成本归因 & 磨损走势</span>
+        <span class="card-meta">CST 日切</span>
+      </div>
+      <div id="attrGrid" class="attr-grid"></div>
+      <div id="wearChart" class="chart-wrap" style="margin-bottom:0;"></div>
     </div>
   </section>
 
