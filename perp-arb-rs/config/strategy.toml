@@ -17,7 +17,7 @@ vol_ledger_path = "/root/code/entropy/perp-vol-rs/data/venue-ledger.json"
 
 [risk]
 min_free_margin_ratio = 0.28
-max_net_exposure_usd = 220.0
+max_net_exposure_usd = 300.0
 max_global_exposure_usd = 500.0
 daily_loss_limit_usd = 25.0
 # Lighter ceiling ~40/min per account: hard cap 34/min with 12/min reserved for hedges/exits
@@ -33,7 +33,7 @@ symbol_cooldown_sec = 300
 enabled = true
 rebalance_interval_sec = 300
 max_active_positions = 7
-position_notional_usd = 180.0
+position_notional_usd = 250.0
 min_entry_apr_pct = 25.0
 min_hist_apr_pct = 15.0
 exit_apr_pct = 6.0
