@@ -192,10 +192,57 @@ impl LighterRhAdapter {
         }
     }
 
+    async fn fetch_account_fee_bps(&self) -> Option<(f64, f64)> {
+        let signer = self.signer.as_ref()?;
+        let auth = match signer.create_auth_token(300).await {
+            Ok(t) => t,
+            Err(e) => {
+                warn!("[{}] accountLimits auth token failed: {}", self.venue, e);
+                return None;
+            }
+        };
+        let resp = match self
+            .http
+            .get(format!("{}/api/v1/accountLimits", self.rest_url))
+            .query(&[("account_index", signer.account_index.to_string())])
+            .header("Authorization", auth)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("[{}] accountLimits request failed: {}", self.venue, e);
+                return None;
+            }
+        };
+        if !resp.status().is_success() {
+            warn!(
+                "[{}] accountLimits HTTP {} — falling back to orderBooks fee",
+                self.venue,
+                resp.status()
+            );
+            return None;
+        }
+        let body: Value = match resp.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("[{}] accountLimits JSON parse failed: {}", self.venue, e);
+                return None;
+            }
+        };
+        let (maker_bps, taker_bps, tier) = parse_account_fee_bps(&body)?;
+        info!(
+            "[{}] account fee tier={} maker={:.2}bp taker={:.2}bp",
+            self.venue, tier, maker_bps, taker_bps
+        );
+        Some((maker_bps, taker_bps))
+    }
+
     pub async fn load_markets(&self, symbols: &[(String, Option<String>)]) -> Result<Vec<String>> {
         if symbols.is_empty() {
             return Ok(Vec::new());
         }
+        let (acct_maker_bps, acct_taker_bps) = self.fetch_account_fee_bps().await.unwrap_or((0.0, 0.0));
         let body: Value = self
             .http
             .get(format!("{}/api/v1/orderBooks", self.rest_url))
@@ -240,16 +287,18 @@ impl LighterRhAdapter {
                     .as_str()
                     .and_then(|s| s.parse::<f64>().ok())
                     .unwrap_or(10.0);
-                let taker_fee = ob["taker_fee"]
+                let taker_fee = (ob["taker_fee"]
                     .as_str()
                     .and_then(|s| s.parse::<f64>().ok())
                     .unwrap_or(0.0)
-                    * 1e4;
-                let maker_fee = ob["maker_fee"]
+                    * 1e4)
+                    .max(acct_taker_bps);
+                let maker_fee = (ob["maker_fee"]
                     .as_str()
                     .and_then(|s| s.parse::<f64>().ok())
                     .unwrap_or(0.0)
-                    * 1e4;
+                    * 1e4)
+                    .max(acct_maker_bps);
 
                 let spec = InstrumentSpec {
                     venue: self.venue,
@@ -1334,6 +1383,25 @@ fn parse_val_f64(v: Option<&Value>) -> f64 {
     }
 }
 
+/// Parse Lighter `/api/v1/accountLimits` account-tier fee ticks into basis points.
+/// Lighter encodes fee ticks in 1e-6 units (`0.01 bp` per tick): e.g. 40 -> 0.40 bp, 280 -> 2.80 bp.
+fn parse_account_fee_bps(body: &Value) -> Option<(f64, f64, String)> {
+    let m_tick = body.get("current_maker_fee_tick")?;
+    let t_tick = body.get("current_taker_fee_tick")?;
+    let maker_bps = (parse_val_f64(Some(m_tick)) / 100.0).max(0.0);
+    let taker_bps = (parse_val_f64(Some(t_tick)) / 100.0).max(0.0);
+    if !maker_bps.is_finite() || !taker_bps.is_finite() {
+        return None;
+    }
+    let tier = body
+        .get("user_tier_name")
+        .or_else(|| body.get("user_tier"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    Some((maker_bps, taker_bps, tier))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1396,5 +1464,30 @@ mod tests {
             _ => panic!("expected Funding"),
         }
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn test_lighter_account_limits_fee_tick_parsing() {
+        let adv = json!({
+            "code": 200,
+            "user_tier_name": "advanced",
+            "current_maker_fee_tick": 40,
+            "current_taker_fee_tick": 280
+        });
+        let (m, t, tier) = parse_account_fee_bps(&adv).unwrap();
+        assert_eq!(tier, "advanced");
+        assert!((m - 0.40).abs() < 1e-9);
+        assert!((t - 2.80).abs() < 1e-9);
+
+        let std_tier = json!({
+            "code": 200,
+            "user_tier_name": "standard",
+            "current_maker_fee_tick": 0,
+            "current_taker_fee_tick": 0
+        });
+        let (m0, t0, tier0) = parse_account_fee_bps(&std_tier).unwrap();
+        assert_eq!(tier0, "standard");
+        assert_eq!(m0, 0.0);
+        assert_eq!(t0, 0.0);
     }
 }

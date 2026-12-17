@@ -24,6 +24,24 @@ use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
 const HOURS_PER_YEAR: f64 = 8760.0;
+const BINANCE_USDCUSDT_URL: &str = "https://api.binance.com/api/v3/ticker/bookTicker?symbol=USDCUSDT";
+
+fn default_usdt_usd_rate() -> f64 {
+    1.0
+}
+
+/// Convert a venue-quoted price to common USD/USDC units.
+/// PopDEX settles and quotes in USDT, whereas HL/Arcus/Lighter settle in USDC/USD.
+/// Without this conversion, a -12bp USDT discount makes `SHORT PopDEX / LONG USDC`
+/// appear artificially +12bp richer than true USD fair value.
+pub fn venue_price_to_usd(venue: VenueId, raw_px: f64, usdt_usd_rate: f64) -> f64 {
+    if venue == VenueId::PopDex && usdt_usd_rate.is_finite() && (0.90..=1.10).contains(&usdt_usd_rate)
+    {
+        raw_px * usdt_usd_rate
+    } else {
+        raw_px
+    }
+}
 const HIST_CACHE_TTL_US: i64 = 15 * 60 * 1_000_000; // 15 min historical funding cache
 const STALE_LIVE_MIN_HOURS: f64 = 24.0;
 const STALE_LIVE_MAX_HIST24_APR: f64 = 12.0;
@@ -117,6 +135,9 @@ pub struct CarryStateFile {
     pub total_est_accrued_usd: f64,
     pub active_positions: Vec<CarryPosition>,
     pub top_candidates: Vec<CarryCandidateQuote>,
+    /// Live USDT/USD conversion rate used to normalize PopDEX USDT quotes against USDC venues.
+    #[serde(default = "default_usdt_usd_rate")]
+    pub usdt_usd_rate: f64,
     /// Compact rolling observations for Arcus funding (epoch_sec, apr_pct).
     /// Persisted separately in `logs/arcus_funding_history.json` so `carry_state.json` stays tiny (~8KB);
     /// `#[serde(default, skip_serializing)]` allows seamless one-time migration from legacy `carry_state.json`.
@@ -513,6 +534,7 @@ pub struct FundingCarryEngine {
     telemetry: Arc<Telemetry>,
     state: Arc<Mutex<CarryStateFile>>,
     hist_cache: Mutex<HashMap<(VenueId, String), HistCacheEntry>>,
+    usdt_usd_rate: Mutex<f64>,
     cloid_seq: AtomicU64,
 }
 
@@ -556,6 +578,11 @@ impl FundingCarryEngine {
             .build()
             .expect("carry reqwest client");
 
+        let initial_usdt_fx = if (0.90..=1.10).contains(&loaded.usdt_usd_rate) {
+            loaded.usdt_usd_rate
+        } else {
+            1.0
+        };
         Arc::new(Self {
             cfg,
             book_stale_ms,
@@ -573,6 +600,7 @@ impl FundingCarryEngine {
             telemetry,
             state: Arc::new(Mutex::new(loaded)),
             hist_cache: Mutex::new(HashMap::new()),
+            usdt_usd_rate: Mutex::new(initial_usdt_fx),
             cloid_seq: AtomicU64::new((now_us().max(1) as u64) & 0xFFFF_FFFF_FFFF),
         })
     }
@@ -843,9 +871,36 @@ impl FundingCarryEngine {
         self.persist_state();
     }
 
+    async fn refresh_usdt_usd_rate(&self) -> f64 {
+        if let Ok(resp) = self.http.get(BINANCE_USDCUSDT_URL).send().await {
+            if let Ok(val) = resp.json::<Value>().await {
+                let bid = val
+                    .get("bidPrice")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let ask = val
+                    .get("askPrice")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                if bid > 0.90 && ask > 0.90 && bid < 1.10 && ask < 1.10 {
+                    let mid_usdc_in_usdt = 0.5 * (bid + ask);
+                    let rate = (1.0 / mid_usdc_in_usdt).clamp(0.985, 1.015);
+                    *self.usdt_usd_rate.lock() = rate;
+                    return rate;
+                }
+            }
+        }
+        *self.usdt_usd_rate.lock()
+    }
+
     async fn step_once(&self) -> anyhow::Result<()> {
         let now = now_us();
-        let live_map = self.fetch_bulk_live_funding().await;
+        let (live_map, usdt_fx) = tokio::join!(
+            self.fetch_bulk_live_funding(),
+            self.refresh_usdt_usd_rate()
+        );
         if live_map.is_empty() {
             warn!("[CARRY] bulk live funding fetch returned empty — skipping cycle");
             return Ok(());
@@ -912,13 +967,13 @@ impl FundingCarryEngine {
         // Populate 24h/72h history for needed (venue, symbol) pairs (cached 15 min)
         let enriched = self.enrich_with_history(live_map, &need_hist, now).await;
 
-        // Score all candidate pairs across live WS orderbooks
+        // Score all candidate pairs across live WS orderbooks (USD-normalized for PopDEX USDT FX)
         let mut all_quotes: Vec<CarryCandidateQuote> = Vec::new();
         for c in &self.cfg.candidates {
             if self.excluded_symbols.contains(&c.symbol.to_uppercase()) {
                 continue;
             }
-            if let Some(best) = self.best_pair_for_candidate(c, &enriched) {
+            if let Some(best) = self.best_pair_for_candidate(c, &enriched, usdt_fx) {
                 all_quotes.push(best);
             }
         }
@@ -933,7 +988,7 @@ impl FundingCarryEngine {
         });
 
         // 1. Reconcile active positions against live chain inventory & evaluate exits FIRST!
-        self.reconcile_and_process_exits(&enriched, &all_quotes, now)
+        self.reconcile_and_process_exits(&enriched, &all_quotes, now, usdt_fx)
             .await;
 
         // 2. Open new top-ranked eligible Carry positions up to max_active_positions
@@ -1010,7 +1065,7 @@ impl FundingCarryEngine {
         }
 
         // 3. Recompute portfolio KPIs & persist `logs/carry_state.json`
-        self.refresh_kpis_and_persist(&all_quotes, now);
+        self.refresh_kpis_and_persist(&all_quotes, now, usdt_fx);
         Ok(())
     }
 
@@ -1534,6 +1589,7 @@ impl FundingCarryEngine {
         &self,
         cand: &CarryCandidateConfig,
         funding: &HashMap<(VenueId, String), VenueFundingData>,
+        usdt_usd_rate: f64,
     ) -> Option<CarryCandidateQuote> {
         let mut best: Option<CarryCandidateQuote> = None;
         let books = self.books.read();
@@ -1593,6 +1649,8 @@ impl FundingCarryEngine {
                 let s_depth = sb.top_bid_depth_usd(3);
                 let l_depth = lb.top_ask_depth_usd(3);
 
+                let short_bid_usd = venue_price_to_usd(sv, sbbo.bid_px, usdt_usd_rate);
+                let long_ask_usd = venue_price_to_usd(lv, lbbo.ask_px, usdt_usd_rate);
                 let mut q = score_carry_pair(
                     &self.cfg,
                     &cand.symbol,
@@ -1600,8 +1658,8 @@ impl FundingCarryEngine {
                     lv,
                     sf,
                     lf,
-                    sbbo.bid_px,
-                    lbbo.ask_px,
+                    short_bid_usd,
+                    long_ask_usd,
                     sbbo.spread_bps,
                     lbbo.spread_bps,
                     s_depth,
@@ -1637,6 +1695,7 @@ impl FundingCarryEngine {
         funding: &HashMap<(VenueId, String), VenueFundingData>,
         quotes: &[CarryCandidateQuote],
         now: i64,
+        usdt_usd_rate: f64,
     ) {
         let active_snapshot: Vec<CarryPosition> = self.state.lock().active_positions.clone();
         if active_snapshot.is_empty() {
@@ -1711,7 +1770,31 @@ impl FundingCarryEngine {
             pos.last_hist72_apr_pct = h72_spr;
             pos.last_update_ts_us = now;
 
-            // Current exit basis if closed right now: BUY short_venue @ ask, SELL long_venue @ bid
+            // Refresh live roundtrip fee from current exchange specs (e.g. Lighter account-tier fee updates)
+            {
+                let specs = self.specs.read();
+                if let (Some(ss), Some(ls)) = (
+                    specs.get(&(pos.short_venue, pos.symbol.clone())),
+                    specs.get(&(pos.long_venue, pos.symbol.clone())),
+                ) {
+                    pos.roundtrip_fee_bps = 2.0 * (ss.taker_fee_bps + ls.taker_fee_bps);
+                }
+            }
+
+            // Keep entry_basis_bps in USD-normalized terms so PopDEX USDT/USDC FX cancels cleanly with exit_basis_bps:
+            // real USD price PnL == (S0 - S1)*fx + (L1 - L0) <=> (S0*fx/L0 - 1) + (L1/(S1*fx) - 1).
+            if pos.short_entry_px > 0.0
+                && pos.long_entry_px > 0.0
+                && (pos.short_venue == VenueId::PopDex || pos.long_venue == VenueId::PopDex)
+            {
+                let s_ent_usd = venue_price_to_usd(pos.short_venue, pos.short_entry_px, usdt_usd_rate);
+                let l_ent_usd = venue_price_to_usd(pos.long_venue, pos.long_entry_px, usdt_usd_rate);
+                if l_ent_usd > 0.0 {
+                    pos.entry_basis_bps = (s_ent_usd / l_ent_usd - 1.0) * 1e4;
+                }
+            }
+
+            // Current exit basis if closed right now: BUY short_venue @ ask, SELL long_venue @ bid (USD-normalized)
             let exit_basis_bps = {
                 let books = self.books.read();
                 let sb = books
@@ -1721,7 +1804,11 @@ impl FundingCarryEngine {
                     .get(&(pos.long_venue, pos.symbol.clone()))
                     .and_then(|b| b.bbo());
                 match (sb, lb) {
-                    (Some(s), Some(l)) if s.ask_px > 0.0 => (l.bid_px / s.ask_px - 1.0) * 1e4,
+                    (Some(s), Some(l)) if s.ask_px > 0.0 => {
+                        let s_ask_usd = venue_price_to_usd(pos.short_venue, s.ask_px, usdt_usd_rate);
+                        let l_bid_usd = venue_price_to_usd(pos.long_venue, l.bid_px, usdt_usd_rate);
+                        (l_bid_usd / s_ask_usd - 1.0) * 1e4
+                    }
                     _ => -pos.entry_basis_bps,
                 }
             };
@@ -1976,13 +2063,16 @@ impl FundingCarryEngine {
         let px1 = out1.avg_px.unwrap_or(px1_ref);
         let px2 = out2.avg_px.unwrap_or(px2_ref);
         let (short_px, long_px) = if short_first { (px1, px2) } else { (px2, px1) };
-        let actual_basis_bps = (short_px / long_px - 1.0) * 1e4;
-        let notional = matched_qty * 0.5 * (short_px + long_px);
+        let usdt_fx = *self.usdt_usd_rate.lock();
+        let short_usd = venue_price_to_usd(q.short_venue, short_px, usdt_fx);
+        let long_usd = venue_price_to_usd(q.long_venue, long_px, usdt_fx);
+        let actual_basis_bps = (short_usd / long_usd - 1.0) * 1e4;
+        let notional = matched_qty * 0.5 * (short_usd + long_usd);
         let now = now_us();
 
         // Record trade telemetry
-        let fee1 = out1.filled_qty * px1 * (spec1.taker_fee_bps / 1e4);
-        let fee2 = out2.filled_qty * px2 * (spec2.taker_fee_bps / 1e4);
+        let fee1 = out1.filled_qty * venue_price_to_usd(v1, px1, usdt_fx) * (spec1.taker_fee_bps / 1e4);
+        let fee2 = out2.filled_qty * venue_price_to_usd(v2, px2, usdt_fx) * (spec2.taker_fee_bps / 1e4);
         let net_entry_bps = actual_basis_bps - (spec1.taker_fee_bps + spec2.taker_fee_bps);
         self.telemetry.record_trade(TradeLogRecord {
             ts_us: now,
@@ -2163,8 +2253,13 @@ impl FundingCarryEngine {
         let px1 = out1.avg_px.unwrap_or(px1_ref);
         let px2 = out2.avg_px.unwrap_or(px2_ref);
         let (short_close_px, long_close_px) = if short_first { (px1, px2) } else { (px2, px1) };
-        let exit_basis_bps = (long_close_px / short_close_px - 1.0) * 1e4;
+        let usdt_fx = *self.usdt_usd_rate.lock();
+        let short_close_usd = venue_price_to_usd(pos.short_venue, short_close_px, usdt_fx);
+        let long_close_usd = venue_price_to_usd(pos.long_venue, long_close_px, usdt_fx);
+        let exit_basis_bps = (long_close_usd / short_close_usd - 1.0) * 1e4;
         let net_rt_bps = (pos.entry_basis_bps + exit_basis_bps) - pos.roundtrip_fee_bps;
+        let fee1 = out1.filled_qty * venue_price_to_usd(v1, px1, usdt_fx) * (spec1.taker_fee_bps / 1e4);
+        let fee2 = out2.filled_qty * venue_price_to_usd(v2, px2, usdt_fx) * (spec2.taker_fee_bps / 1e4);
 
         self.telemetry.record_trade(TradeLogRecord {
             ts_us: now_us(),
@@ -2176,8 +2271,8 @@ impl FundingCarryEngine {
             qty: out1.filled_qty.min(out2.filled_qty),
             maker_px: short_close_px,
             hedge_px: Some(long_close_px),
-            maker_fee_usd: out1.filled_qty * px1 * (spec1.taker_fee_bps / 1e4),
-            hedge_fee_usd: out2.filled_qty * px2 * (spec2.taker_fee_bps / 1e4),
+            maker_fee_usd: if short_first { fee1 } else { fee2 },
+            hedge_fee_usd: if short_first { fee2 } else { fee1 },
             gross_edge_bps: Some(pos.entry_basis_bps + exit_basis_bps),
             net_edge_bps: Some(net_rt_bps),
             fill_recv_to_hedge_send_ms: ((out2.send_ts_us - out1.fill_ts_us).max(0) as f64) / 1000.0,
@@ -2202,7 +2297,12 @@ impl FundingCarryEngine {
         );
     }
 
-    fn refresh_kpis_and_persist(&self, quotes: &[CarryCandidateQuote], now: i64) {
+    fn refresh_kpis_and_persist(
+        &self,
+        quotes: &[CarryCandidateQuote],
+        now: i64,
+        usdt_usd_rate: f64,
+    ) {
         let (cnt, tot_ntl, w_live, w_hist, est_daily, top_log) = {
             let mut st = self.state.lock();
             st.updated_ts_us = now;
@@ -2210,6 +2310,7 @@ impl FundingCarryEngine {
             st.rebalance_interval_sec = self.cfg.rebalance_interval_sec;
             st.max_active_positions = self.cfg.max_active_positions;
             st.position_notional_usd = self.cfg.position_notional_usd;
+            st.usdt_usd_rate = usdt_usd_rate;
 
             let tot_ntl: f64 = st.active_positions.iter().map(|p| p.notional_usd).sum();
             let (w_live, w_hist) = if tot_ntl > 1e-6 {
@@ -2268,13 +2369,14 @@ impl FundingCarryEngine {
 
         self.persist_state();
         info!(
-            "[CARRY-SCAN] active={}/{} notional=${:.0}/leg w_apr={:+.1}% (hist={:+.1}%) est_day=${:+.2} | top=[{}]",
+            "[CARRY-SCAN] active={}/{} notional=${:.0}/leg w_apr={:+.1}% (hist={:+.1}%) est_day=${:+.2} usdt_fx={:+.1}bp | top=[{}]",
             cnt,
             self.cfg.max_active_positions,
             tot_ntl,
             w_live,
             w_hist,
             est_daily,
+            (usdt_usd_rate - 1.0) * 1e4,
             top_log
         );
     }
@@ -2786,5 +2888,66 @@ mod tests {
         assert!(prefer_short_leg_first(VenueId::HlMain, VenueId::LighterMain));
         assert!(!prefer_short_leg_first(VenueId::LighterMain, VenueId::HlMain));
         assert!(prefer_short_leg_first(VenueId::Arcus, VenueId::LighterRh));
+    }
+
+    #[test]
+    fn test_popdex_usdt_fx_normalization_blocks_discounted_shorts_and_keeps_rt_basis_exact() {
+        let mut cfg = test_cfg();
+        cfg.max_entry_adverse_basis_bps = 6.0;
+        let sf = VenueFundingData {
+            live_apr_pct: 50.0,
+            avg24_apr_pct: 40.0,
+            avg72_apr_pct: 40.0,
+            vol_24h_usd: Some(500_000.0),
+            has_hist: true,
+        };
+        let lf = VenueFundingData {
+            live_apr_pct: 0.0,
+            avg24_apr_pct: 0.0,
+            avg72_apr_pct: 0.0,
+            vol_24h_usd: Some(500_000.0),
+            has_hist: true,
+        };
+        // USDT at -12bp discount (1 USDT = 0.9988 USDC).
+        // Raw PopDEX bid = 0.09883 USDT, Lighter ask = 0.09882 USDC looks like +1.0bp raw,
+        // but in USD PopDEX is actually -11.0bp cheap -> MUST be rejected!
+        let fx = 0.9988;
+        let s_usd = venue_price_to_usd(VenueId::PopDex, 0.09883, fx);
+        let l_usd = venue_price_to_usd(VenueId::LighterMain, 0.09882, fx);
+        let q_short_pd = score_carry_pair(
+            &cfg,
+            "ARB",
+            VenueId::PopDex,
+            VenueId::LighterMain,
+            &sf,
+            &lf,
+            s_usd,
+            l_usd,
+            2.0,
+            2.0,
+            1000.0,
+            1000.0,
+            3.2,
+            2.8,
+        );
+        assert!(!q_short_pd.eligible);
+        assert!(q_short_pd.entry_basis_bps < -10.0, "got {}", q_short_pd.entry_basis_bps);
+        assert!((q_short_pd.roundtrip_fee_bps - 12.0).abs() < 1e-9);
+
+        // Opposite direction (SHORT HL USDC / LONG PopDEX USDT) at same raw prices gets +11bp USD edge!
+        let s_hl_usd = venue_price_to_usd(VenueId::HlMain, 353.073, fx);
+        let l_pd_usd = venue_price_to_usd(VenueId::PopDex, 353.100, fx);
+        let ent_bps = (s_hl_usd / l_pd_usd - 1.0) * 1e4;
+        assert!(ent_bps > 10.0, "expected > +10bp, got {}", ent_bps);
+
+        // Verify round-trip USD basis matches exact (S0 - S1)*fx + (L1 - L0) when closing at parity:
+        let s0 = 0.09883;
+        let l0 = 0.09882;
+        let s1 = 0.10000;
+        let l1 = 0.10000 * fx; // parity at exit
+        let ent = (venue_price_to_usd(VenueId::PopDex, s0, fx) / l0 - 1.0) * 1e4;
+        let ex = (l1 / venue_price_to_usd(VenueId::PopDex, s1, fx) - 1.0) * 1e4;
+        let exact_pnl_bps = ((s0 - s1) * fx + (l1 - l0)) / l0 * 1e4;
+        assert!(((ent + ex) - exact_pnl_bps).abs() < 0.2, "rt={} vs exact={}", ent + ex, exact_pnl_bps);
     }
 }

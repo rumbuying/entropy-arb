@@ -58,6 +58,9 @@ pub struct LighterVenue {
     nonce_lock: AsyncMutex<()>,
     pacer: SlidingPacer,
     stream_ok: Arc<AtomicBool>,
+    /// Account-tier fees fetched from `/api/v1/accountLimits` (`current_maker_fee_tick` / `current_taker_fee_tick` / 100.0).
+    /// Standard accounts = (0.0, 0.0); Advanced accounts = (0.40, 2.80) bp.
+    account_fee_bps: Arc<RwLock<(f64, f64)>>,
 }
 
 impl LighterVenue {
@@ -123,7 +126,58 @@ impl LighterVenue {
             nonce_lock: AsyncMutex::new(()),
             pacer: SlidingPacer::new(rpm, Duration::from_secs(60), Duration::from_millis(800)),
             stream_ok: Arc::new(AtomicBool::new(false)),
+            account_fee_bps: Arc::new(RwLock::new((0.0, 0.0))),
         })
+    }
+
+    async fn fetch_account_fee_bps(&self) -> Option<(f64, f64)> {
+        let signer = self.signer.as_ref()?;
+        let auth = match signer.create_auth_token(300).await {
+            Ok(t) => t,
+            Err(e) => {
+                warn!("[{}] accountLimits auth token failed: {e}", self.venue_id);
+                return None;
+            }
+        };
+        let url = format!(
+            "{}/api/v1/accountLimits?account_index={}",
+            self.rest_url, signer.account_index
+        );
+        let resp = match self
+            .http
+            .get(&url)
+            .header("Authorization", auth)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("[{}] accountLimits request failed: {e}", self.venue_id);
+                return None;
+            }
+        };
+        if !resp.status().is_success() {
+            warn!(
+                "[{}] accountLimits HTTP {} — keeping cached fee tier",
+                self.venue_id,
+                resp.status()
+            );
+            return None;
+        }
+        let val: Value = match resp.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("[{}] accountLimits JSON parse failed: {e}", self.venue_id);
+                return None;
+            }
+        };
+        let (maker_bps, taker_bps, tier) = parse_account_fee_bps(&val)?;
+        *self.account_fee_bps.write() = (maker_bps, taker_bps);
+        info!(
+            "[{}] account fee tier={} maker={:.2}bp taker={:.2}bp",
+            self.venue_id, tier, maker_bps, taker_bps
+        );
+        Some((maker_bps, taker_bps))
     }
 
     async fn alloc_nonce(&self, force_fresh: bool) -> Result<i64> {
@@ -227,6 +281,25 @@ fn j_f64(v: Option<&Value>) -> f64 {
     }
 }
 
+/// Parse Lighter `/api/v1/accountLimits` account-tier fee ticks into basis points.
+/// Lighter encodes fee ticks in 1e-6 units (`0.01 bp` per tick): e.g. 40 -> 0.40 bp, 280 -> 2.80 bp.
+fn parse_account_fee_bps(val: &Value) -> Option<(f64, f64, String)> {
+    let m_tick = val.get("current_maker_fee_tick")?;
+    let t_tick = val.get("current_taker_fee_tick")?;
+    let maker_bps = (j_f64(Some(m_tick)) / 100.0).max(0.0);
+    let taker_bps = (j_f64(Some(t_tick)) / 100.0).max(0.0);
+    if !maker_bps.is_finite() || !taker_bps.is_finite() {
+        return None;
+    }
+    let tier = val
+        .get("user_tier_name")
+        .or_else(|| val.get("user_tier"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    Some((maker_bps, taker_bps, tier))
+}
+
 #[async_trait]
 impl VolVenue for LighterVenue {
     fn venue_id(&self) -> VenueId {
@@ -246,6 +319,10 @@ impl VolVenue for LighterVenue {
     }
 
     async fn load_markets(&self) -> Result<Vec<InstrumentSpec>> {
+        let (acct_maker_bps, acct_taker_bps) = self
+            .fetch_account_fee_bps()
+            .await
+            .unwrap_or_else(|| *self.account_fee_bps.read());
         let val: Value = self
             .http
             .get(format!("{}/api/v1/orderBookDetails", self.rest_url))
@@ -298,6 +375,8 @@ impl VolVenue for LighterVenue {
                     20.0
                 };
                 let canon = canonical_symbol(native);
+                let market_maker_bps = (j_f64(row.get("maker_fee")) * 1e4).max(0.0);
+                let market_taker_bps = (j_f64(row.get("taker_fee")) * 1e4).max(0.0);
                 let spec = InstrumentSpec {
                     venue: self.venue_id,
                     symbol: canon.clone(),
@@ -310,8 +389,8 @@ impl VolVenue for LighterVenue {
                     min_qty,
                     min_notional,
                     max_leverage: max_lev,
-                    maker_fee_bps: 0.0,
-                    taker_fee_bps: 0.0,
+                    maker_fee_bps: market_maker_bps.max(acct_maker_bps),
+                    taker_fee_bps: market_taker_bps.max(acct_taker_bps),
                 };
                 s_guard.insert((self.venue_id, canon.clone()), spec.clone());
                 m_guard.insert(mid, canon.clone());
@@ -964,6 +1043,14 @@ impl LighterVenue {
                                 let tif = o.get("time_in_force").and_then(|v| v.as_str()).unwrap_or("");
                                 let is_maker = !tif.eq_ignore_ascii_case("immediate-or-cancel")
                                     && !tif.eq_ignore_ascii_case("ioc");
+                                let (maker_bps, taker_bps) = self
+                                    .specs
+                                    .read()
+                                    .get(&(self.venue_id, sym.clone()))
+                                    .map(|s| (s.maker_fee_bps, s.taker_fee_bps))
+                                    .unwrap_or_else(|| *self.account_fee_bps.read());
+                                let fee_bps = if is_maker { maker_bps } else { taker_bps };
+                                let fee_usd = (px * delta).abs() * (fee_bps / 1e4);
                                 let trade_id = format!("lt:{}:{oidx}:{cum_filled:.8}", self.venue_id);
                                 let _ = tx
                                     .send(VenueEvent::Fill(FillEvent {
@@ -975,7 +1062,7 @@ impl LighterVenue {
                                         side: if is_ask { Side::Sell } else { Side::Buy },
                                         price: px,
                                         qty: delta,
-                                        fee_usd: 0.0,
+                                        fee_usd,
                                         is_maker,
                                         ts_ms: now_ms(),
                                     }))
@@ -1073,5 +1160,119 @@ mod tests {
         let b2 = bbos.read().get(&(VenueId::Lighter, "ETH".into())).copied().unwrap();
         assert!((b2.bid - 1354.5).abs() < 1e-6);
         assert!((b2.ask - 1355.5).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn lighter_account_tier_fees_apply_to_maker_and_taker_fills() {
+        let adv = json!({
+            "code": 200,
+            "user_tier_name": "advanced",
+            "current_maker_fee_tick": 40,
+            "current_taker_fee_tick": 280
+        });
+        let (m, t, tier) = parse_account_fee_bps(&adv).unwrap();
+        assert_eq!(tier, "advanced");
+        assert!((m - 0.40).abs() < 1e-9);
+        assert!((t - 2.80).abs() < 1e-9);
+
+        let std_tier = json!({
+            "code": 200,
+            "user_tier_name": "standard",
+            "current_maker_fee_tick": 0,
+            "current_taker_fee_tick": 0
+        });
+        let (m0, t0, _) = parse_account_fee_bps(&std_tier).unwrap();
+        assert_eq!(m0, 0.0);
+        assert_eq!(t0, 0.0);
+
+        let specs: SharedSpecs = Arc::new(RwLock::new(HashMap::new()));
+        let bbos: SharedBbos = Arc::new(RwLock::new(HashMap::new()));
+        let venue = LighterVenue::new(
+            VenueId::Lighter,
+            None,
+            None,
+            None,
+            None,
+            true,
+            12,
+            specs.clone(),
+            bbos.clone(),
+        )
+        .unwrap();
+        specs.write().insert(
+            (VenueId::Lighter, "BTC".into()),
+            InstrumentSpec {
+                venue: VenueId::Lighter,
+                symbol: "BTC".into(),
+                venue_symbol: "BTC".into(),
+                market_id: 1,
+                tick_size: 0.1,
+                qty_step: 0.0001,
+                price_decimals: 1,
+                size_decimals: 4,
+                min_qty: 0.0001,
+                min_notional: 10.0,
+                max_leverage: 20.0,
+                maker_fee_bps: m,
+                taker_fee_bps: t,
+            },
+        );
+        venue.market_id_to_sym.write().insert(1, "BTC".into());
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut books = HashMap::new();
+
+        // Maker PostOnly fill ($200 notional @ 0.40bp = $0.008)
+        let maker_msg = json!({
+            "type": "update/account_orders",
+            "channel": "account_orders:1:761752",
+            "orders": {
+                "1": [{
+                    "order_index": 1001,
+                    "client_order_index": 9001,
+                    "status": "filled",
+                    "is_ask": false,
+                    "time_in_force": "post-only",
+                    "filled_base_amount": "0.005",
+                    "filled_quote_amount": "200.0",
+                    "price": "40000.0"
+                }]
+            }
+        });
+        venue.handle_ws_msg(&maker_msg, &mut books, &tx).await;
+        match rx.recv().await.unwrap() {
+            VenueEvent::Fill(f) => {
+                assert!(f.is_maker);
+                assert!((f.fee_usd - 0.008).abs() < 1e-9, "got {}", f.fee_usd);
+            }
+            other => panic!("expected maker fill, got {:?}", other),
+        }
+        let _ = rx.recv().await; // OrderClosed
+
+        // Taker IOC fill ($200 notional @ 2.80bp = $0.056)
+        let taker_msg = json!({
+            "type": "update/account_orders",
+            "channel": "account_orders:1:761752",
+            "orders": {
+                "1": [{
+                    "order_index": 1002,
+                    "client_order_index": 9002,
+                    "status": "filled",
+                    "is_ask": true,
+                    "time_in_force": "immediate-or-cancel",
+                    "filled_base_amount": "0.005",
+                    "filled_quote_amount": "200.0",
+                    "price": "40000.0"
+                }]
+            }
+        });
+        venue.handle_ws_msg(&taker_msg, &mut books, &tx).await;
+        match rx.recv().await.unwrap() {
+            VenueEvent::Fill(f) => {
+                assert!(!f.is_maker);
+                assert!((f.fee_usd - 0.056).abs() < 1e-9, "got {}", f.fee_usd);
+            }
+            other => panic!("expected taker fill, got {:?}", other),
+        }
     }
 }
