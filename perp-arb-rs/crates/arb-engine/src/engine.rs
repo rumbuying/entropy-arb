@@ -481,10 +481,12 @@ impl ArbEngine {
         // Spawn Mode A 24/7 Funding Carry Allocator in background (never blocks Mode B hot loop!)
         if let Some(carry) = &self.carry {
             info!(
-                "[engine] spawning Mode A FundingCarryEngine (interval={}s max_pos={} notional=${:.0})",
+                "[engine] spawning Mode A FundingCarryEngine (interval={}s max_cr={} max_eq={} notional=${:.0} maker_exec={})",
                 self.cfg.carry.rebalance_interval_sec,
                 self.cfg.carry.max_active_positions,
-                self.cfg.carry.position_notional_usd
+                self.cfg.carry.max_equity_positions,
+                self.cfg.carry.position_notional_usd,
+                self.cfg.carry.maker_exec_enabled
             );
             carry.spawn(shutdown.clone());
         }
@@ -795,6 +797,9 @@ impl ArbEngine {
                 self.risk.lock().set_venue_circuit(vid, false);
             }
             PrivateEvent::OrderUpdate(u) => {
+                if let Some(carry) = &self.carry {
+                    carry.on_order_update(&u);
+                }
                 self.oms.lock().on_order_update(
                     u.venue,
                     &u.symbol,
@@ -825,6 +830,14 @@ impl ArbEngine {
                     &fill.order_id,
                     fill.qty_delta,
                 );
+
+                // 1b. Route fills belonging to an in-flight Mode A Carry Maker order in 0ms
+                //     and stop immediately so Mode B NEVER double-hedges a Carry fill!
+                if let Some(carry) = &self.carry {
+                    if carry.on_fill(&fill) {
+                        return;
+                    }
+                }
 
                 // 2. If this was a Maker fill on a configured maker venue -> 0ms immediate hedge!
                 if let Some(sc) = self.sym_map.get(&fill.symbol).cloned() {
@@ -1893,6 +1906,9 @@ impl ArbEngine {
 
     async fn emergency_cancel_all_makers(&self, reason: &str) {
         warn!("[SAFETY] emergency_cancel_all_makers triggered ({})", reason);
+        if let Some(carry) = &self.carry {
+            carry.cancel_active_maker().await;
+        }
         let mut futs = Vec::new();
         for (&vid, adp) in &self.adapters {
             if adp.supports_maker() && self.is_mode_b_maker_venue(vid) {
@@ -2082,10 +2098,16 @@ impl ArbEngine {
             });
         }
         // Audit live open orders ONLY on active Mode B maker venues every reconcile cycle
+        // (preserving any in-flight Mode A Carry Maker order IDs so they are never falsely pruned!).
         if !self.shadow_mode {
             for (&vid, adp) in &self.adapters {
                 if adp.supports_maker() && self.is_mode_b_maker_venue(vid) {
-                    let tracked_ids = self.oms.lock().tracked_order_ids(vid);
+                    let mut tracked_ids = self.oms.lock().tracked_order_ids(vid);
+                    if let Some(carry) = &self.carry {
+                        for oid in carry.active_maker_order_ids(vid) {
+                            tracked_ids.insert(oid);
+                        }
+                    }
                     let pruned = adp.audit_orphan_orders(&tracked_ids).await;
                     if pruned > 0 {
                         warn!("[AUDIT] pruned {} orphan order(s) on {}", pruned, vid);

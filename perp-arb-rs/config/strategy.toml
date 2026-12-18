@@ -16,7 +16,8 @@ ignored_symbols = ["ETH", "SOL", "XRP", "BTC", "SPY", "QQQ", "META", "TSLA", "AM
 vol_ledger_path = "/root/code/entropy/perp-vol-rs/data/venue-ledger.json"
 
 [risk]
-min_free_margin_ratio = 0.28
+# 0.35 (with projected post-open floor 0.30) keeps >= 5% buffer above co-located perp-vol-rs (0.30)
+min_free_margin_ratio = 0.35
 max_net_exposure_usd = 300.0
 max_global_exposure_usd = 500.0
 daily_loss_limit_usd = 25.0
@@ -32,8 +33,25 @@ symbol_cooldown_sec = 300
 [carry]
 enabled = true
 rebalance_interval_sec = 300
-max_active_positions = 7
-position_notional_usd = 250.0
+# Crypto slots (10) + dedicated US-Equity slots (3, never crowded out by Crypto!)
+max_active_positions = 10
+max_equity_positions = 3
+# APR-tiered per-leg sizing: >=60% (hist>=30%) -> $380, 30-60% -> $300, <30% -> $220
+position_notional_usd = 300.0
+high_apr_threshold_pct = 60.0
+high_apr_notional_usd = 380.0
+low_apr_threshold_pct = 30.0
+low_apr_notional_usd = 220.0
+# Boot-time cross-venue auto-discovery (strictly skips ignored_symbols & Bulk!)
+auto_discover_candidates = true
+auto_discover_max_crypto = 55
+auto_discover_max_equity = 15
+auto_discover_min_24h_vol_usd = 100000.0
+# Low-frequency passive Maker ALO on non-Lighter leg + 1-shot Taker hedge (zero Lighter Nonce/RPM churn!)
+maker_exec_enabled = true
+maker_wait_secs = 25
+maker_requote_interval_secs = 8
+maker_fallback_to_taker_on_close = true
 min_entry_apr_pct = 25.0
 min_hist_apr_pct = 15.0
 exit_apr_pct = 6.0

@@ -359,17 +359,31 @@ impl RiskManager {
         {
             return Err("lighter_rate_limit_reserve");
         }
-        // Require free margin ratio >= min_free_margin_ratio AND >= notional / 2.5 free collateral per leg
+        // Require free margin ratio >= min_free_margin_ratio, projected post-open free margin ratio
+        // >= (min_free_margin_ratio - 0.05) (protects co-located perp-vol-rs 30% floor when arb uses 35%),
+        // AND >= notional / 2.5 free collateral per leg.
         let req_free = (notional_usd / 2.5).max(35.0);
+        let est_im = notional_usd * 0.20; // conservative 5x IMR projection
+        let min_post_ratio = (self.cfg.min_free_margin_ratio - 0.05).max(0.20);
         for v in [short_venue, long_venue] {
-            if let Some(ratio) = self.effective_free_margin_ratio(v) {
+            let ratio_opt = self.effective_free_margin_ratio(v);
+            let free_opt = self.effective_free_collateral(v);
+            if let Some(ratio) = ratio_opt {
                 if ratio < self.cfg.min_free_margin_ratio {
                     return Err("low_free_margin");
                 }
             }
-            if let Some(free) = self.effective_free_collateral(v) {
+            if let Some(free) = free_opt {
                 if free < req_free {
                     return Err("low_free_collateral");
+                }
+                if let Some(ratio) = ratio_opt {
+                    if ratio > 1e-6 {
+                        let est_eq = free / ratio;
+                        if est_eq > 1e-6 && ((free - est_im) / est_eq) < min_post_ratio {
+                            return Err("low_post_open_free_margin");
+                        }
+                    }
                 }
             }
         }

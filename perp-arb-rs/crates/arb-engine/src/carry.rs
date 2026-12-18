@@ -1,7 +1,7 @@
 use crate::risk::RiskManager;
 use arb_core::{
-    now_ms, now_us, AssetClass, CarryCandidateConfig, CarryStrategyConfig, InstrumentSpec, Side,
-    UsEquitySession, VenueId,
+    now_ms, now_us, AssetClass, BboSnapshot, CarryCandidateConfig, CarryStrategyConfig, FillEvent,
+    InstrumentSpec, OrderStatus, OrderUpdateEvent, Side, UsEquitySession, VenueId,
 };
 use arb_telemetry::{Telemetry, TradeLogRecord};
 use arb_venues::arcus::ARCUS_REST_URL;
@@ -10,7 +10,7 @@ use arb_venues::lighter::{LIGHTER_MAIN_REST_URL, LIGHTER_RH_REST_URL};
 use arb_venues::popdex::{
     fetch_popdex_all_tickers, fetch_popdex_funding_history, POPDEX_USER_AGENT,
 };
-use arb_venues::{ExchangeAdapter, SharedBooks, SharedSpecs, TakerOrderReq};
+use arb_venues::{ExchangeAdapter, MakerOrderReq, SharedBooks, SharedSpecs, TakerOrderReq};
 use chrono::Utc;
 use parking_lot::Mutex;
 use reqwest::Client;
@@ -19,8 +19,8 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::watch;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, info, warn};
 
 const HOURS_PER_YEAR: f64 = 8760.0;
@@ -28,6 +28,518 @@ const BINANCE_USDCUSDT_URL: &str = "https://api.binance.com/api/v3/ticker/bookTi
 
 fn default_usdt_usd_rate() -> f64 {
     1.0
+}
+
+fn default_asset_class_crypto() -> AssetClass {
+    AssetClass::Crypto
+}
+
+pub fn is_lighter_venue(v: VenueId) -> bool {
+    matches!(v, VenueId::LighterMain | VenueId::LighterRh)
+}
+
+/// Choose which leg should execute as passive Maker ALO (`Some(true)` = short leg, `Some(false)` = long leg).
+/// NEVER picks Lighter (`LighterMain` / `LighterRh`) so shared Lighter Nonce/RPM with `perp-vol-rs` stays clean!
+#[allow(clippy::too_many_arguments)]
+pub fn choose_maker_leg(
+    short_venue: VenueId,
+    long_venue: VenueId,
+    short_maker_fee_bps: f64,
+    short_taker_fee_bps: f64,
+    long_maker_fee_bps: f64,
+    long_taker_fee_bps: f64,
+    short_spread_bps: f64,
+    long_spread_bps: f64,
+) -> Option<bool> {
+    let s_ok = !is_lighter_venue(short_venue) && short_venue != VenueId::BinanceF;
+    let l_ok = !is_lighter_venue(long_venue) && long_venue != VenueId::BinanceF;
+    match (s_ok, l_ok) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        (false, false) => None,
+        (true, true) => {
+            let s_save = (short_taker_fee_bps - short_maker_fee_bps).max(0.0);
+            let l_save = (long_taker_fee_bps - long_maker_fee_bps).max(0.0);
+            if (s_save - l_save).abs() > 0.25 {
+                Some(s_save > l_save)
+            } else {
+                Some(short_spread_bps >= long_spread_bps)
+            }
+        }
+    }
+}
+
+/// APR-tiered notional sizing: allocate larger per-leg size to high-conviction high-APR spreads
+/// and smaller size to marginal APR spreads while preserving `position_notional_usd` for the mid tier.
+pub fn target_notional_for_apr(
+    cfg: &CarryStrategyConfig,
+    composite_apr_pct: f64,
+    hist_apr_pct: f64,
+) -> f64 {
+    if cfg.high_apr_notional_usd > 0.0
+        && composite_apr_pct >= cfg.high_apr_threshold_pct
+        && hist_apr_pct >= 30.0
+    {
+        cfg.high_apr_notional_usd
+    } else if cfg.low_apr_notional_usd > 0.0 && composite_apr_pct < cfg.low_apr_threshold_pct {
+        cfg.low_apr_notional_usd
+    } else {
+        cfg.position_notional_usd
+    }
+}
+
+pub fn target_notional_for_quote(cfg: &CarryStrategyConfig, q: &CarryCandidateQuote) -> f64 {
+    target_notional_for_apr(cfg, q.composite_apr_pct, q.hist_apr_pct)
+}
+
+/// Passive ALO maker quote price: join best ask (sell) / best bid (buy), stepping 1 tick inside
+/// on wide spreads (>= 6bp) when the venue has a fixed tick_size and doing so never crosses the book.
+pub fn calc_passive_maker_px(side: Side, bbo: &BboSnapshot, spec: &InstrumentSpec) -> f64 {
+    match side {
+        Side::Sell => {
+            let raw = if spec.tick_size > 0.0
+                && bbo.spread_bps >= 6.0
+                && (bbo.ask_px - spec.tick_size) > bbo.bid_px + 1e-12
+            {
+                bbo.ask_px - spec.tick_size
+            } else {
+                bbo.ask_px
+            };
+            spec.round_price(raw, true)
+        }
+        Side::Buy => {
+            let raw = if spec.tick_size > 0.0
+                && bbo.spread_bps >= 6.0
+                && (bbo.bid_px + spec.tick_size) < bbo.ask_px - 1e-12
+            {
+                bbo.bid_px + spec.tick_size
+            } else {
+                bbo.bid_px
+            };
+            spec.round_price(raw, false)
+        }
+    }
+}
+
+fn has_valid_venue_pair(venues: &[VenueId]) -> bool {
+    let non_lighter = venues
+        .iter()
+        .filter(|&&v| !is_lighter_venue(v) && v != VenueId::BinanceF)
+        .count();
+    let lighter = venues.iter().filter(|&&v| is_lighter_venue(v)).count();
+    non_lighter >= 2 || (non_lighter >= 1 && lighter >= 1)
+}
+
+/// Pure candidate merger: preserves all explicit config entries (enriching their venue lists from live catalogs),
+/// strictly respects `excluded` (protecting `perp-vol-rs` & active Mode B), and appends top liquid cross-venue
+/// Crypto & US-Equity overlaps up to `max_crypto` / `max_equity`.
+pub fn merge_discovered_candidates(
+    existing: &[CarryCandidateConfig],
+    mut discovered_crypto: Vec<(String, Vec<VenueId>, f64)>,
+    mut discovered_equity: Vec<(String, Vec<VenueId>, f64)>,
+    excluded: &HashSet<String>,
+    max_crypto: usize,
+    max_equity: usize,
+) -> Vec<CarryCandidateConfig> {
+    let mut disc_venues: HashMap<String, Vec<VenueId>> = HashMap::new();
+    for (s, vs, _) in discovered_crypto.iter().chain(discovered_equity.iter()) {
+        disc_venues.insert(s.to_uppercase(), vs.clone());
+    }
+
+    let mut out: Vec<CarryCandidateConfig> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut crypto_cnt = 0usize;
+    let mut equity_cnt = 0usize;
+
+    for orig in existing {
+        let su = orig.symbol.to_uppercase();
+        if excluded.contains(&su) || !seen.insert(su.clone()) {
+            continue;
+        }
+        let mut c = orig.clone();
+        c.symbol = su.clone();
+        if let Some(extra_vs) = disc_venues.get(&su) {
+            for &v in extra_vs {
+                if !c.venues.contains(&v) {
+                    c.venues.push(v);
+                }
+            }
+        }
+        match c.asset_class {
+            AssetClass::Crypto => crypto_cnt += 1,
+            AssetClass::UsEquity => equity_cnt += 1,
+        }
+        out.push(c);
+    }
+
+    let sort_by_richness = |a: &(String, Vec<VenueId>, f64), b: &(String, Vec<VenueId>, f64)| {
+        b.1.len()
+            .cmp(&a.1.len())
+            .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.0.cmp(&b.0))
+    };
+    discovered_crypto.sort_by(sort_by_richness);
+    discovered_equity.sort_by(sort_by_richness);
+
+    for (sym, venues, _) in discovered_crypto {
+        if crypto_cnt >= max_crypto {
+            break;
+        }
+        let su = sym.to_uppercase();
+        if excluded.contains(&su) || !has_valid_venue_pair(&venues) || !seen.insert(su.clone()) {
+            continue;
+        }
+        out.push(CarryCandidateConfig {
+            symbol: su,
+            venues,
+            asset_class: AssetClass::Crypto,
+            lighter_symbol: None,
+            lighter_main_symbol: None,
+            arcus_symbol: None,
+            entropy_symbol: None,
+            popdex_symbol: None,
+        });
+        crypto_cnt += 1;
+    }
+
+    for (sym, venues, _) in discovered_equity {
+        if equity_cnt >= max_equity {
+            break;
+        }
+        let su = sym.to_uppercase();
+        if excluded.contains(&su) || !has_valid_venue_pair(&venues) || !seen.insert(su.clone()) {
+            continue;
+        }
+        out.push(CarryCandidateConfig {
+            symbol: su,
+            venues,
+            asset_class: AssetClass::UsEquity,
+            lighter_symbol: None,
+            lighter_main_symbol: None,
+            arcus_symbol: None,
+            entropy_symbol: None,
+            popdex_symbol: None,
+        });
+        equity_cnt += 1;
+    }
+
+    out
+}
+
+/// Boot-time multi-venue market auto-discovery across HL Main, EntropyIo, Lighter-Main, Lighter-RH,
+/// Arcus, and PopDEX (never touches Bulk). Gracefully falls back to `cfg.candidates` on any REST error.
+pub async fn discover_carry_candidates(
+    cfg: &CarryStrategyConfig,
+    excluded: &HashSet<String>,
+    popdex_enabled: bool,
+    lighter_main_enabled: bool,
+) -> Vec<CarryCandidateConfig> {
+    let http = match Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent(POPDEX_USER_AGENT)
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return cfg.candidates.clone(),
+    };
+
+    let f_hl = async {
+        http.post(format!("{HL_API_URL}/info"))
+            .json(&json!({"type": "metaAndAssetCtxs"}))
+            .send()
+            .await
+            .ok()?
+            .json::<Value>()
+            .await
+            .ok()
+    };
+    let f_io = async {
+        http.post(format!("{HL_API_URL}/info"))
+            .json(&json!({"type": "metaAndAssetCtxs", "dex": "io"}))
+            .send()
+            .await
+            .ok()?
+            .json::<Value>()
+            .await
+            .ok()
+    };
+    let f_lm = async {
+        if !lighter_main_enabled {
+            return None;
+        }
+        http.get(format!("{LIGHTER_MAIN_REST_URL}/api/v1/orderBooks"))
+            .send()
+            .await
+            .ok()?
+            .json::<Value>()
+            .await
+            .ok()
+    };
+    let f_lrh = async {
+        http.get(format!("{LIGHTER_RH_REST_URL}/api/v1/orderBooks"))
+            .send()
+            .await
+            .ok()?
+            .json::<Value>()
+            .await
+            .ok()
+    };
+    let f_arc = async {
+        http.get(format!("{ARCUS_REST_URL}/v1/markets"))
+            .send()
+            .await
+            .ok()?
+            .json::<Value>()
+            .await
+            .ok()
+    };
+    let f_pd = async {
+        if !popdex_enabled {
+            return None;
+        }
+        fetch_popdex_all_tickers(&http).await.ok()
+    };
+
+    let (r_hl, r_io, r_lm, r_lrh, r_arc, r_pd) =
+        tokio::join!(f_hl, f_io, f_lm, f_lrh, f_arc, f_pd);
+
+    let clean_sym = |raw: &str| -> Option<String> {
+        let s = raw.trim().to_uppercase();
+        if s.is_empty()
+            || s.len() > 16
+            || s.contains('/')
+            || s.contains('-')
+            || s.contains(':')
+            || s.contains(' ')
+        {
+            None
+        } else {
+            Some(s)
+        }
+    };
+
+    let mut hl_vol: HashMap<String, f64> = HashMap::new();
+    if let Some(arr) = r_hl.as_ref().and_then(|v| v.as_array()) {
+        if arr.len() >= 2 {
+            if let (Some(uni), Some(ctxs)) = (
+                arr[0].get("universe").and_then(|u| u.as_array()),
+                arr[1].as_array(),
+            ) {
+                for (a, c) in uni.iter().zip(ctxs.iter()) {
+                    if a.get("isDelisted").and_then(|x| x.as_bool()).unwrap_or(false) {
+                        continue;
+                    }
+                    if let Some(sym) = a.get("name").and_then(|x| x.as_str()).and_then(clean_sym) {
+                        let vol = c
+                            .get("dayNtlVlm")
+                            .and_then(|x| x.as_str())
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.0);
+                        hl_vol.insert(sym, vol);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut io_vol: HashMap<String, f64> = HashMap::new();
+    if let Some(arr) = r_io.as_ref().and_then(|v| v.as_array()) {
+        if arr.len() >= 2 {
+            if let (Some(uni), Some(ctxs)) = (
+                arr[0].get("universe").and_then(|u| u.as_array()),
+                arr[1].as_array(),
+            ) {
+                for (a, c) in uni.iter().zip(ctxs.iter()) {
+                    if a.get("isDelisted").and_then(|x| x.as_bool()).unwrap_or(false) {
+                        continue;
+                    }
+                    let raw = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                    let tail = raw.split(':').last().unwrap_or(raw);
+                    if let Some(sym) = clean_sym(tail) {
+                        let vol = c
+                            .get("dayNtlVlm")
+                            .and_then(|x| x.as_str())
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.0);
+                        io_vol.insert(sym, vol);
+                    }
+                }
+            }
+        }
+    }
+
+    let parse_lighter = |resp: &Option<Value>| -> HashSet<String> {
+        let mut set = HashSet::new();
+        if let Some(obs) = resp
+            .as_ref()
+            .and_then(|v| v.get("order_books"))
+            .and_then(|x| x.as_array())
+        {
+            for ob in obs {
+                let active = ob.get("status").and_then(|s| s.as_str()) == Some("active");
+                let is_perp = ob
+                    .get("market_type")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("perp")
+                    == "perp";
+                let mid = ob.get("market_id").and_then(|x| x.as_i64()).unwrap_or(-1);
+                if active && is_perp && mid >= 0 && mid != 255 {
+                    if let Some(sym) = ob.get("symbol").and_then(|x| x.as_str()).and_then(clean_sym) {
+                        set.insert(sym);
+                    }
+                }
+            }
+        }
+        set
+    };
+    let lm_set = parse_lighter(&r_lm);
+    let lrh_set = parse_lighter(&r_lrh);
+
+    // Arcus: symbol -> (category, vol_24h)
+    let mut arc_map: HashMap<String, (String, f64)> = HashMap::new();
+    if let Some(val) = r_arc.as_ref() {
+        let list = val
+            .as_array()
+            .or_else(|| val.get("markets").and_then(|x| x.as_array()))
+            .or_else(|| val.get("data").and_then(|x| x.as_array()));
+        if let Some(arr) = list {
+            for m in arr {
+                let st = m.get("status").and_then(|x| x.as_str()).unwrap_or("");
+                if !st.eq_ignore_ascii_case("ONLINE") {
+                    continue;
+                }
+                let cat = m
+                    .get("category")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_uppercase();
+                let vol = m
+                    .get("volume24hNotional")
+                    .and_then(|x| {
+                        x.as_f64()
+                            .or_else(|| x.as_str().and_then(|s| s.parse::<f64>().ok()))
+                    })
+                    .unwrap_or(0.0);
+                if let Some(sym) = m.get("baseAsset").and_then(|x| x.as_str()).and_then(clean_sym) {
+                    arc_map.insert(sym, (cat, vol));
+                }
+            }
+        }
+    }
+
+    let mut pd_vol: HashMap<String, f64> = HashMap::new();
+    if let Some(tickers) = r_pd {
+        for t in tickers {
+            let trimmed = t
+                .symbol
+                .trim_end_matches("USDT")
+                .trim_end_matches("USDC");
+            if let Some(sym) = clean_sym(trimmed) {
+                pd_vol.insert(sym, t.turnover_24h);
+            }
+        }
+    }
+
+    let mut all_syms: HashSet<String> = HashSet::new();
+    all_syms.extend(hl_vol.keys().cloned());
+    all_syms.extend(io_vol.keys().cloned());
+    all_syms.extend(arc_map.keys().cloned());
+    all_syms.extend(pd_vol.keys().cloned());
+
+    let min_vol = cfg.auto_discover_min_24h_vol_usd.max(0.0);
+    let mut disc_crypto: Vec<(String, Vec<VenueId>, f64)> = Vec::new();
+    let mut disc_equity: Vec<(String, Vec<VenueId>, f64)> = Vec::new();
+
+    for sym in all_syms {
+        if excluded.contains(&sym) {
+            continue;
+        }
+        let arc_cat = arc_map.get(&sym).map(|(c, _)| c.as_str());
+        // Skip commodities & indices (keep strictly Crypto and US Equities)
+        if matches!(arc_cat, Some("COMMODITIES") | Some("INDICES") | Some("FOREX")) {
+            continue;
+        }
+
+        let is_equity = io_vol.contains_key(&sym)
+            || (arc_cat == Some("EQUITIES") && !hl_vol.contains_key(&sym));
+        let is_crypto = !is_equity && hl_vol.contains_key(&sym);
+
+        if !is_crypto && !is_equity {
+            continue;
+        }
+
+        let mut venues = Vec::new();
+        if is_crypto && hl_vol.contains_key(&sym) {
+            venues.push(VenueId::HlMain);
+        }
+        if is_equity && io_vol.contains_key(&sym) {
+            venues.push(VenueId::EntropyIo);
+        }
+        if lm_set.contains(&sym) {
+            venues.push(VenueId::LighterMain);
+        }
+        if lrh_set.contains(&sym) {
+            venues.push(VenueId::LighterRh);
+        }
+        if arc_map.contains_key(&sym) {
+            venues.push(VenueId::Arcus);
+        }
+        if pd_vol.contains_key(&sym) {
+            venues.push(VenueId::PopDex);
+        }
+
+        if !has_valid_venue_pair(&venues) {
+            continue;
+        }
+
+        let vol_score = if is_crypto {
+            let hv = hl_vol.get(&sym).copied().unwrap_or(0.0);
+            if hv < min_vol {
+                continue;
+            }
+            hv
+        } else {
+            let iv = io_vol.get(&sym).copied().unwrap_or(0.0);
+            let av = arc_map.get(&sym).map(|x| x.1).unwrap_or(0.0);
+            let pv = pd_vol.get(&sym).copied().unwrap_or(0.0);
+            let best_v = iv.max(av).max(pv);
+            if best_v < min_vol {
+                continue;
+            }
+            best_v
+        };
+
+        if is_crypto {
+            disc_crypto.push((sym, venues, vol_score));
+        } else {
+            disc_equity.push((sym, venues, vol_score));
+        }
+    }
+
+    let merged = merge_discovered_candidates(
+        &cfg.candidates,
+        disc_crypto,
+        disc_equity,
+        excluded,
+        cfg.auto_discover_max_crypto,
+        cfg.auto_discover_max_equity,
+    );
+    let n_cr = merged
+        .iter()
+        .filter(|c| c.asset_class == AssetClass::Crypto)
+        .count();
+    let n_eq = merged
+        .iter()
+        .filter(|c| c.asset_class == AssetClass::UsEquity)
+        .count();
+    info!(
+        "[CARRY-DISCOVER] merged {} candidates ({} crypto, {} us-equity) from live venues (excluded {} ignored/mode-b)",
+        merged.len(),
+        n_cr,
+        n_eq,
+        excluded.len()
+    );
+    merged
 }
 
 /// Convert a venue-quoted price to common USD/USDC units.
@@ -100,8 +612,14 @@ pub struct CarryPosition {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CarryCandidateQuote {
     pub symbol: String,
+    #[serde(default = "default_asset_class_crypto")]
+    pub asset_class: AssetClass,
     pub short_venue: VenueId,
     pub long_venue: VenueId,
+    #[serde(default)]
+    pub maker_leg: Option<VenueId>,
+    #[serde(default)]
+    pub target_notional_usd: f64,
     pub live_apr_pct: f64,
     pub hist24_apr_pct: f64,
     pub hist72_apr_pct: f64,
@@ -127,6 +645,8 @@ pub struct CarryStateFile {
     pub enabled: bool,
     pub rebalance_interval_sec: u64,
     pub max_active_positions: usize,
+    #[serde(default)]
+    pub max_equity_positions: usize,
     pub position_notional_usd: f64,
     pub portfolio_notional_usd: f64,
     pub weighted_live_apr_pct: f64,
@@ -268,7 +788,7 @@ pub fn evaluate_single_leg_safety(
     (ExitDecision::Hold, snap)
 }
 
-/// Pure scoring function for a `(short_venue, long_venue)` Carry pair (unit-testable).
+/// Pure scoring function for a `(short_venue, long_venue)` Carry pair (unit-testable, Taker-Taker defaults).
 #[allow(clippy::too_many_arguments)]
 pub fn score_carry_pair(
     cfg: &CarryStrategyConfig,
@@ -286,18 +806,101 @@ pub fn score_carry_pair(
     short_taker_fee_bps: f64,
     long_taker_fee_bps: f64,
 ) -> CarryCandidateQuote {
+    score_carry_pair_with_exec(
+        cfg,
+        symbol,
+        AssetClass::Crypto,
+        short_venue,
+        long_venue,
+        short_f,
+        long_f,
+        short_bid,
+        short_bid,
+        long_ask,
+        long_ask,
+        short_spread_bps,
+        long_spread_bps,
+        short_bid_depth_usd,
+        long_ask_depth_usd,
+        short_taker_fee_bps,
+        short_taker_fee_bps,
+        long_taker_fee_bps,
+        long_taker_fee_bps,
+    )
+}
+
+/// Execution-aware scoring function supporting both dual-Taker and Maker+Taker Carry execution.
+#[allow(clippy::too_many_arguments)]
+pub fn score_carry_pair_with_exec(
+    cfg: &CarryStrategyConfig,
+    symbol: &str,
+    asset_class: AssetClass,
+    short_venue: VenueId,
+    long_venue: VenueId,
+    short_f: &VenueFundingData,
+    long_f: &VenueFundingData,
+    short_bid: f64,
+    short_ask: f64,
+    long_bid: f64,
+    long_ask: f64,
+    short_spread_bps: f64,
+    long_spread_bps: f64,
+    short_bid_depth_usd: f64,
+    long_ask_depth_usd: f64,
+    short_maker_fee_bps: f64,
+    short_taker_fee_bps: f64,
+    long_maker_fee_bps: f64,
+    long_taker_fee_bps: f64,
+) -> CarryCandidateQuote {
     let live_apr = short_f.live_apr_pct - long_f.live_apr_pct;
     let hist24 = short_f.avg24_apr_pct - long_f.avg24_apr_pct;
     let hist72 = short_f.avg72_apr_pct - long_f.avg72_apr_pct;
     let hist_apr = 0.65 * hist24 + 0.35 * hist72;
     let composite_apr = 0.5 * live_apr + 0.5 * hist_apr;
 
-    let entry_basis_bps = if short_bid > 0.0 && long_ask > 0.0 {
-        (short_bid / long_ask - 1.0) * 1e4
+    let maker_choice = if cfg.maker_exec_enabled {
+        choose_maker_leg(
+            short_venue,
+            long_venue,
+            short_maker_fee_bps,
+            short_taker_fee_bps,
+            long_maker_fee_bps,
+            long_taker_fee_bps,
+            short_spread_bps,
+            long_spread_bps,
+        )
+    } else {
+        None
+    };
+
+    let maker_leg = match maker_choice {
+        Some(true) => Some(short_venue),
+        Some(false) => Some(long_venue),
+        None => None,
+    };
+
+    // Conservative execution prices: Maker leg assumes midpoint fill (half-spread capture),
+    // while Taker hedge leg crosses BBO (bid for short, ask for long).
+    let eff_short_px = match maker_choice {
+        Some(true) if short_bid > 0.0 && short_ask > 0.0 => 0.5 * (short_bid + short_ask),
+        _ => short_bid,
+    };
+    let eff_long_px = match maker_choice {
+        Some(false) if long_bid > 0.0 && long_ask > 0.0 => 0.5 * (long_bid + long_ask),
+        _ => long_ask,
+    };
+
+    let entry_basis_bps = if eff_short_px > 0.0 && eff_long_px > 0.0 {
+        (eff_short_px / eff_long_px - 1.0) * 1e4
     } else {
         -999.0
     };
-    let roundtrip_fee_bps = 2.0 * (short_taker_fee_bps + long_taker_fee_bps);
+
+    let roundtrip_fee_bps = match maker_choice {
+        Some(true) => 2.0 * (short_maker_fee_bps + long_taker_fee_bps),
+        Some(false) => 2.0 * (short_taker_fee_bps + long_maker_fee_bps),
+        None => 2.0 * (short_taker_fee_bps + long_taker_fee_bps),
+    };
     let est_cost_bps = (roundtrip_fee_bps - entry_basis_bps).max(0.0);
     let hourly_carry_bps = composite_apr.max(0.0) * 100.0 / HOURS_PER_YEAR;
     let payback_hours = if hourly_carry_bps > 1e-6 {
@@ -317,7 +920,30 @@ pub fn score_carry_pair(
         (None, None) => None,
     };
 
-    let req_depth = cfg.position_notional_usd * 1.25;
+    let target_notional_usd = target_notional_for_apr(cfg, composite_apr, hist_apr);
+    // Maker leg provides liquidity (wider passive spread up to 25bp is acceptable & profitable);
+    // Taker leg crosses the book and stays strictly capped at max_leg_spread_bps & full depth.
+    let short_max_spread = if maker_choice == Some(true) {
+        cfg.max_leg_spread_bps.max(25.0)
+    } else {
+        cfg.max_leg_spread_bps
+    };
+    let long_max_spread = if maker_choice == Some(false) {
+        cfg.max_leg_spread_bps.max(25.0)
+    } else {
+        cfg.max_leg_spread_bps
+    };
+    let req_short_depth = if maker_choice == Some(true) {
+        target_notional_usd * 0.50
+    } else {
+        target_notional_usd * 1.25
+    };
+    let req_long_depth = if maker_choice == Some(false) {
+        target_notional_usd * 0.50
+    } else {
+        target_notional_usd * 1.25
+    };
+
     let mut reason = "ok".to_string();
     let mut eligible = true;
 
@@ -339,13 +965,12 @@ pub fn score_carry_pair(
     } else if payback_hours > cfg.max_payback_hours {
         eligible = false;
         reason = format!("payback>{:.0}h", cfg.max_payback_hours);
-    } else if short_spread_bps > cfg.max_leg_spread_bps || long_spread_bps > cfg.max_leg_spread_bps
-    {
+    } else if short_spread_bps > short_max_spread || long_spread_bps > long_max_spread {
         eligible = false;
         reason = format!("spread>{:.0}bp", cfg.max_leg_spread_bps);
-    } else if short_bid_depth_usd < req_depth || long_ask_depth_usd < req_depth {
+    } else if short_bid_depth_usd < req_short_depth || long_ask_depth_usd < req_long_depth {
         eligible = false;
-        reason = format!("depth<${:.0}", req_depth);
+        reason = format!("depth<${:.0}", req_short_depth.max(req_long_depth));
     } else if let Some(v) = min_vol_usd {
         if v < cfg.min_24h_vol_usd {
             eligible = false;
@@ -355,8 +980,11 @@ pub fn score_carry_pair(
 
     CarryCandidateQuote {
         symbol: symbol.to_string(),
+        asset_class,
         short_venue,
         long_venue,
+        maker_leg,
+        target_notional_usd,
         live_apr_pct: live_apr,
         hist24_apr_pct: hist24,
         hist72_apr_pct: hist72,
@@ -516,6 +1144,18 @@ pub fn compute_common_qty(
     }
 }
 
+/// Tracks an in-flight passive Carry Maker ALO order so `ArbEngine::handle_private_event`
+/// delivers fills in 0ms directly to Carry (never double-hedged by Mode B, never pruned by orphan audit).
+struct ActiveCarryMaker {
+    venue: VenueId,
+    symbol: String,
+    side: Side,
+    cloid: String,
+    order_id: Option<String>,
+    fill_tx: mpsc::UnboundedSender<FillEvent>,
+    status_tx: watch::Sender<Option<OrderStatus>>,
+}
+
 /// Mode A — 24/7 Cross-Venue Funding-Rate + Basis Carry Allocator.
 pub struct FundingCarryEngine {
     cfg: CarryStrategyConfig,
@@ -536,6 +1176,8 @@ pub struct FundingCarryEngine {
     hist_cache: Mutex<HashMap<(VenueId, String), HistCacheEntry>>,
     usdt_usd_rate: Mutex<f64>,
     cloid_seq: AtomicU64,
+    active_maker: Mutex<Option<ActiveCarryMaker>>,
+    shutdown_rx: Mutex<Option<watch::Receiver<bool>>>,
 }
 
 impl FundingCarryEngine {
@@ -569,6 +1211,7 @@ impl FundingCarryEngine {
         loaded.enabled = cfg.enabled;
         loaded.rebalance_interval_sec = cfg.rebalance_interval_sec;
         loaded.max_active_positions = cfg.max_active_positions;
+        loaded.max_equity_positions = cfg.max_equity_positions;
         loaded.position_notional_usd = cfg.position_notional_usd;
 
         let http = Client::builder()
@@ -602,6 +1245,8 @@ impl FundingCarryEngine {
             hist_cache: Mutex::new(HashMap::new()),
             usdt_usd_rate: Mutex::new(initial_usdt_fx),
             cloid_seq: AtomicU64::new((now_us().max(1) as u64) & 0xFFFF_FFFF_FFFF),
+            active_maker: Mutex::new(None),
+            shutdown_rx: Mutex::new(None),
         })
     }
 
@@ -678,11 +1323,118 @@ impl FundingCarryEngine {
     }
 
     pub fn is_active_symbol(&self, symbol: &str) -> bool {
-        self.state
+        if self
+            .state
             .lock()
             .active_positions
             .iter()
             .any(|p| p.symbol.eq_ignore_ascii_case(symbol))
+        {
+            return true;
+        }
+        self.active_maker
+            .lock()
+            .as_ref()
+            .map(|m| m.symbol.eq_ignore_ascii_case(symbol))
+            .unwrap_or(false)
+    }
+
+    /// Route an incoming private fill from `ArbEngine::handle_private_event` directly to an in-flight
+    /// Carry Maker order in 0ms. Returns `true` if consumed by Carry so Mode B skips double-hedging!
+    pub fn on_fill(&self, fill: &FillEvent) -> bool {
+        let guard = self.active_maker.lock();
+        let Some(slot) = guard.as_ref() else {
+            return false;
+        };
+        if slot.venue != fill.venue
+            || !slot.symbol.eq_ignore_ascii_case(&fill.symbol)
+            || slot.side != fill.side
+        {
+            return false;
+        }
+        let oid_match = slot
+            .order_id
+            .as_deref()
+            .map(|o| !o.is_empty() && o == fill.order_id)
+            .unwrap_or(false);
+        let cloid_match = !fill.client_order_id.is_empty() && fill.client_order_id == slot.cloid;
+        let pending_ack_match = slot.order_id.is_none();
+        if oid_match || cloid_match || pending_ack_match {
+            let _ = slot.fill_tx.send(fill.clone());
+            return true;
+        }
+        false
+    }
+
+    /// Forward terminal order updates (Canceled / Rejected / Filled) to any active Carry Maker waiter.
+    pub fn on_order_update(&self, u: &OrderUpdateEvent) {
+        let guard = self.active_maker.lock();
+        let Some(slot) = guard.as_ref() else {
+            return;
+        };
+        if slot.venue != u.venue || !slot.symbol.eq_ignore_ascii_case(&u.symbol) {
+            return;
+        }
+        let oid_match = slot
+            .order_id
+            .as_deref()
+            .map(|o| !o.is_empty() && o == u.order_id)
+            .unwrap_or(false);
+        let cloid_match = !u.client_order_id.is_empty() && u.client_order_id == slot.cloid;
+        if oid_match || cloid_match {
+            let _ = slot.status_tx.send(Some(u.status));
+        }
+    }
+
+    /// Return order IDs currently managed by Carry on `venue` so `audit_orphan_orders` never prunes them.
+    pub fn active_maker_order_ids(&self, venue: VenueId) -> Vec<String> {
+        let guard = self.active_maker.lock();
+        match guard.as_ref() {
+            Some(slot) if slot.venue == venue => slot.order_id.iter().cloned().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Best-effort cancel of any resting Carry Maker order (called on graceful shutdown / emergency cancel).
+    pub async fn cancel_active_maker(&self) {
+        let maybe = {
+            let guard = self.active_maker.lock();
+            guard.as_ref().and_then(|slot| {
+                slot.order_id
+                    .as_ref()
+                    .map(|oid| (slot.venue, slot.symbol.clone(), oid.clone(), slot.cloid.clone()))
+            })
+        };
+        if let Some((venue, sym, oid, cloid)) = maybe {
+            if let Some(adp) = self.adapters.get(&venue) {
+                let _ = adp.cancel_order(&sym, &oid, &cloid).await;
+            }
+        }
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.shutdown_rx
+            .lock()
+            .as_ref()
+            .map(|rx| *rx.borrow())
+            .unwrap_or(false)
+    }
+
+    fn is_equity_symbol(&self, sym: &str) -> bool {
+        self.equity_symbols.contains(&sym.to_uppercase())
+    }
+
+    fn slot_counts(&self, positions: &[CarryPosition]) -> (usize, usize) {
+        let mut cr = 0usize;
+        let mut eq = 0usize;
+        for p in positions {
+            if self.is_equity_symbol(&p.symbol) {
+                eq += 1;
+            } else {
+                cr += 1;
+            }
+        }
+        (cr, eq)
     }
 
     pub fn summary(&self) -> CarryStatusSummary {
@@ -708,6 +1460,7 @@ impl FundingCarryEngine {
     /// Background task spawned by `ArbEngine::run`. Runs initial scan shortly after boot,
     /// then scans & rebalances every `rebalance_interval_sec` without ever blocking Mode B!
     pub fn spawn(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) {
+        *self.shutdown_rx.lock() = Some(shutdown.clone());
         let this = Arc::clone(self);
         tokio::spawn(async move {
             // Brief startup warm-up so WS L2 books & initial account snapshots settle
@@ -942,11 +1695,12 @@ impl FundingCarryEngine {
                 need_hist.insert((p.long_venue, p.symbol.clone()));
             }
         }
+        let hist_pre_apr = (self.cfg.min_entry_apr_pct * 0.6).min(15.0);
         for c in &self.cfg.candidates {
             if self.excluded_symbols.contains(&c.symbol.to_uppercase()) {
                 continue;
             }
-            // Fetch history if ANY pair on this candidate has live spread >= 12%
+            // Fetch history if ANY pair on this candidate has live spread >= hist_pre_apr
             let mut rates = Vec::new();
             for &v in &c.venues {
                 if let Some(d) = live_map.get(&(v, c.symbol.clone())) {
@@ -956,7 +1710,7 @@ impl FundingCarryEngine {
             if rates.len() >= 2 {
                 let min_r = rates.iter().map(|x| x.1).fold(f64::INFINITY, f64::min);
                 let max_r = rates.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
-                if max_r - min_r >= 10.0 {
+                if max_r - min_r >= hist_pre_apr {
                     for (v, _) in rates {
                         need_hist.insert((v, c.symbol.clone()));
                     }
@@ -991,19 +1745,34 @@ impl FundingCarryEngine {
         self.reconcile_and_process_exits(&enriched, &all_quotes, now, usdt_fx)
             .await;
 
-        // 2. Open new top-ranked eligible Carry positions up to max_active_positions
+        // 2. Open new top-ranked eligible Carry positions up to Crypto & dedicated US-Equity slot caps
         if !self.shadow_mode && !self.risk.lock().global_halted {
             let mut opened_this_cycle = 0usize;
             for q in &all_quotes {
-                if !q.eligible {
+                if !q.eligible || self.is_shutdown() {
                     continue;
                 }
-                let (cur_count, already_held) = {
+                let is_eq =
+                    q.asset_class == AssetClass::UsEquity || self.is_equity_symbol(&q.symbol);
+                let (crypto_cnt, equity_cnt, already_held) = {
                     let st = self.state.lock();
                     let held = st.active_positions.iter().any(|p| p.symbol == q.symbol);
-                    (st.active_positions.len(), held)
+                    let (cr, eq) = self.slot_counts(&st.active_positions);
+                    (cr, eq, held)
                 };
-                if cur_count >= self.cfg.max_active_positions {
+                if self.cfg.max_equity_positions > 0 {
+                    if crypto_cnt >= self.cfg.max_active_positions
+                        && equity_cnt >= self.cfg.max_equity_positions
+                    {
+                        break;
+                    }
+                    if is_eq && equity_cnt >= self.cfg.max_equity_positions {
+                        continue;
+                    }
+                    if !is_eq && crypto_cnt >= self.cfg.max_active_positions {
+                        continue;
+                    }
+                } else if crypto_cnt + equity_cnt >= self.cfg.max_active_positions {
                     break;
                 }
                 if already_held {
@@ -1031,7 +1800,8 @@ impl FundingCarryEngine {
                     );
                     continue;
                 }
-                // Check risk gate (unified HL + Lighter RH/Main RPM + free margin ratio)
+                let target_notional = target_notional_for_quote(&self.cfg, q);
+                // Check risk gate (unified HL + Lighter RH/Main RPM + free margin ratio + post-open safety buffer)
                 let lighter_rpm_ok = [q.short_venue, q.long_venue]
                     .into_iter()
                     .filter(|v| matches!(v, VenueId::LighterRh | VenueId::LighterMain))
@@ -1045,11 +1815,14 @@ impl FundingCarryEngine {
                     q.short_venue,
                     q.long_venue,
                     &q.symbol,
-                    self.cfg.position_notional_usd,
+                    target_notional,
                     lighter_rpm_ok,
                 );
                 if let Err(why) = gate {
-                    debug!("[CARRY] skip open {} ({}->{}) risk={}", q.symbol, q.short_venue, q.long_venue, why);
+                    debug!(
+                        "[CARRY] skip open {} ({}->{}) ntl=${:.0} risk={}",
+                        q.symbol, q.short_venue, q.long_venue, target_notional, why
+                    );
                     continue;
                 }
 
@@ -1058,7 +1831,7 @@ impl FundingCarryEngine {
                     tokio::time::sleep(Duration::from_secs(self.cfg.entry_spacing_sec)).await;
                 }
 
-                if self.open_carry_position(q).await {
+                if self.open_carry_position(q, target_notional).await {
                     opened_this_cycle += 1;
                 }
             }
@@ -1650,21 +2423,28 @@ impl FundingCarryEngine {
                 let l_depth = lb.top_ask_depth_usd(3);
 
                 let short_bid_usd = venue_price_to_usd(sv, sbbo.bid_px, usdt_usd_rate);
+                let short_ask_usd = venue_price_to_usd(sv, sbbo.ask_px, usdt_usd_rate);
+                let long_bid_usd = venue_price_to_usd(lv, lbbo.bid_px, usdt_usd_rate);
                 let long_ask_usd = venue_price_to_usd(lv, lbbo.ask_px, usdt_usd_rate);
-                let mut q = score_carry_pair(
+                let mut q = score_carry_pair_with_exec(
                     &self.cfg,
                     &cand.symbol,
+                    cand.asset_class,
                     sv,
                     lv,
                     sf,
                     lf,
                     short_bid_usd,
+                    short_ask_usd,
+                    long_bid_usd,
                     long_ask_usd,
                     sbbo.spread_bps,
                     lbbo.spread_bps,
                     s_depth,
                     l_depth,
+                    ss.maker_fee_bps,
                     ss.taker_fee_bps,
+                    ls.maker_fee_bps,
                     ls.taker_fee_bps,
                 );
                 // US equity carry entries are strictly gated to US Regular session (09:30-15:50 ET)
@@ -1702,10 +2482,16 @@ impl FundingCarryEngine {
             return;
         }
         let held_syms: HashSet<String> = active_snapshot.iter().map(|p| p.symbol.clone()).collect();
-        let best_alt = quotes
+        let (crypto_cnt, equity_cnt) = self.slot_counts(&active_snapshot);
+        let best_alt_any = quotes
             .iter()
             .find(|q| q.eligible && !held_syms.contains(&q.symbol));
-        let portfolio_full = active_snapshot.len() >= self.cfg.max_active_positions;
+        let best_alt_crypto = quotes.iter().find(|q| {
+            q.eligible && q.asset_class == AssetClass::Crypto && !held_syms.contains(&q.symbol)
+        });
+        let best_alt_equity = quotes.iter().find(|q| {
+            q.eligible && q.asset_class == AssetClass::UsEquity && !held_syms.contains(&q.symbol)
+        });
 
         let mut to_prune: Vec<String> = Vec::new();
         let mut to_exit: Vec<(CarryPosition, &'static str, f64, f64)> = Vec::new();
@@ -1770,14 +2556,32 @@ impl FundingCarryEngine {
             pos.last_hist72_apr_pct = h72_spr;
             pos.last_update_ts_us = now;
 
-            // Refresh live roundtrip fee from current exchange specs (e.g. Lighter account-tier fee updates)
+            // Refresh live roundtrip fee from current exchange specs (accounts for Maker+Taker when enabled)
             {
                 let specs = self.specs.read();
                 if let (Some(ss), Some(ls)) = (
                     specs.get(&(pos.short_venue, pos.symbol.clone())),
                     specs.get(&(pos.long_venue, pos.symbol.clone())),
                 ) {
-                    pos.roundtrip_fee_bps = 2.0 * (ss.taker_fee_bps + ls.taker_fee_bps);
+                    let eff_rt = if self.cfg.maker_exec_enabled {
+                        match choose_maker_leg(
+                            pos.short_venue,
+                            pos.long_venue,
+                            ss.maker_fee_bps,
+                            ss.taker_fee_bps,
+                            ls.maker_fee_bps,
+                            ls.taker_fee_bps,
+                            0.0,
+                            0.0,
+                        ) {
+                            Some(true) => 2.0 * (ss.maker_fee_bps + ls.taker_fee_bps),
+                            Some(false) => 2.0 * (ss.taker_fee_bps + ls.maker_fee_bps),
+                            None => 2.0 * (ss.taker_fee_bps + ls.taker_fee_bps),
+                        }
+                    } else {
+                        2.0 * (ss.taker_fee_bps + ls.taker_fee_bps)
+                    };
+                    pos.roundtrip_fee_bps = eff_rt;
                 }
             }
 
@@ -1822,6 +2626,17 @@ impl FundingCarryEngine {
                 }
             }
 
+            let is_eq = self.is_equity_symbol(&pos.symbol);
+            let (pos_best_alt, pos_pool_full) = if self.cfg.max_equity_positions > 0 {
+                if is_eq {
+                    (best_alt_equity, equity_cnt >= self.cfg.max_equity_positions)
+                } else {
+                    (best_alt_crypto, crypto_cnt >= self.cfg.max_active_positions)
+                }
+            } else {
+                (best_alt_any, crypto_cnt + equity_cnt >= self.cfg.max_active_positions)
+            };
+
             if let ExitDecision::Exit(reason) = evaluate_carry_exit(
                 &self.cfg,
                 &pos,
@@ -1829,8 +2644,8 @@ impl FundingCarryEngine {
                 live_spr,
                 h24_spr,
                 exit_basis_bps,
-                best_alt,
-                portfolio_full,
+                pos_best_alt,
+                pos_pool_full,
             ) {
                 // Routine (non-emergency) exits on US equities wait for US Regular session (09:30-15:50 ET)
                 // so we never cross thin/wide overnight spreads. (15s anti-liquidation valve still fires 24/7.)
@@ -1891,8 +2706,290 @@ impl FundingCarryEngine {
         }
     }
 
-    /// Execute paired IOC entry: non-Lighter leg FIRST -> Lighter / second leg IMMEDIATELY for exact filled qty.
-    async fn open_carry_position(&self, q: &CarryCandidateQuote) -> bool {
+    /// Low-frequency passive ALO Maker execution on a non-Lighter leg (`Arcus`, `PopDex`, `HlMain`, `EntropyIo`).
+    /// Never runs on Lighter so shared Lighter Nonce/RPM with `perp-vol-rs` is completely untouched.
+    /// Returns `Some((filled_qty, vwap_px, last_fill_ts_us))` if any fill occurred; `None` if cancelled flat.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_maker_leg(
+        &self,
+        symbol: &str,
+        v1: VenueId,
+        side1: Side,
+        adp1: &Arc<dyn ExchangeAdapter>,
+        spec1: &InstrumentSpec,
+        v2: VenueId,
+        side2: Side,
+        qty: f64,
+        reduce_only: bool,
+        is_open: bool,
+        usdt_fx: f64,
+    ) -> Option<(f64, f64, i64)> {
+        let wait_secs = self.cfg.maker_wait_secs.clamp(5, 90);
+        let requote_secs = self.cfg.maker_requote_interval_secs.clamp(3, 30);
+        let deadline = Instant::now() + Duration::from_secs(wait_secs);
+
+        let mut total_filled = 0.0f64;
+        let mut px_notional = 0.0f64;
+        let mut last_fill_ts = now_us();
+        let mut seen_tids: HashSet<String> = HashSet::new();
+
+        let drain_fills = |rx: &mut mpsc::UnboundedReceiver<FillEvent>,
+                           tot: &mut f64,
+                           pntl: &mut f64,
+                           lts: &mut i64,
+                           seen: &mut HashSet<String>| {
+            while let Ok(f) = rx.try_recv() {
+                if !f.trade_id.is_empty() && !seen.insert(f.trade_id.clone()) {
+                    continue;
+                }
+                if f.qty_delta > 1e-12 && f.price > 0.0 {
+                    *tot += f.qty_delta;
+                    *pntl += f.qty_delta * f.price;
+                    *lts = f.recv_ts_us.max(*lts);
+                }
+            }
+        };
+
+        let check_basis_ok = |quote_px: f64, bbo2: &BboSnapshot, extra_buf_bps: f64| -> bool {
+            if !is_open {
+                return true;
+            }
+            let (s_usd, l_usd) = match (side1, side2) {
+                (Side::Sell, Side::Buy) => (
+                    venue_price_to_usd(v1, quote_px, usdt_fx),
+                    venue_price_to_usd(v2, bbo2.ask_px, usdt_fx),
+                ),
+                (Side::Buy, Side::Sell) => (
+                    venue_price_to_usd(v2, bbo2.bid_px, usdt_fx),
+                    venue_price_to_usd(v1, quote_px, usdt_fx),
+                ),
+                _ => return true,
+            };
+            if l_usd <= 0.0 {
+                return false;
+            }
+            let basis_bps = (s_usd / l_usd - 1.0) * 1e4;
+            basis_bps >= -(self.cfg.max_entry_adverse_basis_bps + extra_buf_bps)
+        };
+
+        let max_attempts = (wait_secs / requote_secs).max(1) + 2;
+        for _attempt in 0..max_attempts {
+            if Instant::now() >= deadline || self.is_shutdown() {
+                break;
+            }
+            let (Some(bbo1), Some(bbo2)) = (
+                self.books
+                    .read()
+                    .get(&(v1, symbol.to_string()))
+                    .filter(|b| b.is_fresh(self.book_stale_ms))
+                    .and_then(|b| b.bbo()),
+                self.books
+                    .read()
+                    .get(&(v2, symbol.to_string()))
+                    .filter(|b| b.is_fresh(self.book_stale_ms))
+                    .and_then(|b| b.bbo()),
+            ) else {
+                break;
+            };
+            let quote_px = calc_passive_maker_px(side1, &bbo1, spec1);
+            if quote_px <= 0.0 || !check_basis_ok(quote_px, &bbo2, 2.0) {
+                debug!(
+                    "[CARRY-MAKER] {} {} {} aborted pre-place (px={:.6} adverse basis)",
+                    symbol, v1, side1, quote_px
+                );
+                break;
+            }
+
+            let cloid = self.next_cloid(v1);
+            let (fill_tx, mut fill_rx) = mpsc::unbounded_channel::<FillEvent>();
+            let (status_tx, mut status_rx) = watch::channel::<Option<OrderStatus>>(None);
+
+            // Register BEFORE placing so a synchronous WS fill arriving ahead of REST ACK is never missed!
+            *self.active_maker.lock() = Some(ActiveCarryMaker {
+                venue: v1,
+                symbol: symbol.to_string(),
+                side: side1,
+                cloid: cloid.clone(),
+                order_id: None,
+                fill_tx,
+                status_tx,
+            });
+
+            let out = adp1
+                .place_maker_alo(MakerOrderReq {
+                    symbol: symbol.to_string(),
+                    side: side1,
+                    price: quote_px,
+                    qty,
+                    reduce_only,
+                    client_order_id: cloid.clone(),
+                })
+                .await;
+
+            drain_fills(
+                &mut fill_rx,
+                &mut total_filled,
+                &mut px_notional,
+                &mut last_fill_ts,
+                &mut seen_tids,
+            );
+            if total_filled <= 1e-12 && out.filled_qty > 1e-12 {
+                total_filled = out.filled_qty;
+                px_notional = out.filled_qty * out.avg_px.unwrap_or(quote_px);
+                last_fill_ts = now_us();
+            }
+
+            let oid_opt = out.order_id.clone().filter(|s| !s.is_empty());
+            if out.status == OrderStatus::Rejected || oid_opt.is_none() {
+                if total_filled > 1e-12 {
+                    self.active_maker.lock().take();
+                    return Some((total_filled, px_notional / total_filled, last_fill_ts));
+                }
+                self.active_maker.lock().take();
+                debug!(
+                    "[CARRY-MAKER] {} {} {} ALO rejected/no-oid (rl={} err={:?})",
+                    symbol, v1, side1, out.rate_limited, out.err
+                );
+                if out.rate_limited || Instant::now() + Duration::from_secs(2) >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                continue;
+            }
+
+            let oid = oid_opt.unwrap();
+            {
+                let mut g = self.active_maker.lock();
+                if let Some(slot) = g.as_mut() {
+                    if slot.cloid == cloid {
+                        slot.order_id = Some(oid.clone());
+                    }
+                }
+            }
+
+            // If already filled during placement ACK, cancel any residual and return immediately!
+            if total_filled > 1e-12 {
+                if total_filled < qty * 0.995 {
+                    let _ = adp1.cancel_order(symbol, &oid, &cloid).await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    drain_fills(
+                        &mut fill_rx,
+                        &mut total_filled,
+                        &mut px_notional,
+                        &mut last_fill_ts,
+                        &mut seen_tids,
+                    );
+                }
+                self.active_maker.lock().take();
+                return Some((total_filled, px_notional / total_filled, last_fill_ts));
+            }
+
+            let placed_at = Instant::now();
+            let mut tick = tokio::time::interval(Duration::from_millis(250));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tick.tick().await;
+
+            let mut need_requote = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(f) = fill_rx.recv() => {
+                        if f.trade_id.is_empty() || seen_tids.insert(f.trade_id.clone()) {
+                            if f.qty_delta > 1e-12 && f.price > 0.0 {
+                                total_filled += f.qty_delta;
+                                px_notional += f.qty_delta * f.price;
+                                last_fill_ts = f.recv_ts_us.max(last_fill_ts);
+                            }
+                        }
+                        if total_filled > 1e-12 {
+                            // Brief 200ms coalesce window if partial, then cancel remainder so we hedge ONCE cleanly
+                            if total_filled < qty * 0.995 {
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                drain_fills(&mut fill_rx, &mut total_filled, &mut px_notional, &mut last_fill_ts, &mut seen_tids);
+                            }
+                            if total_filled < qty * 0.995 {
+                                let _ = adp1.cancel_order(symbol, &oid, &cloid).await;
+                                tokio::time::sleep(Duration::from_millis(350)).await;
+                                drain_fills(&mut fill_rx, &mut total_filled, &mut px_notional, &mut last_fill_ts, &mut seen_tids);
+                            }
+                            self.active_maker.lock().take();
+                            return Some((total_filled, px_notional / total_filled, last_fill_ts));
+                        }
+                    }
+                    Ok(()) = status_rx.changed() => {
+                        let st = *status_rx.borrow();
+                        if matches!(st, Some(OrderStatus::Canceled | OrderStatus::Rejected | OrderStatus::Filled)) {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            drain_fills(&mut fill_rx, &mut total_filled, &mut px_notional, &mut last_fill_ts, &mut seen_tids);
+                            self.active_maker.lock().take();
+                            if total_filled > 1e-12 {
+                                return Some((total_filled, px_notional / total_filled, last_fill_ts));
+                            }
+                            need_requote = st != Some(OrderStatus::Filled);
+                            break;
+                        }
+                    }
+                    _ = tick.tick() => {
+                        let stop_now = self.is_shutdown() || Instant::now() >= deadline;
+                        let mut adverse_abort = false;
+                        let mut drift_requote = false;
+                        if !stop_now {
+                            let (b1, b2) = {
+                                let books = self.books.read();
+                                (
+                                    books.get(&(v1, symbol.to_string())).and_then(|b| b.bbo()),
+                                    books.get(&(v2, symbol.to_string())).and_then(|b| b.bbo()),
+                                )
+                            };
+                            if let Some(ref bb2) = b2 {
+                                if !check_basis_ok(quote_px, bb2, 3.5) {
+                                    adverse_abort = true;
+                                }
+                            }
+                            if !adverse_abort && placed_at.elapsed().as_secs() >= requote_secs {
+                                if let Some(ref bb1) = b1 {
+                                    let fresh_px = calc_passive_maker_px(side1, bb1, spec1);
+                                    if fresh_px > 0.0 && ((fresh_px / quote_px) - 1.0).abs() * 1e4 >= 2.0 {
+                                        drift_requote = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        if stop_now || adverse_abort || drift_requote {
+                            let _ = adp1.cancel_order(symbol, &oid, &cloid).await;
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            drain_fills(&mut fill_rx, &mut total_filled, &mut px_notional, &mut last_fill_ts, &mut seen_tids);
+                            self.active_maker.lock().take();
+                            if total_filled > 1e-12 {
+                                return Some((total_filled, px_notional / total_filled, last_fill_ts));
+                            }
+                            if drift_requote && !stop_now && !adverse_abort {
+                                need_requote = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if !need_requote {
+                break;
+            }
+        }
+
+        self.active_maker.lock().take();
+        if total_filled > 1e-12 {
+            Some((total_filled, px_notional / total_filled, last_fill_ts))
+        } else {
+            None
+        }
+    }
+
+    /// Execute paired Carry entry:
+    /// - When `maker_exec_enabled`: passive ALO Maker on non-Lighter leg -> immediate 1-shot Taker IOC hedge on partner leg!
+    /// - Otherwise: paired IOC entry (non-Lighter / slow EntropyIo leg FIRST -> partner leg IMMEDIATELY).
+    async fn open_carry_position(&self, q: &CarryCandidateQuote, target_notional: f64) -> bool {
         let (Some(adp_s), Some(adp_l)) = (
             self.adapters.get(&q.short_venue).cloned(),
             self.adapters.get(&q.long_venue).cloned(),
@@ -1928,15 +3025,36 @@ impl FundingCarryEngine {
         };
 
         let ref_px = 0.5 * (bbo_s.mid + bbo_l.mid);
-        let Some(qty) = compute_common_qty(self.cfg.position_notional_usd, ref_px, &spec_s, &spec_l)
-        else {
+        let Some(qty) = compute_common_qty(target_notional, ref_px, &spec_s, &spec_l) else {
             warn!("[CARRY] {} unable to compute valid common qty", q.symbol);
             return false;
         };
 
-        // Leg ordering: execute slow EntropyIo (~800ms HIP-3) FIRST when involved so we never sit
-        // unhedged on a fast leg waiting for EntropyIo; otherwise execute non-Lighter leg FIRST!
-        let short_first = prefer_short_leg_first(q.short_venue, q.long_venue);
+        let maker_choice = if self.cfg.maker_exec_enabled {
+            choose_maker_leg(
+                q.short_venue,
+                q.long_venue,
+                spec_s.maker_fee_bps,
+                spec_s.taker_fee_bps,
+                spec_l.maker_fee_bps,
+                spec_l.taker_fee_bps,
+                bbo_s.spread_bps,
+                bbo_l.spread_bps,
+            )
+            .filter(|&is_short| {
+                if is_short {
+                    adp_s.supports_maker()
+                } else {
+                    adp_l.supports_maker()
+                }
+            })
+        } else {
+            None
+        };
+
+        let use_maker = maker_choice.is_some();
+        let short_first = maker_choice
+            .unwrap_or_else(|| prefer_short_leg_first(q.short_venue, q.long_venue));
         let (v1, side1, adp1, spec1, px1_ref, v2, side2, adp2, spec2, px2_ref) = if short_first {
             (
                 q.short_venue,
@@ -1966,14 +3084,12 @@ impl FundingCarryEngine {
         };
 
         let slip = self.cfg.slippage_bps / 1e4;
-        let lim1 = match side1 {
-            Side::Buy => spec1.round_price(px1_ref * (1.0 + slip), true),
-            Side::Sell => spec1.round_price(px1_ref * (1.0 - slip), false),
-        };
+        let usdt_fx = *self.usdt_usd_rate.lock();
 
         info!(
-            "[CARRY-OPEN-START] {} qty={:.6} (~${:.0}/leg) | SHORT {} / LONG {} | live={:+.1}% hist={:+.1}% basis={:+.1}bp score={:+.1}%",
+            "[CARRY-OPEN-START] {} mode={} qty={:.6} (~${:.0}/leg) | SHORT {} / LONG {} | live={:+.1}% hist={:+.1}% basis={:+.1}bp fee_rt={:.1}bp score={:+.1}%",
             q.symbol,
+            if use_maker { "MAKER+HEDGE" } else { "TAKER" },
             qty,
             qty * ref_px,
             q.short_venue,
@@ -1981,34 +3097,102 @@ impl FundingCarryEngine {
             q.live_apr_pct,
             q.hist_apr_pct,
             q.entry_basis_bps,
+            q.roundtrip_fee_bps,
             q.score_apr_pct
         );
 
-        let out1 = adp1
-            .send_taker_ioc(TakerOrderReq {
-                symbol: q.symbol.clone(),
-                side: side1,
-                qty,
-                limit_px: lim1,
-                reduce_only: false,
-                client_order_id: self.next_cloid(v1),
-                is_hedge_priority: false,
-            })
-            .await;
+        let (filled1, px1, fill_ts1, leg1_was_maker) = if use_maker {
+            match self
+                .execute_maker_leg(
+                    &q.symbol, v1, side1, &adp1, &spec1, v2, side2, qty, false, true, usdt_fx,
+                )
+                .await
+            {
+                Some((fq, avg_px, fts)) => (fq, avg_px, fts, true),
+                None => {
+                    info!(
+                        "[CARRY-MAKER-OPEN-SKIP] {} leg1 {} {} unfilled within {}s — skipping cleanly (0 fee)",
+                        q.symbol, v1, side1, self.cfg.maker_wait_secs
+                    );
+                    return false;
+                }
+            }
+        } else {
+            let lim1 = match side1 {
+                Side::Buy => spec1.round_price(px1_ref * (1.0 + slip), true),
+                Side::Sell => spec1.round_price(px1_ref * (1.0 - slip), false),
+            };
+            let out1 = adp1
+                .send_taker_ioc(TakerOrderReq {
+                    symbol: q.symbol.clone(),
+                    side: side1,
+                    qty,
+                    limit_px: lim1,
+                    reduce_only: false,
+                    client_order_id: self.next_cloid(v1),
+                    is_hedge_priority: false,
+                })
+                .await;
 
-        if out1.filled_qty <= 1e-12 || out1.unresolved {
+            if out1.filled_qty <= 1e-12 || out1.unresolved {
+                warn!(
+                    "[CARRY-OPEN-ABORT] {} leg1 {} {} failed/unfilled (filled={:.6} unres={} err={:?})",
+                    q.symbol, v1, side1, out1.filled_qty, out1.unresolved, out1.err
+                );
+                return false;
+            }
+            (
+                out1.filled_qty,
+                out1.avg_px.unwrap_or(px1_ref),
+                out1.fill_ts_us,
+                false,
+            )
+        };
+
+        // Refresh live partner BBO right before firing the hedge leg (especially important after Maker wait!)
+        let px2_live = self
+            .books
+            .read()
+            .get(&(v2, q.symbol.clone()))
+            .and_then(|b| b.bbo())
+            .map(|b| match side2 {
+                Side::Buy => b.ask_px,
+                Side::Sell => b.bid_px,
+            })
+            .filter(|&p| p > 0.0)
+            .unwrap_or(px2_ref);
+
+        let qty2 = spec2.floor_qty(filled1);
+        let hedge_too_small =
+            qty2 < spec2.min_base || qty2 * px2_live < spec2.min_notional.max(10.0);
+        if hedge_too_small {
             warn!(
-                "[CARRY-OPEN-ABORT] {} leg1 {} {} failed/unfilled (filled={:.6} unres={} err={:?})",
-                q.symbol, v1, side1, out1.filled_qty, out1.unresolved, out1.err
+                "[CARRY-OPEN-DUST-ROLLBACK] {} leg1 filled {:.6} below {} min_notional/min_base — rolling back",
+                q.symbol, filled1, v2
             );
+            let rb_side = side1.opposite();
+            let rb_lim = match rb_side {
+                Side::Buy => spec1.round_price(px1 * (1.0 + slip * 2.5), true),
+                Side::Sell => spec1.round_price(px1 * (1.0 - slip * 2.5), false),
+            };
+            let _ = adp1
+                .send_taker_ioc(TakerOrderReq {
+                    symbol: q.symbol.clone(),
+                    side: rb_side,
+                    qty: spec1.floor_qty(filled1),
+                    limit_px: rb_lim,
+                    reduce_only: true,
+                    client_order_id: self.next_cloid(v1),
+                    is_hedge_priority: true,
+                })
+                .await;
             return false;
         }
 
         // Immediately execute Leg 2 for exact matched qty
-        let qty2 = spec2.floor_qty(out1.filled_qty);
         let lim2 = match side2 {
-            Side::Buy => spec2.round_price(px2_ref * (1.0 + slip * 1.5), true),
-            Side::Sell => spec2.round_price(px2_ref * (1.0 - slip * 1.5), false),
+            Side::Buy => spec2.round_price(px2_live * (1.0 + slip * 1.5), true),
+            Side::Sell => spec2.round_price(px2_live * (1.0 - slip * 1.5), false),
         };
         let out2 = adp2
             .send_taker_ioc(TakerOrderReq {
@@ -2026,25 +3210,25 @@ impl FundingCarryEngine {
             if out2.unresolved {
                 error!(
                     "[CARRY-UNRESOLVED] {} leg2 {} {} timed out after leg1 filled {:.6} — deferring to chain reconcile!",
-                    q.symbol, v2, side2, out1.filled_qty
+                    q.symbol, v2, side2, filled1
                 );
                 return false;
             }
             // Safe atomic rollback of Leg 1!
             error!(
                 "[CARRY-ROLLBACK] {} leg2 {} {} rejected ({:?}) — rolling back leg1 {:.6} on {}!",
-                q.symbol, v2, side2, out2.err, out1.filled_qty, v1
+                q.symbol, v2, side2, out2.err, filled1, v1
             );
             let rb_side = side1.opposite();
             let rb_lim = match rb_side {
-                Side::Buy => spec1.round_price(px1_ref * (1.0 + slip * 2.5), true),
-                Side::Sell => spec1.round_price(px1_ref * (1.0 - slip * 2.5), false),
+                Side::Buy => spec1.round_price(px1 * (1.0 + slip * 2.5), true),
+                Side::Sell => spec1.round_price(px1 * (1.0 - slip * 2.5), false),
             };
             let rb = adp1
                 .send_taker_ioc(TakerOrderReq {
                     symbol: q.symbol.clone(),
                     side: rb_side,
-                    qty: spec1.floor_qty(out1.filled_qty),
+                    qty: spec1.floor_qty(filled1),
                     limit_px: rb_lim,
                     reduce_only: true,
                     client_order_id: self.next_cloid(v1),
@@ -2059,21 +3243,26 @@ impl FundingCarryEngine {
             return false;
         }
 
-        let matched_qty = out1.filled_qty.min(out2.filled_qty);
-        let px1 = out1.avg_px.unwrap_or(px1_ref);
-        let px2 = out2.avg_px.unwrap_or(px2_ref);
+        let matched_qty = filled1.min(out2.filled_qty);
+        let px2 = out2.avg_px.unwrap_or(px2_live);
         let (short_px, long_px) = if short_first { (px1, px2) } else { (px2, px1) };
-        let usdt_fx = *self.usdt_usd_rate.lock();
-        let short_usd = venue_price_to_usd(q.short_venue, short_px, usdt_fx);
-        let long_usd = venue_price_to_usd(q.long_venue, long_px, usdt_fx);
+        let usdt_fx_now = *self.usdt_usd_rate.lock();
+        let short_usd = venue_price_to_usd(q.short_venue, short_px, usdt_fx_now);
+        let long_usd = venue_price_to_usd(q.long_venue, long_px, usdt_fx_now);
         let actual_basis_bps = (short_usd / long_usd - 1.0) * 1e4;
         let notional = matched_qty * 0.5 * (short_usd + long_usd);
         let now = now_us();
 
-        // Record trade telemetry
-        let fee1 = out1.filled_qty * venue_price_to_usd(v1, px1, usdt_fx) * (spec1.taker_fee_bps / 1e4);
-        let fee2 = out2.filled_qty * venue_price_to_usd(v2, px2, usdt_fx) * (spec2.taker_fee_bps / 1e4);
-        let net_entry_bps = actual_basis_bps - (spec1.taker_fee_bps + spec2.taker_fee_bps);
+        // Record trade telemetry with accurate Maker vs Taker fee rates
+        let leg1_fee_bps = if leg1_was_maker {
+            spec1.maker_fee_bps
+        } else {
+            spec1.taker_fee_bps
+        };
+        let fee1 = filled1 * venue_price_to_usd(v1, px1, usdt_fx_now) * (leg1_fee_bps / 1e4);
+        let fee2 =
+            out2.filled_qty * venue_price_to_usd(v2, px2, usdt_fx_now) * (spec2.taker_fee_bps / 1e4);
+        let net_entry_bps = actual_basis_bps - (leg1_fee_bps + spec2.taker_fee_bps);
         self.telemetry.record_trade(TradeLogRecord {
             ts_us: now,
             symbol: q.symbol.clone(),
@@ -2088,11 +3277,15 @@ impl FundingCarryEngine {
             hedge_fee_usd: if short_first { fee2 } else { fee1 },
             gross_edge_bps: Some(actual_basis_bps),
             net_edge_bps: Some(net_entry_bps),
-            fill_recv_to_hedge_send_ms: ((out2.send_ts_us - out1.fill_ts_us).max(0) as f64) / 1000.0,
-            fill_to_hedge_ack_ms: ((out2.ack_ts_us - out1.fill_ts_us).max(0) as f64) / 1000.0,
-            fill_to_hedge_done_ms: ((out2.fill_ts_us - out1.fill_ts_us).max(0) as f64) / 1000.0,
+            fill_recv_to_hedge_send_ms: ((out2.send_ts_us - fill_ts1).max(0) as f64) / 1000.0,
+            fill_to_hedge_ack_ms: ((out2.ack_ts_us - fill_ts1).max(0) as f64) / 1000.0,
+            fill_to_hedge_done_ms: ((out2.fill_ts_us - fill_ts1).max(0) as f64) / 1000.0,
             hedge_ok: true,
-            hedge_err: Some(format!("CARRY_OPEN apr={:+.1}%", q.live_apr_pct)),
+            hedge_err: Some(format!(
+                "CARRY_OPEN({}) apr={:+.1}%",
+                if leg1_was_maker { "maker" } else { "taker" },
+                q.live_apr_pct
+            )),
         });
 
         let pos = CarryPosition {
@@ -2123,8 +3316,18 @@ impl FundingCarryEngine {
             st.active_positions.push(pos);
         }
         info!(
-            "[CARRY-OPEN-OK] {} qty={:.6} (${:.1}/leg) | SHORT {} @ {:.5} / LONG {} @ {:.5} | entry_basis={:+.2}bp | live_apr={:+.1}%",
-            q.symbol, matched_qty, notional, q.short_venue, short_px, q.long_venue, long_px, actual_basis_bps, q.live_apr_pct
+            "[CARRY-OPEN-OK] {} mode={} qty={:.6} (${:.1}/leg) | SHORT {} @ {:.5} / LONG {} @ {:.5} | entry_basis={:+.2}bp net_entry={:+.2}bp | live_apr={:+.1}%",
+            q.symbol,
+            if leg1_was_maker { "MAKER+HEDGE" } else { "TAKER" },
+            matched_qty,
+            notional,
+            q.short_venue,
+            short_px,
+            q.long_venue,
+            long_px,
+            actual_basis_bps,
+            net_entry_bps,
+            q.live_apr_pct
         );
         true
     }
@@ -2178,8 +3381,40 @@ impl FundingCarryEngine {
             return;
         }
 
-        // Close slow EntropyIo / non-Lighter leg first (reduce_only = true), then close fast partner leg
-        let short_first = prefer_short_leg_first(pos.short_venue, pos.long_venue);
+        // Emergency safety/flip exits ALWAYS use immediate dual-Taker IOC (never wait on Maker!).
+        let is_emergency = matches!(
+            reason,
+            "funding_flip"
+                | "short_squeeze_guard"
+                | "long_crash_guard"
+                | "liq_distance_guard"
+                | "low_venue_margin_guard"
+        );
+        let maker_choice = if !is_emergency && self.cfg.maker_exec_enabled {
+            choose_maker_leg(
+                pos.short_venue,
+                pos.long_venue,
+                spec_s.maker_fee_bps,
+                spec_s.taker_fee_bps,
+                spec_l.maker_fee_bps,
+                spec_l.taker_fee_bps,
+                bbo_s.spread_bps,
+                bbo_l.spread_bps,
+            )
+            .filter(|&is_short| {
+                if is_short {
+                    adp_s.supports_maker()
+                } else {
+                    adp_l.supports_maker()
+                }
+            })
+        } else {
+            None
+        };
+
+        // Close chosen Maker leg (or slow EntropyIo / non-Lighter leg) first with reduce_only=true, then partner leg
+        let short_first = maker_choice
+            .unwrap_or_else(|| prefer_short_leg_first(pos.short_venue, pos.long_venue));
         let (v1, side1, adp1, spec1, px1_ref, v2, side2, adp2, spec2, px2_ref) = if short_first {
             (
                 pos.short_venue,
@@ -2209,34 +3444,94 @@ impl FundingCarryEngine {
         };
 
         let slip = (self.cfg.slippage_bps * 1.5) / 1e4;
-        let lim1 = match side1 {
-            Side::Buy => spec1.round_price(px1_ref * (1.0 + slip), true),
-            Side::Sell => spec1.round_price(px1_ref * (1.0 - slip), false),
-        };
-        let out1 = adp1
-            .send_taker_ioc(TakerOrderReq {
-                symbol: pos.symbol.clone(),
-                side: side1,
+        let usdt_fx_start = *self.usdt_usd_rate.lock();
+
+        let maker_res = if maker_choice.is_some() {
+            self.execute_maker_leg(
+                &pos.symbol,
+                v1,
+                side1,
+                &adp1,
+                &spec1,
+                v2,
+                side2,
                 qty,
-                limit_px: lim1,
-                reduce_only: true,
-                client_order_id: self.next_cloid(v1),
-                is_hedge_priority: true,
+                true,
+                false,
+                usdt_fx_start,
+            )
+            .await
+        } else {
+            None
+        };
+
+        let (filled1, px1, fill_ts1, leg1_was_maker) = match maker_res {
+            Some((fq, avg_px, fts)) => (fq, avg_px, fts, true),
+            None => {
+                if maker_choice.is_some() && !self.cfg.maker_fallback_to_taker_on_close {
+                    info!(
+                        "[CARRY-MAKER-CLOSE-RETRY] {} reason={} leg1 {} unfilled on Maker — will retry next scan",
+                        pos.symbol, reason, v1
+                    );
+                    return;
+                }
+                let px1_live = self
+                    .books
+                    .read()
+                    .get(&(v1, pos.symbol.clone()))
+                    .and_then(|b| b.bbo())
+                    .map(|b| match side1 {
+                        Side::Buy => b.ask_px,
+                        Side::Sell => b.bid_px,
+                    })
+                    .filter(|&p| p > 0.0)
+                    .unwrap_or(px1_ref);
+                let lim1 = match side1 {
+                    Side::Buy => spec1.round_price(px1_live * (1.0 + slip), true),
+                    Side::Sell => spec1.round_price(px1_live * (1.0 - slip), false),
+                };
+                let out1 = adp1
+                    .send_taker_ioc(TakerOrderReq {
+                        symbol: pos.symbol.clone(),
+                        side: side1,
+                        qty,
+                        limit_px: lim1,
+                        reduce_only: true,
+                        client_order_id: self.next_cloid(v1),
+                        is_hedge_priority: true,
+                    })
+                    .await;
+                if out1.filled_qty <= 1e-12 {
+                    warn!(
+                        "[CARRY-CLOSE-RETRY] {} leg1 {} {} unfilled (err={:?}) — will retry next scan",
+                        pos.symbol, v1, side1, out1.err
+                    );
+                    return;
+                }
+                (
+                    out1.filled_qty,
+                    out1.avg_px.unwrap_or(px1_live),
+                    out1.fill_ts_us,
+                    false,
+                )
+            }
+        };
+
+        let px2_live = self
+            .books
+            .read()
+            .get(&(v2, pos.symbol.clone()))
+            .and_then(|b| b.bbo())
+            .map(|b| match side2 {
+                Side::Buy => b.ask_px,
+                Side::Sell => b.bid_px,
             })
-            .await;
-
-        if out1.filled_qty <= 1e-12 {
-            warn!(
-                "[CARRY-CLOSE-RETRY] {} leg1 {} {} unfilled (err={:?}) — will retry next scan",
-                pos.symbol, v1, side1, out1.err
-            );
-            return;
-        }
-
-        let qty2 = spec2.floor_qty(out1.filled_qty);
+            .filter(|&p| p > 0.0)
+            .unwrap_or(px2_ref);
+        let qty2 = spec2.floor_qty(filled1);
         let lim2 = match side2 {
-            Side::Buy => spec2.round_price(px2_ref * (1.0 + slip * 1.5), true),
-            Side::Sell => spec2.round_price(px2_ref * (1.0 - slip * 1.5), false),
+            Side::Buy => spec2.round_price(px2_live * (1.0 + slip * 1.5), true),
+            Side::Sell => spec2.round_price(px2_live * (1.0 - slip * 1.5), false),
         };
         let out2 = adp2
             .send_taker_ioc(TakerOrderReq {
@@ -2250,17 +3545,23 @@ impl FundingCarryEngine {
             })
             .await;
 
-        let px1 = out1.avg_px.unwrap_or(px1_ref);
-        let px2 = out2.avg_px.unwrap_or(px2_ref);
+        let px2 = out2.avg_px.unwrap_or(px2_live);
         let (short_close_px, long_close_px) = if short_first { (px1, px2) } else { (px2, px1) };
         let usdt_fx = *self.usdt_usd_rate.lock();
         let short_close_usd = venue_price_to_usd(pos.short_venue, short_close_px, usdt_fx);
         let long_close_usd = venue_price_to_usd(pos.long_venue, long_close_px, usdt_fx);
         let exit_basis_bps = (long_close_usd / short_close_usd - 1.0) * 1e4;
+        let leg1_fee_bps = if leg1_was_maker {
+            spec1.maker_fee_bps
+        } else {
+            spec1.taker_fee_bps
+        };
         let net_rt_bps = (pos.entry_basis_bps + exit_basis_bps) - pos.roundtrip_fee_bps;
-        let fee1 = out1.filled_qty * venue_price_to_usd(v1, px1, usdt_fx) * (spec1.taker_fee_bps / 1e4);
-        let fee2 = out2.filled_qty * venue_price_to_usd(v2, px2, usdt_fx) * (spec2.taker_fee_bps / 1e4);
+        let fee1 = filled1 * venue_price_to_usd(v1, px1, usdt_fx) * (leg1_fee_bps / 1e4);
+        let fee2 =
+            out2.filled_qty * venue_price_to_usd(v2, px2, usdt_fx) * (spec2.taker_fee_bps / 1e4);
 
+        let closed_matched = filled1.min(out2.filled_qty);
         self.telemetry.record_trade(TradeLogRecord {
             ts_us: now_us(),
             symbol: pos.symbol.clone(),
@@ -2268,30 +3569,49 @@ impl FundingCarryEngine {
             hedge_venue: pos.long_venue,
             maker_side: Side::Buy,
             hedge_side: Side::Sell,
-            qty: out1.filled_qty.min(out2.filled_qty),
+            qty: closed_matched,
             maker_px: short_close_px,
             hedge_px: Some(long_close_px),
             maker_fee_usd: if short_first { fee1 } else { fee2 },
             hedge_fee_usd: if short_first { fee2 } else { fee1 },
             gross_edge_bps: Some(pos.entry_basis_bps + exit_basis_bps),
             net_edge_bps: Some(net_rt_bps),
-            fill_recv_to_hedge_send_ms: ((out2.send_ts_us - out1.fill_ts_us).max(0) as f64) / 1000.0,
-            fill_to_hedge_ack_ms: ((out2.ack_ts_us - out1.fill_ts_us).max(0) as f64) / 1000.0,
-            fill_to_hedge_done_ms: ((out2.fill_ts_us - out1.fill_ts_us).max(0) as f64) / 1000.0,
+            fill_recv_to_hedge_send_ms: ((out2.send_ts_us - fill_ts1).max(0) as f64) / 1000.0,
+            fill_to_hedge_ack_ms: ((out2.ack_ts_us - fill_ts1).max(0) as f64) / 1000.0,
+            fill_to_hedge_done_ms: ((out2.fill_ts_us - fill_ts1).max(0) as f64) / 1000.0,
             hedge_ok: out2.filled_qty > 1e-12,
-            hedge_err: Some(format!("CARRY_CLOSE({})", reason)),
+            hedge_err: Some(format!(
+                "CARRY_CLOSE({}:{})",
+                reason,
+                if leg1_was_maker { "maker" } else { "taker" }
+            )),
         });
 
+        // If a partial Maker close left significant inventory behind, keep tracking the remainder!
+        let rem_qty = (qty - closed_matched).max(0.0);
+        let min_track = spec1.min_base.max(spec2.min_base) * 1.5;
+        let rem_notional = rem_qty * 0.5 * (short_close_usd + long_close_usd);
         {
             let mut st = self.state.lock();
-            st.active_positions.retain(|p| p.symbol != pos.symbol);
+            if rem_qty > min_track && rem_notional >= 15.0 {
+                if let Some(p) = st.active_positions.iter_mut().find(|p| p.symbol == pos.symbol) {
+                    let frac = (rem_qty / qty.max(1e-12)).clamp(0.0, 1.0);
+                    p.qty = rem_qty;
+                    p.notional_usd = rem_notional;
+                    p.est_cum_funding_usd *= frac;
+                }
+            } else {
+                st.active_positions.retain(|p| p.symbol != pos.symbol);
+            }
         }
         info!(
-            "[CARRY-CLOSE-OK] {} reason={} qty={:.6}/{:.6} | rt_basis_net={:+.2}bp | est_funding=${:+.3}",
+            "[CARRY-CLOSE-OK] {} mode={} reason={} qty={:.6}/{:.6} (rem={:.6}) | rt_basis_net={:+.2}bp | est_funding=${:+.3}",
             pos.symbol,
+            if leg1_was_maker { "MAKER+HEDGE" } else { "TAKER" },
             reason,
-            out1.filled_qty,
+            filled1,
             out2.filled_qty,
+            rem_qty,
             net_rt_bps,
             pos.est_cum_funding_usd
         );
@@ -2303,15 +3623,17 @@ impl FundingCarryEngine {
         now: i64,
         usdt_usd_rate: f64,
     ) {
-        let (cnt, tot_ntl, w_live, w_hist, est_daily, top_log) = {
+        let (cr_cnt, eq_cnt, tot_ntl, w_live, w_hist, est_daily, top_log) = {
             let mut st = self.state.lock();
             st.updated_ts_us = now;
             st.enabled = self.cfg.enabled;
             st.rebalance_interval_sec = self.cfg.rebalance_interval_sec;
             st.max_active_positions = self.cfg.max_active_positions;
+            st.max_equity_positions = self.cfg.max_equity_positions;
             st.position_notional_usd = self.cfg.position_notional_usd;
             st.usdt_usd_rate = usdt_usd_rate;
 
+            let (cr_cnt, eq_cnt) = self.slot_counts(&st.active_positions);
             let tot_ntl: f64 = st.active_positions.iter().map(|p| p.notional_usd).sum();
             let (w_live, w_hist) = if tot_ntl > 1e-6 {
                 let wl = st
@@ -2340,7 +3662,7 @@ impl FundingCarryEngine {
             st.weighted_hist_apr_pct = w_hist;
             st.est_daily_usd = est_daily;
             st.total_est_accrued_usd = accrued;
-            st.top_candidates = quotes.iter().take(12).cloned().collect();
+            st.top_candidates = quotes.iter().take(16).cloned().collect();
 
             let top_str: Vec<String> = quotes
                 .iter()
@@ -2358,7 +3680,8 @@ impl FundingCarryEngine {
                 })
                 .collect();
             (
-                st.active_positions.len(),
+                cr_cnt,
+                eq_cnt,
                 tot_ntl,
                 w_live,
                 w_hist,
@@ -2368,10 +3691,17 @@ impl FundingCarryEngine {
         };
 
         self.persist_state();
+        let slot_desc = if self.cfg.max_equity_positions > 0 {
+            format!(
+                "cr={}/{} eq={}/{}",
+                cr_cnt, self.cfg.max_active_positions, eq_cnt, self.cfg.max_equity_positions
+            )
+        } else {
+            format!("{}/{}", cr_cnt + eq_cnt, self.cfg.max_active_positions)
+        };
         info!(
-            "[CARRY-SCAN] active={}/{} notional=${:.0}/leg w_apr={:+.1}% (hist={:+.1}%) est_day=${:+.2} usdt_fx={:+.1}bp | top=[{}]",
-            cnt,
-            self.cfg.max_active_positions,
+            "[CARRY-SCAN] active={} notional=${:.0}/leg w_apr={:+.1}% (hist={:+.1}%) est_day=${:+.2} usdt_fx={:+.1}bp | top=[{}]",
+            slot_desc,
             tot_ntl,
             w_live,
             w_hist,
@@ -2698,8 +4028,11 @@ mod tests {
 
         let good_alt = CarryCandidateQuote {
             symbol: "INJ".into(),
+            asset_class: AssetClass::Crypto,
             short_venue: VenueId::Arcus,
             long_venue: VenueId::LighterRh,
+            maker_leg: None,
+            target_notional_usd: 180.0,
             live_apr_pct: 95.0,
             hist24_apr_pct: 55.0,
             hist72_apr_pct: 40.0,
@@ -2949,5 +4282,223 @@ mod tests {
         let ex = (l1 / venue_price_to_usd(VenueId::PopDex, s1, fx) - 1.0) * 1e4;
         let exact_pnl_bps = ((s0 - s1) * fx + (l1 - l0)) / l0 * 1e4;
         assert!(((ent + ex) - exact_pnl_bps).abs() < 0.2, "rt={} vs exact={}", ent + ex, exact_pnl_bps);
+    }
+
+    #[test]
+    fn test_maker_leg_selection_never_picks_lighter_and_prefers_highest_fee_savings() {
+        // Lighter paired with Arcus/PopDEX/HL -> ALWAYS picks non-Lighter as Maker!
+        assert_eq!(
+            choose_maker_leg(VenueId::Arcus, VenueId::LighterMain, 0.0, 4.5, 0.0, 0.0, 5.0, 2.0),
+            Some(true)
+        );
+        assert_eq!(
+            choose_maker_leg(VenueId::LighterMain, VenueId::PopDex, 0.0, 0.0, 1.0, 3.2, 2.0, 5.0),
+            Some(false)
+        );
+        assert_eq!(
+            choose_maker_leg(VenueId::LighterRh, VenueId::HlMain, 0.0, 0.0, 1.5, 4.5, 2.0, 2.0),
+            Some(false)
+        );
+        // Arcus (4.5bp savings) vs PopDEX (2.2bp savings) -> picks Arcus!
+        assert_eq!(
+            choose_maker_leg(VenueId::PopDex, VenueId::Arcus, 1.0, 3.2, 0.0, 4.5, 3.0, 3.0),
+            Some(false)
+        );
+        // Arcus (4.5bp savings) vs EntropyIo (0.6bp savings) -> picks Arcus!
+        assert_eq!(
+            choose_maker_leg(VenueId::EntropyIo, VenueId::Arcus, 0.3, 0.9, 0.0, 4.5, 3.0, 3.0),
+            Some(false)
+        );
+        // Lighter <-> Lighter -> None
+        assert_eq!(
+            choose_maker_leg(VenueId::LighterMain, VenueId::LighterRh, 0.0, 0.0, 0.0, 0.0, 2.0, 2.0),
+            None
+        );
+    }
+
+    #[test]
+    fn test_maker_exec_scoring_unlocks_high_fee_and_wide_maker_spread_pairs() {
+        let mut cfg = test_cfg();
+        cfg.maker_exec_enabled = true;
+        cfg.position_notional_usd = 300.0;
+        cfg.high_apr_threshold_pct = 60.0;
+        cfg.high_apr_notional_usd = 380.0;
+        cfg.low_apr_threshold_pct = 30.0;
+        cfg.low_apr_notional_usd = 220.0;
+        cfg.max_leg_spread_bps = 15.0;
+
+        let sf = VenueFundingData {
+            live_apr_pct: 70.0,
+            avg24_apr_pct: 62.0,
+            avg72_apr_pct: 58.0,
+            vol_24h_usd: Some(2_000_000.0),
+            has_hist: true,
+        };
+        let lf = VenueFundingData {
+            live_apr_pct: 5.0,
+            avg24_apr_pct: 5.0,
+            avg72_apr_pct: 5.0,
+            vol_24h_usd: Some(2_000_000.0),
+            has_hist: true,
+        };
+
+        // PopDEX (1.0/3.2bp) short vs Arcus (0.0/4.5bp) long with 18bp spread on Arcus (Maker leg):
+        // Under Maker exec: Arcus is Maker (0bp) -> RT fee drops 15.4bp -> 6.4bp (< 10bp)!
+        // Wide 18bp spread on Arcus Maker leg is ALLOWED (<= 25bp) and gets midpoint basis!
+        // Composite APR = 60.5% with hist 55.6% >= 30% -> sized at high_apr_notional_usd = $380!
+        let q = score_carry_pair_with_exec(
+            &cfg,
+            "LIT",
+            AssetClass::Crypto,
+            VenueId::PopDex,
+            VenueId::Arcus,
+            &sf,
+            &lf,
+            100.00,
+            100.02,
+            99.91,
+            100.09,
+            2.0,
+            18.0,
+            2000.0,
+            1000.0,
+            1.0,
+            3.2,
+            0.0,
+            4.5,
+        );
+        assert!(q.eligible, "expected eligible under maker exec, got {}", q.reason);
+        assert_eq!(q.maker_leg, Some(VenueId::Arcus));
+        assert!((q.roundtrip_fee_bps - 6.4).abs() < 1e-6);
+        assert!((q.target_notional_usd - 380.0).abs() < 1e-6);
+
+        // Low-APR pair (~24% composite) gets low_apr_notional_usd = $220!
+        let sf_low = VenueFundingData {
+            live_apr_pct: 26.0,
+            avg24_apr_pct: 22.0,
+            avg72_apr_pct: 22.0,
+            vol_24h_usd: Some(2_000_000.0),
+            has_hist: true,
+        };
+        let q_low = score_carry_pair_with_exec(
+            &cfg,
+            "DOT",
+            AssetClass::Crypto,
+            VenueId::HlMain,
+            VenueId::LighterMain,
+            &sf_low,
+            &lf,
+            10.00,
+            10.002,
+            9.999,
+            10.001,
+            2.0,
+            2.0,
+            2000.0,
+            2000.0,
+            1.5,
+            4.5,
+            0.0,
+            0.0,
+        );
+        assert!(q_low.eligible, "got {}", q_low.reason);
+        assert_eq!(q_low.maker_leg, Some(VenueId::HlMain));
+        assert!((q_low.roundtrip_fee_bps - 3.0).abs() < 1e-6);
+        assert!((q_low.target_notional_usd - 220.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_merge_discovered_candidates_respects_exclusions_and_caps() {
+        let existing = vec![CarryCandidateConfig {
+            symbol: "FIL".into(),
+            venues: vec![VenueId::HlMain, VenueId::LighterMain],
+            asset_class: AssetClass::Crypto,
+            lighter_symbol: None,
+            lighter_main_symbol: None,
+            arcus_symbol: None,
+            entropy_symbol: None,
+            popdex_symbol: None,
+        }];
+        let excluded: HashSet<String> = ["ETH", "SOL", "BTC", "SPY"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let disc_cr = vec![
+            ("ETH".into(), vec![VenueId::HlMain, VenueId::LighterMain, VenueId::PopDex], 1e9),
+            ("FIL".into(), vec![VenueId::HlMain, VenueId::LighterMain, VenueId::Arcus], 5e6),
+            ("ZEC".into(), vec![VenueId::HlMain, VenueId::LighterMain, VenueId::Arcus], 2e6),
+            ("APT".into(), vec![VenueId::HlMain, VenueId::LighterMain], 1e6),
+        ];
+        let disc_eq = vec![
+            ("SPY".into(), vec![VenueId::Arcus, VenueId::LighterRh], 5e7),
+            ("NVDA".into(), vec![VenueId::EntropyIo, VenueId::LighterRh, VenueId::Arcus], 3e7),
+            ("COIN".into(), vec![VenueId::Arcus, VenueId::LighterRh], 2e5),
+        ];
+        let merged = merge_discovered_candidates(&existing, disc_cr, disc_eq, &excluded, 2, 2);
+        // ETH & SPY strictly excluded!
+        assert!(!merged.iter().any(|c| c.symbol == "ETH" || c.symbol == "SPY"));
+        // FIL preserved & enriched with Arcus!
+        let fil = merged.iter().find(|c| c.symbol == "FIL").unwrap();
+        assert!(fil.venues.contains(&VenueId::Arcus));
+        // Crypto capped at 2 (FIL + ZEC, APT dropped), Equity capped at 2 (NVDA + COIN)
+        assert_eq!(merged.iter().filter(|c| c.asset_class == AssetClass::Crypto).count(), 2);
+        assert_eq!(merged.iter().filter(|c| c.asset_class == AssetClass::UsEquity).count(), 2);
+        assert!(merged.iter().any(|c| c.symbol == "ZEC"));
+        assert!(!merged.iter().any(|c| c.symbol == "APT"));
+    }
+
+    #[test]
+    fn test_calc_passive_maker_px_never_crosses_book() {
+        let mk_spec = |tick: f64, hl: bool| InstrumentSpec {
+            venue: VenueId::Arcus,
+            symbol: "AAVE".into(),
+            venue_symbol: "AAVE-USD".into(),
+            market_id: 1,
+            price_decimals: 2,
+            size_decimals: 2,
+            tick_size: tick,
+            step_size: 0.01,
+            min_base: 0.01,
+            min_notional: 10.0,
+            maker_fee_bps: 0.0,
+            taker_fee_bps: 4.5,
+            max_leverage: 10.0,
+            use_hl_sigfig: hl,
+        };
+        // Wide 10bp spread with tick=0.01 -> steps 1 tick inside ask/bid without crossing
+        let wide_bbo = BboSnapshot {
+            bid_px: 100.00,
+            bid_sz: 10.0,
+            ask_px: 100.10,
+            ask_sz: 10.0,
+            mid: 100.05,
+            microprice: 100.05,
+            spread_bps: 10.0,
+            ofi: 0.0,
+            last_update_us: 0,
+        };
+        let s_arc = mk_spec(0.01, false);
+        assert!((calc_passive_maker_px(Side::Sell, &wide_bbo, &s_arc) - 100.09).abs() < 1e-9);
+        assert!((calc_passive_maker_px(Side::Buy, &wide_bbo, &s_arc) - 100.01).abs() < 1e-9);
+
+        // Tight 2bp spread -> joins ask/bid directly
+        let tight_bbo = BboSnapshot {
+            bid_px: 100.00,
+            bid_sz: 10.0,
+            ask_px: 100.02,
+            ask_sz: 10.0,
+            mid: 100.01,
+            microprice: 100.01,
+            spread_bps: 2.0,
+            ofi: 0.0,
+            last_update_us: 0,
+        };
+        assert!((calc_passive_maker_px(Side::Sell, &tight_bbo, &s_arc) - 100.02).abs() < 1e-9);
+        assert!((calc_passive_maker_px(Side::Buy, &tight_bbo, &s_arc) - 100.00).abs() < 1e-9);
+
+        // HL sigfig (tick_size == 0.0) -> joins ask/bid cleanly
+        let s_hl = mk_spec(0.0, true);
+        assert!((calc_passive_maker_px(Side::Sell, &wide_bbo, &s_hl) - 100.10).abs() < 1e-6);
+        assert!((calc_passive_maker_px(Side::Buy, &wide_bbo, &s_hl) - 100.00).abs() < 1e-6);
     }
 }

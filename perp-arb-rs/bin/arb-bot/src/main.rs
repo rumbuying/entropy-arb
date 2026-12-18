@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use arb_core::{now_us, BotConfig, Side, VenueId};
-use arb_engine::ArbEngine;
+use arb_engine::{discover_carry_candidates, ArbEngine};
 use arb_telemetry::Telemetry;
 use arb_venues::{
     ArcusAdapter, ArcusSigner, BinanceFuturesLeader, ExchangeAdapter, HlSigner, HyperliquidAdapter,
@@ -132,7 +132,7 @@ async fn main() -> Result<()> {
 
     let cfg_txt = std::fs::read_to_string(&cli.config)
         .with_context(|| format!("read config {:?}", cli.config))?;
-    let cfg: BotConfig = toml::from_str(&cfg_txt)
+    let mut cfg: BotConfig = toml::from_str(&cfg_txt)
         .with_context(|| format!("parse TOML {:?}", cli.config))?;
 
     let books: SharedBooks = Arc::new(RwLock::new(HashMap::new()));
@@ -306,6 +306,26 @@ async fn main() -> Result<()> {
         }
         if uses_pd {
             push_uniq(&mut popdex_syms, &sc.symbol, sc.popdex_symbol.clone());
+        }
+    }
+
+    // Boot-time cross-venue market discovery for Mode A Carry (strictly excludes ignored_symbols & active Mode B)
+    if cfg.carry.enabled && cfg.carry.auto_discover_candidates && !cli.probe && !cli.flatten_legacy {
+        let mut disc_excluded = ignored.clone();
+        for sc in &cfg.symbols {
+            if sc.enabled && !sc.reduce_only {
+                disc_excluded.insert(sc.symbol.to_uppercase());
+            }
+        }
+        let discovered = discover_carry_candidates(
+            &cfg.carry,
+            &disc_excluded,
+            popdex_signer.is_some() || cli.shadow,
+            lighter_main_signer.is_some() || cli.shadow,
+        )
+        .await;
+        if !discovered.is_empty() {
+            cfg.carry.candidates = discovered;
         }
     }
 

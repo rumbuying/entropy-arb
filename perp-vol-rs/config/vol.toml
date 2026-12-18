@@ -41,11 +41,15 @@ excluded_venue_symbols = [
     "arcus:GOOGL",
     "arcus:SNDK",
     "arcus:MU",
+    "arcus:AMD",
+    "arcus:NBIS",
     "lighter_rh:NVDA",
     "lighter_rh:AAPL",
     "lighter_rh:GOOGL",
     "lighter_rh:SNDK",
     "lighter_rh:MU",
+    "lighter_rh:AMD",
+    "lighter_rh:SOXL",
 ]
 
 # ==================== RECOMMENDED PHASE-1 DUAL-TRACK TASKS (SEEDED PAUSED) ====================

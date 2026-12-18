@@ -20,12 +20,47 @@ pub struct CarryStrategyConfig {
     /// Scan & rebalance cadence in seconds (default 300s = 5 min; ultra-low write rate)
     #[serde(default = "default_carry_rebalance_sec")]
     pub rebalance_interval_sec: u64,
-    /// Maximum simultaneous Delta-neutral Carry pairs held
+    /// Maximum simultaneous Delta-neutral Carry pairs held (Crypto slots when `max_equity_positions > 0`)
     #[serde(default = "default_carry_max_positions")]
     pub max_active_positions: usize,
-    /// Target per-leg notional in USD (e.g. $180/leg => 4 positions = $720/side)
+    /// Dedicated simultaneous slot cap for US-Equity Carry pairs (0 = share `max_active_positions`)
+    #[serde(default)]
+    pub max_equity_positions: usize,
+    /// Target per-leg notional in USD (middle APR tier, e.g. $300/leg)
     #[serde(default = "default_carry_notional_usd")]
     pub position_notional_usd: f64,
+    /// APR-tiered sizing: composite APR >= high_apr_threshold_pct (with durable hist >= 30%) uses `high_apr_notional_usd` (0 = disabled)
+    #[serde(default = "default_carry_high_apr_threshold")]
+    pub high_apr_threshold_pct: f64,
+    #[serde(default)]
+    pub high_apr_notional_usd: f64,
+    /// APR-tiered sizing: composite APR < low_apr_threshold_pct uses `low_apr_notional_usd` (0 = disabled)
+    #[serde(default = "default_carry_low_apr_threshold")]
+    pub low_apr_threshold_pct: f64,
+    #[serde(default)]
+    pub low_apr_notional_usd: f64,
+    /// Boot-time multi-venue market auto-discovery (merges live cross-venue overlaps while strictly respecting `ignored_symbols`)
+    #[serde(default)]
+    pub auto_discover_candidates: bool,
+    #[serde(default = "default_carry_auto_max_crypto")]
+    pub auto_discover_max_crypto: usize,
+    #[serde(default = "default_carry_auto_max_equity")]
+    pub auto_discover_max_equity: usize,
+    #[serde(default = "default_carry_auto_min_vol")]
+    pub auto_discover_min_24h_vol_usd: f64,
+    /// Low-frequency Maker ALO entry/exit on the non-Lighter leg + immediate 1-shot Taker hedge on the partner leg.
+    /// NEVER posts Maker on Lighter so shared Lighter Nonce/RPM with perp-vol-rs stays completely undisturbed!
+    #[serde(default)]
+    pub maker_exec_enabled: bool,
+    /// Max seconds to rest a Carry Maker ALO order before cancelling (open aborts; routine close optionally falls back to Taker)
+    #[serde(default = "default_carry_maker_wait_secs")]
+    pub maker_wait_secs: u64,
+    /// Minimum seconds between passive BBO refreshes on a resting Carry Maker order (ultra-low write cadence)
+    #[serde(default = "default_carry_maker_requote_secs")]
+    pub maker_requote_interval_secs: u64,
+    /// When a routine Maker exit times out unfilled, fall back to Taker IOC so exits never stall
+    #[serde(default = "default_true")]
+    pub maker_fallback_to_taker_on_close: bool,
     /// Minimum live annualized funding spread (%) to enter a new Carry position
     #[serde(default = "default_carry_min_entry_apr")]
     pub min_entry_apr_pct: f64,
@@ -82,7 +117,20 @@ impl Default for CarryStrategyConfig {
             enabled: false,
             rebalance_interval_sec: default_carry_rebalance_sec(),
             max_active_positions: default_carry_max_positions(),
+            max_equity_positions: 0,
             position_notional_usd: default_carry_notional_usd(),
+            high_apr_threshold_pct: default_carry_high_apr_threshold(),
+            high_apr_notional_usd: 0.0,
+            low_apr_threshold_pct: default_carry_low_apr_threshold(),
+            low_apr_notional_usd: 0.0,
+            auto_discover_candidates: false,
+            auto_discover_max_crypto: default_carry_auto_max_crypto(),
+            auto_discover_max_equity: default_carry_auto_max_equity(),
+            auto_discover_min_24h_vol_usd: default_carry_auto_min_vol(),
+            maker_exec_enabled: false,
+            maker_wait_secs: default_carry_maker_wait_secs(),
+            maker_requote_interval_secs: default_carry_maker_requote_secs(),
+            maker_fallback_to_taker_on_close: true,
             min_entry_apr_pct: default_carry_min_entry_apr(),
             min_hist_apr_pct: default_carry_min_hist_apr(),
             exit_apr_pct: default_carry_exit_apr(),
@@ -347,6 +395,13 @@ fn default_dust_flush_ms() -> u64 { 3000 }
 fn default_carry_rebalance_sec() -> u64 { 300 }
 fn default_carry_max_positions() -> usize { 4 }
 fn default_carry_notional_usd() -> f64 { 180.0 }
+fn default_carry_high_apr_threshold() -> f64 { 60.0 }
+fn default_carry_low_apr_threshold() -> f64 { 30.0 }
+fn default_carry_auto_max_crypto() -> usize { 55 }
+fn default_carry_auto_max_equity() -> usize { 15 }
+fn default_carry_auto_min_vol() -> f64 { 100_000.0 }
+fn default_carry_maker_wait_secs() -> u64 { 25 }
+fn default_carry_maker_requote_secs() -> u64 { 8 }
 fn default_carry_min_entry_apr() -> f64 { 20.0 }
 fn default_carry_min_hist_apr() -> f64 { 15.0 }
 fn default_carry_exit_apr() -> f64 { 6.0 }
