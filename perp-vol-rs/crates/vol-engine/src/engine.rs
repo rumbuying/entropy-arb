@@ -73,6 +73,14 @@ const CHASE_CANCEL_GRACE_MS: i64 = 450;
 const ESCAPE_INFLIGHT_GRACE_MS: i64 = 3_000;
 const ESCAPE_RECONCILE_EVERY: u32 = 2;
 const MAX_CONSECUTIVE_HEDGE_ERRORS: u32 = 5;
+/// Hard ceiling on time spent in QuotingExit before escalating to Escaping (prevents multi-hour deadlocks).
+const MAX_QUOTING_EXIT_SECS: u64 = 1_800;
+/// US equity PreClose (15:48-15:58 ET): escalate to Escaping after 5 minutes so positions always close before 16:00 ET.
+const US_EQUITY_PRECLOSE_FORCE_ESCAPE_SECS: u64 = 300;
+/// US equity Extended/Closed fallback: if live books are tight, allow 3 minutes of PostOnly BBO before escalating to Escaping.
+const US_EQUITY_AFTERHOURS_FORCE_ESCAPE_SECS: u64 = 180;
+const US_EQUITY_AFTERHOURS_MAX_PRIMARY_SPREAD_BPS: f64 = 6.0;
+const US_EQUITY_AFTERHOURS_MAX_HEDGE_SPREAD_BPS: f64 = 10.0;
 
 #[derive(Debug, Clone)]
 pub struct ActiveCycleState {
@@ -1765,14 +1773,22 @@ impl VolEngine {
             return;
         }
 
-        // Phase 2: US Equity session gating (Regular Mon-Fri 09:30-15:48 ET only!)
+        // Phase 2: US Equity session gating (Mon-Fri 09:40-15:48 ET; skip 09:30-09:40 opening bell volatility!)
         if cfg.asset_class == AssetClass::UsEquity && !self.sim_mode {
-            let sess = UsEquitySession::now();
+            let now_utc = Utc::now();
+            if UsEquitySession::is_opening_buffer_at(now_utc) {
+                self.set_task_note(
+                    task_id,
+                    "us_equity_OPEN_BUFFER (避开美股开盘前10分钟剧烈波动 09:30-09:40 ET)".to_string(),
+                );
+                return;
+            }
+            let sess = UsEquitySession::at(now_utc);
             if sess != UsEquitySession::Regular {
                 self.set_task_note(
                     task_id,
                     format!(
-                        "us_equity_{} (等待美股常规时段 Mon-Fri 09:30-15:48 ET)",
+                        "us_equity_{} (等待美股常规时段 Mon-Fri 09:40-15:48 ET)",
                         sess.as_str()
                     ),
                 );
@@ -2771,7 +2787,28 @@ impl VolEngine {
     }
 
     async fn tick_quoting_exit(&mut self, task_id: &str, now: i64) {
-        let plan = {
+        enum ExitAction {
+            None,
+            CancelOnly {
+                prev: TrackedOrder,
+                note: String,
+            },
+            Escalate {
+                prev: Option<TrackedOrder>,
+                reason: String,
+            },
+            Place {
+                prev: Option<TrackedOrder>,
+                cfg: VolTaskConfig,
+                cycle_id: String,
+                symbol: String,
+                exit_side: Side,
+                qty: f64,
+                px: f64,
+            },
+        }
+
+        let action = 'plan: {
             let Some(tr) = self.tasks.get_mut(task_id) else {
                 return;
             };
@@ -2786,13 +2823,9 @@ impl VolEngine {
                 ac.cycle.phase = CyclePhase::ChasingExitHedge;
                 return;
             }
-            if self.toxic.is_side_toxic(&ac.cycle.symbol, exit_side, now) {
-                return;
-            }
 
             let exit_start = *ac.exit_started_ts_ms.get_or_insert(now);
-            let decay_window = (ac.cycle.planned_hold_secs / 2).clamp(15, 600) as f64;
-            let elapsed_frac = (((now - exit_start).max(0) as f64) / 1000.0) / decay_window;
+            let exit_elapsed_secs = ((now - exit_start).max(0) / 1000) as u64;
 
             let Some(p_spec) = self
                 .specs
@@ -2812,48 +2845,145 @@ impl VolEngine {
                 }
             };
 
-            let q_dec = compute_exit_quote(
-                &p_spec,
-                &p_bbo,
-                &h_bbo,
-                exit_side,
-                ac.cycle.entry_basis_bps,
-                cfg.exit_start_edge_bps,
-                cfg.exit_end_edge_bps,
-                elapsed_frac,
-                self.usdg_fx.stable_fx_bps(now),
-                cfg.hedge_venue.is_usdg_collateral(),
-            );
-            if !q_dec.allowed {
-                return;
-            }
-
-            let need_replace = match &ac.active_order {
-                None => true,
-                Some(ord) => {
-                    now - ac.last_requote_ts_ms >= 3_000
-                        && ((q_dec.price - ord.price).abs() / ord.price * 10_000.0) >= 1.5
-                }
-            };
-            if need_replace {
-                let prev = ac.active_order.take();
-                ac.last_requote_ts_ms = now;
-                Some((
-                    prev,
-                    cfg,
-                    ac.cycle.cycle_id.clone(),
-                    ac.cycle.symbol.clone(),
-                    exit_side,
-                    rem_qty,
-                    q_dec.price,
-                ))
+            // 1. Bounded exit timeout & US equity EOD / after-hours safety (evaluated BEFORE toxic gate
+            //    so sustained toxic hard-pulls can NEVER deadlock a position in QuotingExit!).
+            let eq_session = if !self.sim_mode
+                && cfg.asset_class == AssetClass::UsEquity
+                && cfg.eod_flatten_equity
+            {
+                Some(UsEquitySession::now())
             } else {
                 None
+            };
+
+            let escalate_reason: Option<String> = match eq_session {
+                Some(UsEquitySession::PreClose)
+                    if exit_elapsed_secs >= US_EQUITY_PRECLOSE_FORCE_ESCAPE_SECS =>
+                {
+                    Some("us_equity_eod_force_escape".into())
+                }
+                Some(UsEquitySession::Extended | UsEquitySession::Closed) => {
+                    let tight_books = p_bbo.is_valid()
+                        && h_bbo.is_valid()
+                        && p_bbo.spread_bps() <= US_EQUITY_AFTERHOURS_MAX_PRIMARY_SPREAD_BPS
+                        && h_bbo.spread_bps() <= US_EQUITY_AFTERHOURS_MAX_HEDGE_SPREAD_BPS;
+                    if !tight_books {
+                        let note = format!(
+                            "us_equity_exit_waiting_liquidity (p_spd={:.1}bp h_spd={:.1}bp)",
+                            p_bbo.spread_bps(),
+                            h_bbo.spread_bps()
+                        );
+                        tr.last_note = Some(note.clone());
+                        if let Some(prev) = ac.active_order.take() {
+                            break 'plan ExitAction::CancelOnly { prev, note };
+                        }
+                        break 'plan ExitAction::None;
+                    }
+                    if exit_elapsed_secs >= US_EQUITY_AFTERHOURS_FORCE_ESCAPE_SECS {
+                        Some("us_equity_afterhours_force_escape".into())
+                    } else {
+                        None
+                    }
+                }
+                _ => {
+                    if exit_elapsed_secs >= MAX_QUOTING_EXIT_SECS {
+                        Some("quoting_exit_timeout".into())
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            if let Some(reason) = escalate_reason {
+                let prev = ac.active_order.take();
+                ac.cycle.phase = CyclePhase::Escaping;
+                if ac.cycle.close_reason.is_none() {
+                    ac.cycle.close_reason = Some(reason.clone());
+                }
+                let _ = self.store.upsert_cycle(&ac.cycle);
+                ExitAction::Escalate { prev, reason }
+            } else if self.toxic.is_side_toxic(&ac.cycle.symbol, exit_side, now) {
+                ExitAction::None
+            } else {
+                let elapsed_frac = match eq_session {
+                    Some(UsEquitySession::Extended | UsEquitySession::Closed) => 1.5,
+                    Some(UsEquitySession::PreClose) => {
+                        (((now - exit_start).max(0) as f64) / 1000.0) / 120.0
+                    }
+                    _ => {
+                        let decay_window = (ac.cycle.planned_hold_secs / 2).clamp(15, 600) as f64;
+                        (((now - exit_start).max(0) as f64) / 1000.0) / decay_window
+                    }
+                };
+
+                let q_dec = compute_exit_quote(
+                    &p_spec,
+                    &p_bbo,
+                    &h_bbo,
+                    exit_side,
+                    ac.cycle.entry_basis_bps,
+                    cfg.exit_start_edge_bps,
+                    cfg.exit_end_edge_bps,
+                    elapsed_frac,
+                    self.usdg_fx.stable_fx_bps(now),
+                    cfg.hedge_venue.is_usdg_collateral(),
+                );
+                if !q_dec.allowed {
+                    ExitAction::None
+                } else {
+                    let need_replace = match &ac.active_order {
+                        None => true,
+                        Some(ord) => {
+                            now - ac.last_requote_ts_ms >= 3_000
+                                && ((q_dec.price - ord.price).abs() / ord.price * 10_000.0) >= 1.5
+                        }
+                    };
+                    if need_replace {
+                        let prev = ac.active_order.take();
+                        ac.last_requote_ts_ms = now;
+                        ExitAction::Place {
+                            prev,
+                            cfg,
+                            cycle_id: ac.cycle.cycle_id.clone(),
+                            symbol: ac.cycle.symbol.clone(),
+                            exit_side,
+                            qty: rem_qty,
+                            px: q_dec.price,
+                        }
+                    } else {
+                        ExitAction::None
+                    }
+                }
             }
         };
 
-        let Some((prev, cfg, cycle_id, symbol, exit_side, qty, px)) = plan else {
-            return;
+        let (prev, cfg, cycle_id, symbol, exit_side, qty, px) = match action {
+            ExitAction::None => return,
+            ExitAction::CancelOnly { prev, note } => {
+                self.cancel_tracked_order(&prev).await;
+                self.set_task_note(task_id, note);
+                return;
+            }
+            ExitAction::Escalate { prev, reason } => {
+                if let Some(o) = prev {
+                    self.cancel_tracked_order(&o).await;
+                }
+                warn!(
+                    "[vol-engine] [{}] QuotingExit escalated -> ESCAPING (reason={})",
+                    task_id, reason
+                );
+                self.set_task_note(task_id, format!("escalated_exit ({reason})"));
+                return;
+            }
+            ExitAction::Place {
+                prev,
+                cfg,
+                cycle_id,
+                symbol,
+                exit_side,
+                qty,
+                px,
+            } => (prev, cfg, cycle_id, symbol, exit_side, qty, px),
         };
         if let Some(o) = prev {
             self.cancel_tracked_order(&o).await;
@@ -4162,5 +4292,30 @@ mod tests {
             CyclePhase::QuotingExit,
             "partial exit with rem_qty < dust and p_open >= dust MUST resume QuotingExit!"
         );
+    }
+
+    #[tokio::test]
+    async fn quoting_exit_escalates_to_escaping_after_timeout() {
+        let (mut engine, _handle, _sim_a, _sim_b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+        engine
+            .create_task_inner(base_sim_task("t-qto", vec!["ETH"]), true)
+            .unwrap();
+        engine.reconcile_all().await;
+
+        let cfg = engine.tasks.get("t-qto").unwrap().stored.config.clone();
+        let now = now_ms();
+        let mut cyc = CycleRecord::new("vcyc_qto_1".into(), &cfg, "ETH".into(), Side::Buy, 0.1, 60, now - 2_000_000);
+        cyc.primary_entry_qty = 0.1;
+        cyc.hedge_entry_qty = 0.1;
+        cyc.phase = CyclePhase::QuotingExit;
+        let mut ac = ActiveCycleState::new(cyc, None, now);
+        // Simulate being stuck in QuotingExit past MAX_QUOTING_EXIT_SECS
+        ac.exit_started_ts_ms = Some(now - ((MAX_QUOTING_EXIT_SECS + 5) as i64) * 1000);
+        engine.tasks.get_mut("t-qto").unwrap().active_cycle = Some(ac);
+
+        engine.tick_quoting_exit("t-qto", now).await;
+        let ac = engine.tasks.get("t-qto").unwrap().active_cycle.as_ref().unwrap();
+        assert_eq!(ac.cycle.phase, CyclePhase::Escaping);
+        assert_eq!(ac.cycle.close_reason.as_deref(), Some("quoting_exit_timeout"));
     }
 }

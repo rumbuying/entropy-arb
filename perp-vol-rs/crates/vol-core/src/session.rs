@@ -29,6 +29,22 @@ impl UsEquitySession {
         Self::at(Utc::now())
     }
 
+    /// Mon-Fri 09:30 - 09:40 ET opening bell volatility buffer (no new US equity entries).
+    pub fn is_opening_buffer_at(utc: DateTime<Utc>) -> bool {
+        let offset_hours = if is_us_eastern_dst(utc) { -4 } else { -5 };
+        let et = utc + Duration::hours(offset_hours);
+        if matches!(et.weekday(), Weekday::Sat | Weekday::Sun) {
+            return false;
+        }
+        let mins = et.hour() * 60 + et.minute();
+        (9 * 60 + 30..9 * 60 + 40).contains(&mins)
+    }
+
+    /// Whether new US equity entries are allowed (Mon-Fri 09:40 - 15:48 ET, avoiding opening bell).
+    pub fn allows_new_entry_at(utc: DateTime<Utc>) -> bool {
+        Self::at(utc) == UsEquitySession::Regular && !Self::is_opening_buffer_at(utc)
+    }
+
     pub fn at(utc: DateTime<Utc>) -> Self {
         let offset_hours = if is_us_eastern_dst(utc) { -4 } else { -5 };
         let et = utc + Duration::hours(offset_hours);
@@ -90,11 +106,18 @@ mod tests {
         assert_eq!(UsEquitySession::at(cls_est), UsEquitySession::Closed);
         assert_eq!(UsEquitySession::at(sat_est), UsEquitySession::Closed);
 
-        // 2026-07-15 Wed (EDT = UTC-4): 13:35 UTC = 09:35 ET (Regular!), 19:50 UTC = 15:50 ET (PreClose!)
-        let reg_edt = Utc.with_ymd_and_hms(2026, 7, 15, 13, 35, 0).unwrap();
+        // 2026-07-15 Wed (EDT = UTC-4): 13:35 UTC = 09:35 ET (Regular, but in 10-min opening buffer!),
+        // 13:40 UTC = 09:40 ET (new entries allowed!), 19:50 UTC = 15:50 ET (PreClose!)
+        let open_buf_edt = Utc.with_ymd_and_hms(2026, 7, 15, 13, 35, 0).unwrap();
+        let entry_ok_edt = Utc.with_ymd_and_hms(2026, 7, 15, 13, 40, 0).unwrap();
         let pre_edt = Utc.with_ymd_and_hms(2026, 7, 15, 19, 50, 0).unwrap();
-        assert!(is_us_eastern_dst(reg_edt));
-        assert_eq!(UsEquitySession::at(reg_edt), UsEquitySession::Regular);
+        assert!(is_us_eastern_dst(open_buf_edt));
+        assert_eq!(UsEquitySession::at(open_buf_edt), UsEquitySession::Regular);
+        assert!(UsEquitySession::is_opening_buffer_at(open_buf_edt));
+        assert!(!UsEquitySession::allows_new_entry_at(open_buf_edt));
+        assert!(!UsEquitySession::is_opening_buffer_at(entry_ok_edt));
+        assert!(UsEquitySession::allows_new_entry_at(entry_ok_edt));
         assert_eq!(UsEquitySession::at(pre_edt), UsEquitySession::PreClose);
+        assert!(!UsEquitySession::allows_new_entry_at(pre_edt));
     }
 }

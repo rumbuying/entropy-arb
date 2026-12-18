@@ -212,29 +212,44 @@ pub fn compute_exit_quote(
         1.0
     };
     let t = elapsed_frac.clamp(0.0, 1.0);
-    let required_edge_bps = exit_start_edge_bps + t * (exit_end_edge_bps - exit_start_edge_bps);
+    // Cap and linearly decay the entry-basis anchor to 0 as exit progresses so an unlucky
+    // high-slippage entry (sunk cost) NEVER traps the exit quote far away from market BBO.
+    let anchor_bps = entry_basis_bps.clamp(-4.0, 4.0) * (1.0 - t);
 
     // Reference hedge exit price: if Primary exits Sell, Hedge exits Buy (at hedge ask or bid for chase).
     let hedge_mid = hedge_bbo.mid() * fx_mult;
-    // Target exit basis relative to entry_basis:
-    // If we entered Long Primary (exit_side == Sell), we want exit_basis >= entry_basis + required_edge_bps.
-    // If we entered Short Primary (exit_side == Buy), we want exit_basis <= entry_basis - required_edge_bps.
-    let target_px = match exit_side {
-        Side::Sell => {
-            let floor_px = hedge_mid * (1.0 + (entry_basis_bps + required_edge_bps) / 10_000.0);
-            primary_bbo.ask.max(floor_px)
-        }
-        Side::Buy => {
-            let cap_px = hedge_mid * (1.0 + (entry_basis_bps - required_edge_bps) / 10_000.0);
-            primary_bbo.bid.min(cap_px)
-        }
+    let (target_px, reason) = if elapsed_frac >= 1.5 {
+        // Late-stage exit: unconditionally join Primary BBO touch (still PostOnly maker!)
+        // to guarantee fill even under persistent cross-venue basis.
+        let touch = match exit_side {
+            Side::Sell => primary_bbo.ask,
+            Side::Buy => primary_bbo.bid,
+        };
+        (touch, "decay_join_bbo".to_string())
+    } else {
+        let base_edge = exit_start_edge_bps + t * (exit_end_edge_bps - exit_start_edge_bps);
+        // Between elapsed_frac 1.0..1.5, gently relax below exit_end_edge_bps down to -3.0bp
+        let extra_t = ((elapsed_frac - 1.0) / 0.5).clamp(0.0, 1.0);
+        let floor_edge = exit_end_edge_bps.min(-3.0);
+        let required_edge_bps = base_edge + extra_t * (floor_edge - base_edge);
+        let px = match exit_side {
+            Side::Sell => {
+                let floor_px = hedge_mid * (1.0 + (anchor_bps + required_edge_bps) / 10_000.0);
+                primary_bbo.ask.max(floor_px)
+            }
+            Side::Buy => {
+                let cap_px = hedge_mid * (1.0 + (anchor_bps - required_edge_bps) / 10_000.0);
+                primary_bbo.bid.min(cap_px)
+            }
+        };
+        (px, format!("decay_edge_{:.2}bp", required_edge_bps))
     };
 
     let px = clamp_post_only_price(primary_spec, primary_bbo, exit_side, target_px);
     QuoteDecision {
         price: px,
         allowed: true,
-        reason: format!("decay_edge_{:.2}bp", required_edge_bps),
+        reason,
     }
 }
 
@@ -548,5 +563,59 @@ mod tests {
         let early = compute_exit_quote(&spec, &bbo, &bbo, Side::Sell, 0.0, 3.0, -0.5, 0.0, 0.0, false);
         let late = compute_exit_quote(&spec, &bbo, &bbo, Side::Sell, 0.0, 3.0, -0.5, 1.0, 0.0, false);
         assert!(early.price > late.price);
+    }
+
+    #[test]
+    fn exit_quote_decays_sunk_entry_slippage_and_joins_bbo_without_deadlock() {
+        let spec = InstrumentSpec {
+            venue: VenueId::Arcus,
+            symbol: "AMZN".into(),
+            venue_symbol: "AMZN-USD".into(),
+            market_id: 31,
+            tick_size: 0.01,
+            qty_step: 0.001,
+            price_decimals: 2,
+            size_decimals: 3,
+            min_qty: 0.001,
+            min_notional: 5.0,
+            max_leverage: 10.0,
+            maker_fee_bps: 0.0,
+            taker_fee_bps: 0.0,
+        };
+        let p_bbo = MarketBbo {
+            bid: 258.68,
+            ask: 258.70,
+            bid_size: 10.0,
+            ask_size: 10.0,
+            mark: 258.69,
+            funding_rate_hourly: 0.0,
+            ts_ms: 1000,
+        };
+        let h_bbo = MarketBbo {
+            bid: 258.64,
+            ask: 258.74,
+            bid_size: 10.0,
+            ask_size: 10.0,
+            mark: 258.69,
+            funding_rate_hourly: 0.0,
+            ts_ms: 1000,
+        };
+        // Reproduce AMZN +12.62bp opening-bell entry slippage:
+        // At t=0.0, anchor is capped at +4bp (not stuck +12.6bp above ask)
+        let q0 = compute_exit_quote(&spec, &p_bbo, &h_bbo, Side::Sell, 12.62, 1.2, -0.3, 0.0, 0.0, false);
+        assert!(q0.price < 258.90, "t=0 quote should be capped near +5.2bp, got {}", q0.price);
+        // At t=1.0, sunk entry anchor decays to 0 -> joins Primary best ask (258.70)!
+        let q1 = compute_exit_quote(&spec, &p_bbo, &h_bbo, Side::Sell, 12.62, 1.2, -0.3, 1.0, 0.0, false);
+        assert!((q1.price - 258.70).abs() < 1e-6, "t=1 quote must join ask 258.70, got {}", q1.price);
+
+        // Even under persistent adverse cross-venue basis (Primary ask 5bp below Hedge mid),
+        // elapsed_frac >= 1.5 joins Primary ask directly so PostOnly can fill cleanly.
+        let low_p_bbo = MarketBbo { bid: 258.54, ask: 258.56, ..p_bbo };
+        let q15 = compute_exit_quote(&spec, &low_p_bbo, &h_bbo, Side::Sell, 12.62, 1.2, -0.3, 1.5, 0.0, false);
+        assert!((q15.price - 258.56).abs() < 1e-6, "t=1.5 quote must join ask 258.56, got {}", q15.price);
+
+        // Symmetric check for Buy exit after -12.62bp adverse Short Primary entry
+        let qb1 = compute_exit_quote(&spec, &p_bbo, &h_bbo, Side::Buy, -12.62, 1.2, -0.3, 1.0, 0.0, false);
+        assert!((qb1.price - 258.68).abs() < 1e-6, "t=1 Buy exit must join bid 258.68, got {}", qb1.price);
     }
 }
