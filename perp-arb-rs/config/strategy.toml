@@ -49,9 +49,10 @@ auto_discover_max_equity = 15
 auto_discover_min_24h_vol_usd = 100000.0
 # Low-frequency passive Maker ALO on non-Lighter leg + 1-shot Taker hedge (zero Lighter Nonce/RPM churn!)
 maker_exec_enabled = true
-maker_wait_secs = 25
-maker_requote_interval_secs = 8
+maker_wait_secs = 55
+maker_requote_interval_secs = 10
 maker_fallback_to_taker_on_close = true
+maker_open_taker_fallback_buffer_bps = 3.0
 min_entry_apr_pct = 25.0
 min_hist_apr_pct = 15.0
 exit_apr_pct = 6.0

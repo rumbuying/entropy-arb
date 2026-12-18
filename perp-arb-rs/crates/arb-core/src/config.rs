@@ -61,6 +61,10 @@ pub struct CarryStrategyConfig {
     /// When a routine Maker exit times out unfilled, fall back to Taker IOC so exits never stall
     #[serde(default = "default_true")]
     pub maker_fallback_to_taker_on_close: bool,
+    /// When a Maker open times out unfilled, fall back to dual-Taker ONLY if live crossing entry basis
+    /// >= full dual-Taker round-trip fees + this profit buffer (bps) with tight spreads & deep books (< 0 disables)
+    #[serde(default = "default_carry_maker_open_fallback_buf")]
+    pub maker_open_taker_fallback_buffer_bps: f64,
     /// Minimum live annualized funding spread (%) to enter a new Carry position
     #[serde(default = "default_carry_min_entry_apr")]
     pub min_entry_apr_pct: f64,
@@ -131,6 +135,7 @@ impl Default for CarryStrategyConfig {
             maker_wait_secs: default_carry_maker_wait_secs(),
             maker_requote_interval_secs: default_carry_maker_requote_secs(),
             maker_fallback_to_taker_on_close: true,
+            maker_open_taker_fallback_buffer_bps: default_carry_maker_open_fallback_buf(),
             min_entry_apr_pct: default_carry_min_entry_apr(),
             min_hist_apr_pct: default_carry_min_hist_apr(),
             exit_apr_pct: default_carry_exit_apr(),
@@ -402,6 +407,7 @@ fn default_carry_auto_max_equity() -> usize { 15 }
 fn default_carry_auto_min_vol() -> f64 { 100_000.0 }
 fn default_carry_maker_wait_secs() -> u64 { 25 }
 fn default_carry_maker_requote_secs() -> u64 { 8 }
+fn default_carry_maker_open_fallback_buf() -> f64 { 3.0 }
 fn default_carry_min_entry_apr() -> f64 { 20.0 }
 fn default_carry_min_hist_apr() -> f64 { 15.0 }
 fn default_carry_exit_apr() -> f64 { 6.0 }

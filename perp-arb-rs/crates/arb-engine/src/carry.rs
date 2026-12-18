@@ -92,33 +92,54 @@ pub fn target_notional_for_quote(cfg: &CarryStrategyConfig, q: &CarryCandidateQu
     target_notional_for_apr(cfg, q.composite_apr_pct, q.hist_apr_pct)
 }
 
-/// Passive ALO maker quote price: join best ask (sell) / best bid (buy), stepping 1 tick inside
-/// on wide spreads (>= 6bp) when the venue has a fixed tick_size and doing so never crosses the book.
+/// Passive ALO maker quote price: join best ask (sell) / best bid (buy), stepping 1 effective tick
+/// inside on wide spreads (>= 6bp) — including Hyperliquid 5-sigfig markets — without ever crossing the book.
 pub fn calc_passive_maker_px(side: Side, bbo: &BboSnapshot, spec: &InstrumentSpec) -> f64 {
+    let tick = spec.effective_tick(bbo.mid);
     match side {
         Side::Sell => {
-            let raw = if spec.tick_size > 0.0
-                && bbo.spread_bps >= 6.0
-                && (bbo.ask_px - spec.tick_size) > bbo.bid_px + 1e-12
-            {
-                bbo.ask_px - spec.tick_size
-            } else {
-                bbo.ask_px
-            };
-            spec.round_price(raw, true)
+            if tick > 0.0 && bbo.spread_bps >= 6.0 {
+                let stepped = spec.round_price(bbo.ask_px - tick, true);
+                if stepped > bbo.bid_px + 1e-12 && stepped < bbo.ask_px - 1e-12 {
+                    return stepped;
+                }
+            }
+            spec.round_price(bbo.ask_px, true)
         }
         Side::Buy => {
-            let raw = if spec.tick_size > 0.0
-                && bbo.spread_bps >= 6.0
-                && (bbo.bid_px + spec.tick_size) < bbo.ask_px - 1e-12
-            {
-                bbo.bid_px + spec.tick_size
-            } else {
-                bbo.bid_px
-            };
-            spec.round_price(raw, false)
+            if tick > 0.0 && bbo.spread_bps >= 6.0 {
+                let stepped = spec.round_price(bbo.bid_px + tick, false);
+                if stepped < bbo.ask_px - 1e-12 && stepped > bbo.bid_px + 1e-12 {
+                    return stepped;
+                }
+            }
+            spec.round_price(bbo.bid_px, false)
         }
     }
+}
+
+/// Returns `true` when an unfilled Maker open still enjoys a live dual-Taker windfall basis:
+/// crossing basis >= FULL dual-Taker round-trip fees + `buffer_bps`, with tight live spreads on both legs.
+#[allow(clippy::too_many_arguments)]
+pub fn should_fallback_to_taker_open(
+    short_bid_usd: f64,
+    long_ask_usd: f64,
+    short_taker_fee_bps: f64,
+    long_taker_fee_bps: f64,
+    short_spread_bps: f64,
+    long_spread_bps: f64,
+    max_leg_spread_bps: f64,
+    buffer_bps: f64,
+) -> bool {
+    if buffer_bps < 0.0 || short_bid_usd <= 0.0 || long_ask_usd <= 0.0 {
+        return false;
+    }
+    if short_spread_bps > max_leg_spread_bps || long_spread_bps > max_leg_spread_bps {
+        return false;
+    }
+    let taker_basis_bps = (short_bid_usd / long_ask_usd - 1.0) * 1e4;
+    let taker_rt_fee_bps = 2.0 * (short_taker_fee_bps + long_taker_fee_bps);
+    taker_basis_bps >= taker_rt_fee_bps + buffer_bps
 }
 
 fn has_valid_venue_pair(venues: &[VenueId]) -> bool {
@@ -3116,11 +3137,103 @@ impl FundingCarryEngine {
             {
                 Some((fq, avg_px, fts)) => (fq, avg_px, fts, true),
                 None => {
-                    info!(
-                        "[CARRY-MAKER-OPEN-SKIP] {} leg1 {} {} unfilled within {}s — skipping cleanly (0 fee)",
-                        q.symbol, v1, side1, self.cfg.maker_wait_secs
-                    );
-                    return false;
+                    // Positive-basis windfall fallback: if live crossing basis STILL exceeds full
+                    // dual-Taker round-trip fees + configured buffer (e.g. +23bp vs 9bp fee) with
+                    // tight spreads & ample depth, capture it via Taker IOC instead of letting it escape!
+                    let fallback_ok = if !self.is_shutdown()
+                        && self.cfg.maker_open_taker_fallback_buffer_bps >= 0.0
+                    {
+                        let fx_now = *self.usdt_usd_rate.lock();
+                        let books = self.books.read();
+                        let sb_opt = books
+                            .get(&(q.short_venue, q.symbol.clone()))
+                            .filter(|b| b.is_fresh(self.book_stale_ms));
+                        let lb_opt = books
+                            .get(&(q.long_venue, q.symbol.clone()))
+                            .filter(|b| b.is_fresh(self.book_stale_ms));
+                        match (sb_opt, lb_opt) {
+                            (Some(sb), Some(lb)) => match (sb.bbo(), lb.bbo()) {
+                                (Some(sbbo), Some(lbbo)) => {
+                                    let s_usd = venue_price_to_usd(q.short_venue, sbbo.bid_px, fx_now);
+                                    let l_usd = venue_price_to_usd(q.long_venue, lbbo.ask_px, fx_now);
+                                    let (s_tf, l_tf) = if short_first {
+                                        (spec1.taker_fee_bps, spec2.taker_fee_bps)
+                                    } else {
+                                        (spec2.taker_fee_bps, spec1.taker_fee_bps)
+                                    };
+                                    let depth_ok = sb.top_bid_depth_usd(3) >= target_notional * 1.15
+                                        && lb.top_ask_depth_usd(3) >= target_notional * 1.15;
+                                    let basis_ok = should_fallback_to_taker_open(
+                                        s_usd,
+                                        l_usd,
+                                        s_tf,
+                                        l_tf,
+                                        sbbo.spread_bps,
+                                        lbbo.spread_bps,
+                                        self.cfg.max_leg_spread_bps,
+                                        self.cfg.maker_open_taker_fallback_buffer_bps,
+                                    );
+                                    if depth_ok && basis_ok {
+                                        let px1_fb = if short_first { sbbo.bid_px } else { lbbo.ask_px };
+                                        let live_b = (s_usd / l_usd - 1.0) * 1e4;
+                                        let rt_tf = 2.0 * (s_tf + l_tf);
+                                        Some((px1_fb, live_b, rt_tf))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some((px1_fb, live_b, rt_tf)) = fallback_ok {
+                        info!(
+                            "[CARRY-MAKER-OPEN-FALLBACK-TAKER] {} unfilled on Maker after {}s, live Taker basis {:+.1}bp >= rt_taker_fee {:.1}bp + {:.1}bp -> taking windfall!",
+                            q.symbol,
+                            self.cfg.maker_wait_secs,
+                            live_b,
+                            rt_tf,
+                            self.cfg.maker_open_taker_fallback_buffer_bps
+                        );
+                        let lim1 = match side1 {
+                            Side::Buy => spec1.round_price(px1_fb * (1.0 + slip), true),
+                            Side::Sell => spec1.round_price(px1_fb * (1.0 - slip), false),
+                        };
+                        let out1 = adp1
+                            .send_taker_ioc(TakerOrderReq {
+                                symbol: q.symbol.clone(),
+                                side: side1,
+                                qty,
+                                limit_px: lim1,
+                                reduce_only: false,
+                                client_order_id: self.next_cloid(v1),
+                                is_hedge_priority: false,
+                            })
+                            .await;
+                        if out1.filled_qty <= 1e-12 || out1.unresolved {
+                            warn!(
+                                "[CARRY-OPEN-ABORT] {} fallback taker leg1 {} {} failed/unfilled (filled={:.6} unres={} err={:?})",
+                                q.symbol, v1, side1, out1.filled_qty, out1.unresolved, out1.err
+                            );
+                            return false;
+                        }
+                        (
+                            out1.filled_qty,
+                            out1.avg_px.unwrap_or(px1_fb),
+                            out1.fill_ts_us,
+                            false,
+                        )
+                    } else {
+                        info!(
+                            "[CARRY-MAKER-OPEN-SKIP] {} leg1 {} {} unfilled within {}s — skipping cleanly (0 fee)",
+                            q.symbol, v1, side1, self.cfg.maker_wait_secs
+                        );
+                        return false;
+                    }
                 }
             }
         } else {
@@ -4512,9 +4625,32 @@ mod tests {
         assert!((calc_passive_maker_px(Side::Sell, &tight_bbo, &s_arc) - 100.02).abs() < 1e-9);
         assert!((calc_passive_maker_px(Side::Buy, &tight_bbo, &s_arc) - 100.00).abs() < 1e-9);
 
-        // HL sigfig (tick_size == 0.0) -> joins ask/bid cleanly
+        // HL sigfig (tick_size == 0.0) -> uses effective_tick to step 1 ULP inside wide 10bp spread,
+        // and joins BBO directly on tight 2bp spread without crossing!
         let s_hl = mk_spec(0.0, true);
-        assert!((calc_passive_maker_px(Side::Sell, &wide_bbo, &s_hl) - 100.10).abs() < 1e-6);
-        assert!((calc_passive_maker_px(Side::Buy, &wide_bbo, &s_hl) - 100.00).abs() < 1e-6);
+        assert!((calc_passive_maker_px(Side::Sell, &wide_bbo, &s_hl) - 100.09).abs() < 1e-6);
+        assert!((calc_passive_maker_px(Side::Buy, &wide_bbo, &s_hl) - 100.01).abs() < 1e-6);
+        assert!((calc_passive_maker_px(Side::Sell, &tight_bbo, &s_hl) - 100.02).abs() < 1e-6);
+        assert!((calc_passive_maker_px(Side::Buy, &tight_bbo, &s_hl) - 100.00).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_positive_basis_taker_fallback_on_maker_open() {
+        // CASHCAT-like windfall: +23.5bp basis vs HL(4.5) + LRH(0.0) = 9.0bp RT fee + 3.0bp buf = 12.0bp -> ALLOW!
+        assert!(should_fallback_to_taker_open(
+            100.235, 100.0, 4.5, 0.0, 4.0, 3.0, 15.0, 3.0
+        ));
+        // Marginal +10bp basis vs 9.0bp RT fee + 3.0bp buf = 12.0bp -> REJECT (keep waiting on Maker)
+        assert!(!should_fallback_to_taker_open(
+            100.10, 100.0, 4.5, 0.0, 4.0, 3.0, 15.0, 3.0
+        ));
+        // Wide spread (18bp > 15bp) -> REJECT even with big basis
+        assert!(!should_fallback_to_taker_open(
+            100.25, 100.0, 4.5, 0.0, 18.0, 3.0, 15.0, 3.0
+        ));
+        // Negative buffer disables fallback cleanly
+        assert!(!should_fallback_to_taker_open(
+            100.50, 100.0, 4.5, 0.0, 2.0, 2.0, 15.0, -1.0
+        ));
     }
 }
