@@ -155,7 +155,7 @@ direction_policy = "auto"
 leverage = 4
 
 # Track D: PopDEX (1.0bp Maker) <-> Lighter-Main (0.0bp Hedge) Low-Wear Activity Booster (MegaPop + Trading Cup)
-# Uses BTC & ETH which are 100% DISJOINT from perp-arb-rs Mode A carry symbols + Odd nonce parity!
+# Non-BTC/ETH high-weight symbols, 100% DISJOINT from perp-arb-rs Mode A carry symbols + Odd nonce parity!
 [[tasks]]
 id = "popdex-lighter-0bp"
 name = "PopDEX ↔ Lighter 低磨损活动冲量 (MegaPop/2027杯)"
@@ -164,7 +164,7 @@ asset_class = "crypto"
 primary_venue = "popdex"
 hedge_venue = "lighter"
 count_hedge_as_target = false
-symbols = ["BTC", "ETH"]
+symbols = ["SOL", "XRP", "XAU", "HYPE", "BNB"]
 notional_per_cycle_usd = 200.0
 size_jitter_pct = 0.20
 daily_target_volume_usd = 50000.0

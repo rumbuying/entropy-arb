@@ -12,7 +12,7 @@ book_stale_ms = 20000
 # Software isolation with perp-vol-rs on shared Arcus/Lighter/Lighter-RH/PopDEX accounts:
 # 1) 100% disjoint symbols: ignore all perp-vol-rs symbols so their positions/uPnL never enter arb exposure or PnL
 # 2) vol_ledger_path: subtract perp-vol-rs cumulative per-venue realized cashflow so arb PnL & Level-4 daily_loss_limit stay 100% isolated
-ignored_symbols = ["ETH", "SOL", "XRP", "BTC", "SPY", "QQQ", "META", "TSLA", "AMZN", "MSFT"]
+ignored_symbols = ["ETH", "SOL", "XRP", "BTC", "XAU", "HYPE", "BNB", "SPY", "QQQ", "META", "TSLA", "AMZN", "MSFT"]
 vol_ledger_path = "/root/code/entropy/perp-vol-rs/data/venue-ledger.json"
 
 [risk]
@@ -131,9 +131,7 @@ venues = ["hl-main", "lighter-main", "arcus", "popdex"]
 symbol = "LIT"
 venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex"]
 
-[[carry.candidates]]
-symbol = "BNB"
-venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex"]
+# BNB reserved for perp-vol-rs popdex-lighter-0bp (100% disjoint on shared accounts)
 
 # XRP reserved for perp-vol-rs (100% disjoint on shared accounts)
 
@@ -163,9 +161,7 @@ venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex"]
 
 # SOL reserved for perp-vol-rs (100% disjoint on shared accounts)
 
-[[carry.candidates]]
-symbol = "HYPE"
-venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex"]
+# HYPE reserved for perp-vol-rs popdex-lighter-0bp & perp-grid-rs (100% disjoint on shared accounts)
 
 [[carry.candidates]]
 symbol = "INJ"
