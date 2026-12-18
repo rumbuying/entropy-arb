@@ -66,19 +66,31 @@ fn default_true() -> bool {
     true
 }
 
+fn deserialize_some<'de, T, D>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AdjustGridRequest {
     pub lower_price: Option<f64>,
     pub upper_price: Option<f64>,
     pub total_margin_usd: Option<f64>,
     pub stop_mode: Option<StopMode>,
+    #[serde(default, deserialize_with = "deserialize_some")]
     pub stop_lower_price: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
     pub stop_upper_price: Option<Option<f64>>,
     pub out_of_range: Option<OutOfRangeMode>,
+    #[serde(default, deserialize_with = "deserialize_some")]
     pub trailing_step_limit: Option<Option<u32>>,
     pub drift_policy: Option<DriftPolicy>,
     pub min_free_margin_usd: Option<f64>,
     pub min_liq_distance_pct: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_some")]
     pub max_adverse_funding_apr: Option<Option<f64>>,
     pub unstuck_enabled: Option<bool>,
     pub unstuck_budget_pct: Option<f64>,
@@ -87,6 +99,7 @@ pub struct AdjustGridRequest {
     pub flash_drop_pause_pct: Option<f64>,
     pub inventory_skew_enabled: Option<bool>,
     pub inventory_skew_factor: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_some")]
     pub trailing_tp_pct: Option<Option<f64>>,
 }
 
@@ -818,12 +831,20 @@ impl GridEngine {
         }
         if let Some(sm) = patch.stop_mode {
             next_cfg.stop_mode = sm;
+            if sm == StopMode::None {
+                next_cfg.stop_lower_price = None;
+                next_cfg.stop_upper_price = None;
+            }
         }
         if let Some(sl) = patch.stop_lower_price {
-            next_cfg.stop_lower_price = sl;
+            if next_cfg.stop_mode != StopMode::None || sl.is_none() {
+                next_cfg.stop_lower_price = sl;
+            }
         }
         if let Some(su) = patch.stop_upper_price {
-            next_cfg.stop_upper_price = su;
+            if next_cfg.stop_mode != StopMode::None || su.is_none() {
+                next_cfg.stop_upper_price = su;
+            }
         }
         if let Some(oor) = patch.out_of_range {
             next_cfg.out_of_range = oor;
@@ -2458,5 +2479,44 @@ mod tests {
         assert_eq!(v2.record.status, GridStatus::Stopped);
         let acct = sim.fetch_account_snapshot().await.unwrap();
         assert!(acct.positions.get("HYPE-USD").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_adjust_clear_nullable_and_disable_stop() {
+        let patch: AdjustGridRequest = serde_json::from_str(
+            r#"{"stop_mode":"none","stop_lower_price":null,"trailing_step_limit":null}"#,
+        )
+        .unwrap();
+        assert_eq!(patch.stop_mode, Some(StopMode::None));
+        assert_eq!(patch.stop_lower_price, Some(None));
+        assert_eq!(patch.trailing_step_limit, Some(None));
+        assert_eq!(patch.max_adverse_funding_apr, None);
+
+        let store = Arc::new(GridStore::open_in_memory().unwrap());
+        let (eng, sim) = make_sim_engine(store);
+        eng.init().await.unwrap();
+        sim.step_price("HYPE-USD", 75.0);
+
+        let mut cfg = base_cfg();
+        cfg.id = "g-adj-clear".into();
+        cfg.lower_price = 70.0;
+        cfg.upper_price = 80.0;
+        cfg.stop_mode = StopMode::SoftStop;
+        cfg.stop_lower_price = Some(68.0);
+        cfg.trailing_step_limit = Some(5);
+        cfg.max_adverse_funding_apr = Some(40.0);
+
+        eng.create_grid(CreateGridRequest {
+            config: cfg,
+            auto_start: true,
+        })
+        .await
+        .unwrap();
+
+        let rec = eng.adjust_grid("g-adj-clear", patch).await.unwrap();
+        assert_eq!(rec.config.stop_mode, StopMode::None);
+        assert_eq!(rec.config.stop_lower_price, None);
+        assert_eq!(rec.config.trailing_step_limit, None);
+        assert_eq!(rec.config.max_adverse_funding_apr, Some(40.0));
     }
 }

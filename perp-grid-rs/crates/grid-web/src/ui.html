@@ -1471,12 +1471,17 @@ async function renderWorkbench() {
   if (c.unstuck_enabled) extraBadges.push('<span class="badge warn">利润解套ON</span>');
   if (c.max_adverse_funding_apr != null) extraBadges.push(`<span class="badge info">费率阀${c.max_adverse_funding_apr}%</span>`);
 
+  const stopPxParts = c.stop_mode === "none" ? [] : [
+    c.stop_lower_price ? `$${fmtPx(c.stop_lower_price)}` : null,
+    c.stop_upper_price ? `$${fmtPx(c.stop_upper_price)}` : null,
+  ].filter(Boolean);
+
   $("wb-badges").innerHTML = `
     ${statusBadge(g.record.status)}
     <span class="badge ${c.direction === "long" ? "ok" : c.direction === "short" ? "bad" : "info"}">${DIR_LABEL[c.direction]} · ${c.leverage}x</span>
     <span class="badge accent">${c.spacing === "geometric" ? "等比" : "等差"} ${c.grid_count}格</span>
     <span class="badge">${c.policy === "post_only" ? "Post-Only" : "GTC"}</span>
-    <span class="badge">${STOP_LABEL[c.stop_mode]}${c.stop_lower_price ? ` $${fmtPx(c.stop_lower_price)}` : ""}</span>
+    <span class="badge">${STOP_LABEL[c.stop_mode]}${stopPxParts.length ? ` ${stopPxParts.join(" / ")}` : ""}</span>
     <span class="badge purple">${OOR_LABEL[c.out_of_range]}${g.record.trailing_shifts_done ? ` (已移${g.record.trailing_shifts_done})` : ""}</span>
     ${extraBadges.join("")}
   `;
