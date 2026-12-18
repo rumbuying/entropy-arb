@@ -1316,6 +1316,14 @@ impl ExchangeAdapter for LighterRhAdapter {
         }
     }
 
+    async fn sync_nonce_before_hedge(&self) {
+        if self.signer.is_some() {
+            if let Err(e) = self.refresh_nonce().await {
+                debug!("[{}] pre-hedge nonce sync warning: {}", self.venue, e);
+            }
+        }
+    }
+
     async fn fetch_account_snapshot(&self) -> Result<AccountSnapshot> {
         let signer = self.signer.as_ref().ok_or_else(|| anyhow!("no signer"))?;
         let body: Value = self

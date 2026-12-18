@@ -2901,8 +2901,11 @@ impl FundingCarryEngine {
                                 last_fill_ts = f.recv_ts_us.max(last_fill_ts);
                             }
                         }
+                        // Drain any remaining fills already queued from the same WS frame BEFORE deciding
+                        // whether the order is still partial — avoids a wasted 200ms sleep on multi-fill sweeps!
+                        drain_fills(&mut fill_rx, &mut total_filled, &mut px_notional, &mut last_fill_ts, &mut seen_tids);
                         if total_filled > 1e-12 {
-                            // Brief 200ms coalesce window if partial, then cancel remainder so we hedge ONCE cleanly
+                            // Brief 200ms coalesce window ONLY if genuinely partial after draining queued fills
                             if total_filled < qty * 0.995 {
                                 tokio::time::sleep(Duration::from_millis(200)).await;
                                 drain_fills(&mut fill_rx, &mut total_filled, &mut px_notional, &mut last_fill_ts, &mut seen_tids);
@@ -2919,8 +2922,11 @@ impl FundingCarryEngine {
                     Ok(()) = status_rx.changed() => {
                         let st = *status_rx.borrow();
                         if matches!(st, Some(OrderStatus::Canceled | OrderStatus::Rejected | OrderStatus::Filled)) {
-                            tokio::time::sleep(Duration::from_millis(200)).await;
                             drain_fills(&mut fill_rx, &mut total_filled, &mut px_notional, &mut last_fill_ts, &mut seen_tids);
+                            if total_filled < qty * 0.995 {
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                                drain_fills(&mut fill_rx, &mut total_filled, &mut px_notional, &mut last_fill_ts, &mut seen_tids);
+                            }
                             self.active_maker.lock().take();
                             if total_filled > 1e-12 {
                                 return Some((total_filled, px_notional / total_filled, last_fill_ts));
@@ -3187,6 +3193,12 @@ impl FundingCarryEngine {
                 })
                 .await;
             return false;
+        }
+
+        // Proactively refresh Lighter nonce (~15ms read-only GET) before firing hedge so shared-key
+        // writes by co-located perp-vol-rs never trigger a ~390ms `21104 invalid nonce` retry stall!
+        if is_lighter_venue(v2) {
+            adp2.sync_nonce_before_hedge().await;
         }
 
         // Immediately execute Leg 2 for exact matched qty
@@ -3516,6 +3528,10 @@ impl FundingCarryEngine {
                 )
             }
         };
+
+        if is_lighter_venue(v2) {
+            adp2.sync_nonce_before_hedge().await;
+        }
 
         let px2_live = self
             .books

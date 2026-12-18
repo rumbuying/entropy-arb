@@ -113,6 +113,9 @@ pub trait ExchangeAdapter: Send + Sync {
     async fn cancel_order(&self, symbol: &str, order_id: &str, client_order_id: &str) -> Result<(), String>;
     async fn cancel_all(&self, symbol: Option<&str>) -> Result<(), String>;
     async fn send_taker_ioc(&self, req: TakerOrderReq) -> TakerOutcome;
+    /// Proactively sync venue nonce before an urgent hedge (e.g. Lighter sharing an API key with `perp-vol-rs`).
+    /// Default is a zero-cost no-op for venues without sequential account nonces.
+    async fn sync_nonce_before_hedge(&self) {}
     async fn fetch_account_snapshot(&self) -> anyhow::Result<AccountSnapshot>;
     /// Audit live exchange open orders against OMS-tracked IDs and cancel any orphan orders.
     async fn audit_orphan_orders(&self, _tracked_order_ids: &HashSet<String>) -> usize {
