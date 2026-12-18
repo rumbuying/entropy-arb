@@ -106,6 +106,8 @@ pub struct QuoteDecision {
 }
 
 /// Compute basis-gated PostOnly entry quote price on Primary venue.
+/// `eq_basis_bps` is the persistent cross-venue equilibrium `(primary_mid / hedge_mid - 1) * 1e4`
+/// (from `DualEwmaBasis`, or USDG/USDC FX fallback before EWMA warms up).
 pub fn compute_entry_quote(
     primary_spec: &InstrumentSpec,
     primary_bbo: &MarketBbo,
@@ -114,8 +116,7 @@ pub fn compute_entry_quote(
     offset_bps: f64,
     max_adverse_basis_bps: f64,
     extra_wear_widen_bps: f64,
-    usdg_fx_bps: f64,
-    hedge_is_usdg: bool,
+    eq_basis_bps: f64,
 ) -> QuoteDecision {
     if !primary_bbo.is_valid() || !hedge_bbo.is_valid() {
         return QuoteDecision {
@@ -125,16 +126,12 @@ pub fn compute_entry_quote(
         };
     }
 
-    let fx_mult = if hedge_is_usdg {
-        1.0 + usdg_fx_bps / 10_000.0
-    } else {
-        1.0
-    };
+    let basis_mult = 1.0 + eq_basis_bps.clamp(-40.0, 40.0) / 10_000.0;
     let hedge_ref = match side {
-        // Primary Buy will be hedged by Hedge Sell (reference hedge bid)
-        Side::Buy => hedge_bbo.bid * fx_mult,
-        // Primary Sell will be hedged by Hedge Buy (reference hedge ask)
-        Side::Sell => hedge_bbo.ask * fx_mult,
+        // Primary Buy will be hedged by Hedge Sell (reference hedge bid converted to primary eq)
+        Side::Buy => hedge_bbo.bid * basis_mult,
+        // Primary Sell will be hedged by Hedge Buy (reference hedge ask converted to primary eq)
+        Side::Sell => hedge_bbo.ask * basis_mult,
     };
 
     let total_offset = (offset_bps + extra_wear_widen_bps).max(0.0);
@@ -184,6 +181,8 @@ pub fn compute_entry_quote(
 
 /// Compute time-decaying PostOnly exit quote on Primary venue.
 /// `elapsed_frac` = elapsed_hold / planned_hold (clamped 0..=1.5).
+/// `eq_basis_bps` is the persistent cross-venue equilibrium `(primary_mid / hedge_mid - 1) * 1e4`
+/// (from `DualEwmaBasis`, or USDG/USDC FX fallback before EWMA warms up).
 /// Early in exit: demand `exit_start_edge_bps` (harvest basis reversion).
 /// Later in exit: relax linearly down to `exit_end_edge_bps` to guarantee clean exit without IOC.
 pub fn compute_exit_quote(
@@ -195,8 +194,7 @@ pub fn compute_exit_quote(
     exit_start_edge_bps: f64,
     exit_end_edge_bps: f64,
     elapsed_frac: f64,
-    usdg_fx_bps: f64,
-    hedge_is_usdg: bool,
+    eq_basis_bps: f64,
 ) -> QuoteDecision {
     if !primary_bbo.is_valid() || !hedge_bbo.is_valid() {
         return QuoteDecision {
@@ -206,18 +204,18 @@ pub fn compute_exit_quote(
         };
     }
 
-    let fx_mult = if hedge_is_usdg {
-        1.0 + usdg_fx_bps / 10_000.0
-    } else {
-        1.0
-    };
+    let eq_clamped = eq_basis_bps.clamp(-40.0, 40.0);
+    let basis_mult = 1.0 + eq_clamped / 10_000.0;
     let t = elapsed_frac.clamp(0.0, 1.0);
-    // Cap and linearly decay the entry-basis anchor to 0 as exit progresses so an unlucky
-    // high-slippage entry (sunk cost) NEVER traps the exit quote far away from market BBO.
-    let anchor_bps = entry_basis_bps.clamp(-4.0, 4.0) * (1.0 - t);
+    // Measure entry basis relative to the persistent cross-venue equilibrium so structural
+    // offsets (e.g. Bulk<->Lighter -10bp or PopDEX USDT FX) are not truncated by the +/-4bp
+    // sunk-cost clamp, while genuinely adverse entry slippage still caps at +/-4bp and decays
+    // smoothly to 0 without deadlocking exit fills.
+    let rel_entry_basis_bps = entry_basis_bps - eq_clamped;
+    let anchor_bps = rel_entry_basis_bps.clamp(-4.0, 4.0) * (1.0 - t);
 
-    // Reference hedge exit price: if Primary exits Sell, Hedge exits Buy (at hedge ask or bid for chase).
-    let hedge_mid = hedge_bbo.mid() * fx_mult;
+    // Reference hedge exit price converted into primary-equivalent fair units.
+    let hedge_mid = hedge_bbo.mid() * basis_mult;
     let (target_px, reason) = if elapsed_frac >= 1.5 {
         // Late-stage exit: unconditionally join Primary BBO touch (still PostOnly maker!)
         // to guarantee fill even under persistent cross-venue basis.
@@ -560,8 +558,8 @@ mod tests {
             funding_rate_hourly: 0.0,
             ts_ms: 1000,
         };
-        let early = compute_exit_quote(&spec, &bbo, &bbo, Side::Sell, 0.0, 3.0, -0.5, 0.0, 0.0, false);
-        let late = compute_exit_quote(&spec, &bbo, &bbo, Side::Sell, 0.0, 3.0, -0.5, 1.0, 0.0, false);
+        let early = compute_exit_quote(&spec, &bbo, &bbo, Side::Sell, 0.0, 3.0, -0.5, 0.0, 0.0);
+        let late = compute_exit_quote(&spec, &bbo, &bbo, Side::Sell, 0.0, 3.0, -0.5, 1.0, 0.0);
         assert!(early.price > late.price);
     }
 
@@ -602,20 +600,125 @@ mod tests {
         };
         // Reproduce AMZN +12.62bp opening-bell entry slippage:
         // At t=0.0, anchor is capped at +4bp (not stuck +12.6bp above ask)
-        let q0 = compute_exit_quote(&spec, &p_bbo, &h_bbo, Side::Sell, 12.62, 1.2, -0.3, 0.0, 0.0, false);
+        let q0 = compute_exit_quote(&spec, &p_bbo, &h_bbo, Side::Sell, 12.62, 1.2, -0.3, 0.0, 0.0);
         assert!(q0.price < 258.90, "t=0 quote should be capped near +5.2bp, got {}", q0.price);
         // At t=1.0, sunk entry anchor decays to 0 -> joins Primary best ask (258.70)!
-        let q1 = compute_exit_quote(&spec, &p_bbo, &h_bbo, Side::Sell, 12.62, 1.2, -0.3, 1.0, 0.0, false);
+        let q1 = compute_exit_quote(&spec, &p_bbo, &h_bbo, Side::Sell, 12.62, 1.2, -0.3, 1.0, 0.0);
         assert!((q1.price - 258.70).abs() < 1e-6, "t=1 quote must join ask 258.70, got {}", q1.price);
 
         // Even under persistent adverse cross-venue basis (Primary ask 5bp below Hedge mid),
         // elapsed_frac >= 1.5 joins Primary ask directly so PostOnly can fill cleanly.
         let low_p_bbo = MarketBbo { bid: 258.54, ask: 258.56, ..p_bbo };
-        let q15 = compute_exit_quote(&spec, &low_p_bbo, &h_bbo, Side::Sell, 12.62, 1.2, -0.3, 1.5, 0.0, false);
+        let q15 = compute_exit_quote(&spec, &low_p_bbo, &h_bbo, Side::Sell, 12.62, 1.2, -0.3, 1.5, 0.0);
         assert!((q15.price - 258.56).abs() < 1e-6, "t=1.5 quote must join ask 258.56, got {}", q15.price);
 
         // Symmetric check for Buy exit after -12.62bp adverse Short Primary entry
-        let qb1 = compute_exit_quote(&spec, &p_bbo, &h_bbo, Side::Buy, -12.62, 1.2, -0.3, 1.0, 0.0, false);
+        let qb1 = compute_exit_quote(&spec, &p_bbo, &h_bbo, Side::Buy, -12.62, 1.2, -0.3, 1.0, 0.0);
         assert!((qb1.price - 258.68).abs() < 1e-6, "t=1 Buy exit must join bid 258.68, got {}", qb1.price);
+    }
+
+    #[test]
+    fn entry_quote_strips_persistent_cross_venue_basis() {
+        let spec = InstrumentSpec {
+            venue: VenueId::Bulk,
+            symbol: "ETH".into(),
+            venue_symbol: "ETH-USD".into(),
+            market_id: 1,
+            tick_size: 0.1,
+            qty_step: 0.001,
+            price_decimals: 1,
+            size_decimals: 3,
+            min_qty: 0.001,
+            min_notional: 5.0,
+            max_leverage: 20.0,
+            maker_fee_bps: 0.0,
+            taker_fee_bps: 3.0,
+        };
+        // Persistent -10bp offset: Bulk @ 2997.0 vs Lighter @ 3000.0
+        let p_eq = MarketBbo {
+            bid: 2996.9,
+            ask: 2997.1,
+            bid_size: 5.0,
+            ask_size: 5.0,
+            mark: 2997.0,
+            funding_rate_hourly: 0.0,
+            ts_ms: 1000,
+        };
+        let h_bbo = MarketBbo {
+            bid: 2999.9,
+            ask: 3000.1,
+            bid_size: 5.0,
+            ask_size: 5.0,
+            mark: 3000.0,
+            funding_rate_hourly: 0.0,
+            ts_ms: 1000,
+        };
+
+        // 1) Sell entry at equilibrium: stripped basis sees ~0bp adverse and quotes right at ask + 0.4bp
+        let q_sell = compute_entry_quote(&spec, &p_eq, &h_bbo, Side::Sell, 0.4, 2.0, 0.0, -10.0);
+        assert!(q_sell.allowed);
+        assert!(q_sell.reason.starts_with("ok_basis_"), "expected ok_basis, got {}", q_sell.reason);
+        assert!((q_sell.price - 2997.2).abs() < 0.15, "sell should quote near 2997.2, got {}", q_sell.price);
+
+        // 2) Buy entry when Bulk transiently spikes +5bp above its -10bp equilibrium (still -5bp raw!):
+        //    Without stripping, raw -5bp looked "favorable"; WITH stripping (+5bp > 2bp), quote is pulled back!
+        let p_rich = MarketBbo { bid: 2998.4, ask: 2998.6, mark: 2998.5, ..p_eq };
+        let q_buy_rich = compute_entry_quote(&spec, &p_rich, &h_bbo, Side::Buy, 0.4, 2.0, 0.0, -10.0);
+        assert!(q_buy_rich.allowed);
+        assert!(q_buy_rich.reason.starts_with("basis_capped_"), "expected basis_capped, got {}", q_buy_rich.reason);
+        assert!(q_buy_rich.price <= 2997.5 + 1e-6, "buy must pull back toward stripped cap ~2997.5, got {}", q_buy_rich.price);
+    }
+
+    #[test]
+    fn exit_quote_strips_persistent_basis_on_both_sides() {
+        let spec = InstrumentSpec {
+            venue: VenueId::Bulk,
+            symbol: "ETH".into(),
+            venue_symbol: "ETH-USD".into(),
+            market_id: 1,
+            tick_size: 0.1,
+            qty_step: 0.001,
+            price_decimals: 1,
+            size_decimals: 3,
+            min_qty: 0.001,
+            min_notional: 5.0,
+            max_leverage: 20.0,
+            maker_fee_bps: 0.0,
+            taker_fee_bps: 3.0,
+        };
+        // Persistent -10bp offset: Bulk @ 2997.0 vs Lighter @ 3000.0
+        let p_bbo = MarketBbo {
+            bid: 2996.9,
+            ask: 2997.1,
+            bid_size: 5.0,
+            ask_size: 5.0,
+            mark: 2997.0,
+            funding_rate_hourly: 0.0,
+            ts_ms: 1000,
+        };
+        let h_bbo = MarketBbo {
+            bid: 2999.9,
+            ask: 3000.1,
+            bid_size: 5.0,
+            ask_size: 5.0,
+            mark: 3000.0,
+            funding_rate_hourly: 0.0,
+            ts_ms: 1000,
+        };
+
+        // Entered at normal -10bp equilibrium:
+        // Sell exit at t=0 should target ~2997.0 * (1 + 1.5bp) = 2997.45 (NOT stuck near 2999.25!)
+        let q_sell_0 = compute_exit_quote(&spec, &p_bbo, &h_bbo, Side::Sell, -10.0, 1.5, 0.0, 0.0, -10.0);
+        assert!(q_sell_0.price >= 2997.4 && q_sell_0.price <= 2997.6, "sell t=0 got {}", q_sell_0.price);
+        // Sell exit at t=1.0 with exit_end_edge_bps=0.0 joins primary ask 2997.1 cleanly
+        let q_sell_1 = compute_exit_quote(&spec, &p_bbo, &h_bbo, Side::Sell, -10.0, 1.5, 0.0, 1.0, -10.0);
+        assert!((q_sell_1.price - 2997.1).abs() < 1e-6, "sell t=1 got {}", q_sell_1.price);
+
+        // Buy exit at t=0 should target ~2997.0 * (1 - 1.5bp) = 2996.55 (harvesting +1.5bp edge instead of slamming bid!)
+        let q_buy_0 = compute_exit_quote(&spec, &p_bbo, &h_bbo, Side::Buy, -10.0, 1.5, 0.0, 0.0, -10.0);
+        assert!(q_buy_0.price >= 2996.4 && q_buy_0.price <= 2996.6, "buy t=0 got {}", q_buy_0.price);
+        // Buy exit at t=1.0 joins primary bid 2996.9 cleanly
+        let q_buy_1 = compute_exit_quote(&spec, &p_bbo, &h_bbo, Side::Buy, -10.0, 1.5, 0.0, 1.0, -10.0);
+        assert!((q_buy_1.price - 2996.9).abs() < 1e-6, "buy t=1 got {}", q_buy_1.price);
     }
 }

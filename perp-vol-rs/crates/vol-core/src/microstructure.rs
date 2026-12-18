@@ -36,6 +36,11 @@ impl DualEwmaBasis {
         if self.samples == 0 || self.last_ts_ms <= 0 {
             self.fast_bps = clamped;
             self.slow_bps = clamped;
+        } else if self.samples < 10 {
+            // Running mean during warmup so a single noisy initial WS snapshot cannot poison slow_bps.
+            let n = (self.samples + 1) as f64;
+            self.fast_bps += (clamped - self.fast_bps) / n;
+            self.slow_bps += (clamped - self.slow_bps) / n;
         } else {
             let dt = ((ts_ms - self.last_ts_ms).max(1) as f64) / 1000.0;
             let a_fast = 1.0 - (-dt * std::f64::consts::LN_2 / self.fast_halflife_sec).exp();
@@ -47,6 +52,16 @@ impl DualEwmaBasis {
         self.last_ts_ms = ts_ms;
         self.samples += 1;
         self.fast_bps
+    }
+
+    /// Persistent cross-venue equilibrium basis `(primary_mid / hedge_mid - 1) * 1e4` in bps.
+    /// Returns `Some(eq_bps)` once at least 5 ticks are observed and fresh (`<= 120s`),
+    /// blending 70% slow EWMA + 30% fast EWMA clamped to `[-40, +40] bp`.
+    pub fn persistent_basis_bps(&self, now_ms: i64) -> Option<f64> {
+        if self.samples < 5 || self.last_ts_ms <= 0 || now_ms - self.last_ts_ms > 120_000 {
+            return None;
+        }
+        Some((0.7 * self.slow_bps + 0.3 * self.fast_bps).clamp(-40.0, 40.0))
     }
 
     /// Instantaneous deviation from slow equilibrium basis (positive = primary rich vs hedge).
@@ -302,6 +317,8 @@ pub struct SymbolScore {
     pub primary_spread_bps: f64,
     pub hedge_spread_bps: f64,
     pub basis_bps: f64,
+    #[serde(default)]
+    pub eq_basis_bps: f64,
     pub short_vol_bps: f64,
     pub markout_ewma_bps: f64,
     /// Net hourly funding carry advantage (bps/hr) in the optimal direction
@@ -313,6 +330,8 @@ pub struct SymbolScore {
 }
 
 /// Score a candidate symbol for low-wear volume farming across (primary_venue, hedge_venue).
+/// `pair_eq_basis_bps` is the persistent equilibrium `(primary_mid / hedge_mid - 1) * 1e4`
+/// (from `DualEwmaBasis`, or USDG/USDC FX fallback before EWMA warms up).
 #[allow(clippy::too_many_arguments)]
 pub fn score_symbol(
     symbol: &str,
@@ -320,11 +339,12 @@ pub fn score_symbol(
     hedge_venue: VenueId,
     primary_bbo: Option<&MarketBbo>,
     hedge_bbo: Option<&MarketBbo>,
-    usdg_fx_bps: f64,
+    pair_eq_basis_bps: f64,
     short_vol_bps: f64,
     markout_ewma_bps: f64,
     conflict_reason: Option<String>,
 ) -> SymbolScore {
+    let eq_basis_bps = pair_eq_basis_bps.clamp(-40.0, 40.0);
     let (Some(pb), Some(hb)) = (primary_bbo.filter(|b| b.is_valid()), hedge_bbo.filter(|b| b.is_valid())) else {
         return SymbolScore {
             symbol: symbol.to_string(),
@@ -333,6 +353,7 @@ pub fn score_symbol(
             primary_spread_bps: 999.0,
             hedge_spread_bps: 999.0,
             basis_bps: 0.0,
+            eq_basis_bps,
             short_vol_bps,
             markout_ewma_bps,
             best_funding_carry_bps_hr: 0.0,
@@ -345,14 +366,8 @@ pub fn score_symbol(
 
     let p_spread = pb.spread_bps();
     let h_spread = hb.spread_bps();
-    let fx_mult = if hedge_venue.is_usdg_collateral() && !primary_venue.is_usdg_collateral() {
-        1.0 + usdg_fx_bps / 10_000.0
-    } else if primary_venue.is_usdg_collateral() && !hedge_venue.is_usdg_collateral() {
-        1.0 / (1.0 + usdg_fx_bps / 10_000.0)
-    } else {
-        1.0
-    };
-    let adj_h_mid = hb.mid() * fx_mult;
+    let basis_mult = 1.0 + eq_basis_bps / 10_000.0;
+    let adj_h_mid = hb.mid() * basis_mult;
     let basis_bps = ((pb.mid() / adj_h_mid) - 1.0) * 10_000.0;
 
     // Funding carry if Primary=Long & Hedge=Short: shorts receive hedge_funding, longs pay primary_funding
@@ -386,6 +401,7 @@ pub fn score_symbol(
         primary_spread_bps: p_spread,
         hedge_spread_bps: h_spread,
         basis_bps,
+        eq_basis_bps,
         short_vol_bps,
         markout_ewma_bps,
         best_funding_carry_bps_hr,
@@ -448,5 +464,62 @@ mod tests {
         assert!(s1.score > s2.score);
         let s3 = score_symbol("BTC", VenueId::Bulk, VenueId::Arcus, Some(&tight), Some(&tight), 0.0, 0.5, 0.0, Some("foreign_grid".into()));
         assert!(!s3.eligible);
+    }
+
+    #[test]
+    fn dual_ewma_persistent_basis_warms_up_and_strips_steady_offset() {
+        let mut ewma = DualEwmaBasis::new(60.0, 600.0);
+        // Noisy initial tick (-13bp) followed by steady -10bp persistent offset
+        ewma.update(2996.1, 3000.0, 1_000);
+        for i in 1..4 {
+            ewma.update(2997.0, 3000.0, 1_000 + i * 500);
+        }
+        // Fewer than 5 samples -> not yet warm
+        assert!(ewma.persistent_basis_bps(3_000).is_none());
+
+        // 5th..10th ticks at steady -10bp: running-mean warmup washes out the noisy 1st tick
+        for i in 4..10 {
+            ewma.update(2997.0, 3000.0, 1_000 + i * 500);
+        }
+        let eq = ewma.persistent_basis_bps(6_000).expect("should be warm");
+        assert!((eq - (-10.3)).abs() < 0.1, "expected ~-10.3bp after warmup, got {eq}");
+
+        // Stale > 120s returns None
+        assert!(ewma.persistent_basis_bps(130_000).is_none());
+
+        // Extreme offset clamps to [-40, +40]
+        let mut extreme = DualEwmaBasis::new(60.0, 600.0);
+        for i in 0..6 {
+            extreme.update(2980.0, 3000.0, 1_000 + i * 500); // -66.7bp
+        }
+        assert_eq!(extreme.persistent_basis_bps(4_000), Some(-40.0));
+    }
+
+    #[test]
+    fn symbol_scorer_strips_persistent_basis_offset() {
+        let primary = MarketBbo {
+            bid: 2996.9,
+            ask: 2997.1,
+            bid_size: 10.0,
+            ask_size: 10.0,
+            mark: 2997.0,
+            funding_rate_hourly: 0.0,
+            ts_ms: 1000,
+        };
+        let hedge = MarketBbo {
+            bid: 2999.9,
+            ask: 3000.1,
+            bid_size: 10.0,
+            ask_size: 10.0,
+            mark: 3000.0,
+            funding_rate_hourly: 0.0,
+            ts_ms: 1000,
+        };
+        let unstripped = score_symbol("ETH", VenueId::Bulk, VenueId::Lighter, Some(&primary), Some(&hedge), 0.0, 0.5, 0.0, None);
+        let stripped = score_symbol("ETH", VenueId::Bulk, VenueId::Lighter, Some(&primary), Some(&hedge), -10.0, 0.5, 0.0, None);
+        assert!((unstripped.basis_bps - (-10.0)).abs() < 0.05);
+        assert!(stripped.basis_bps.abs() < 0.05, "stripped basis should be ~0bp, got {}", stripped.basis_bps);
+        assert_eq!(stripped.eq_basis_bps, -10.0);
+        assert!(stripped.score > unstripped.score + 5.0);
     }
 }

@@ -1043,11 +1043,17 @@ impl VolEngine {
                 if wall_now - ts_ms > 5_000 {
                     return;
                 }
-                // Check toxic threshold across tasks watching this symbol
+                // Check toxic threshold across tasks watching this symbol (or holding an active cycle on it)
                 let min_jump = self
                     .tasks
                     .values()
-                    .filter(|t| t.stored.config.symbols.contains(&symbol))
+                    .filter(|t| {
+                        t.stored.config.canonical_symbols().iter().any(|s| s == &symbol)
+                            || t.active_cycle
+                                .as_ref()
+                                .map(|ac| ac.cycle.symbol == symbol)
+                                .unwrap_or(false)
+                    })
                     .map(|t| t.stored.config.toxic_jump_bps)
                     .fold(1.8_f64, f64::min);
                 self.toxic.on_leader_tick(&symbol, mid, ts_ms, min_jump);
@@ -1152,31 +1158,80 @@ impl VolEngine {
             }
         }
 
-        // Update basis EWMA for any active task pair touching this venue & symbol
-        let pairs: Vec<(VenueId, VenueId)> = self
-            .tasks
-            .values()
-            .filter(|t| {
-                (t.stored.config.primary_venue == updated_venue
-                    || t.stored.config.hedge_venue == updated_venue)
-                    && t.stored.config.symbols.contains(&symbol.to_string())
-            })
-            .map(|t| (t.stored.config.primary_venue, t.stored.config.hedge_venue))
-            .collect();
+        // Update basis EWMA for any active task pair touching this venue & symbol (deduped)
+        let mut pairs: Vec<(VenueId, VenueId)> = Vec::new();
+        for t in self.tasks.values() {
+            let cfg = &t.stored.config;
+            let touches_venue = cfg.primary_venue == updated_venue || cfg.hedge_venue == updated_venue;
+            if !touches_venue {
+                continue;
+            }
+            let touches_symbol = cfg.canonical_symbols().iter().any(|s| s == symbol)
+                || t.active_cycle
+                    .as_ref()
+                    .map(|ac| ac.cycle.symbol == symbol)
+                    .unwrap_or(false);
+            if touches_symbol {
+                let pair = (cfg.primary_venue, cfg.hedge_venue);
+                if !pairs.contains(&pair) {
+                    pairs.push(pair);
+                }
+            }
+        }
         for (pv, hv) in pairs {
             if let (Some(pb), Some(hb)) = (
                 bbos.get(&(pv, symbol.to_string())),
                 bbos.get(&(hv, symbol.to_string())),
             ) {
-                if pb.is_valid() && hb.is_valid() {
+                if pb.is_valid()
+                    && hb.is_valid()
+                    && (ts_ms - pb.ts_ms) <= 60_000
+                    && (ts_ms - hb.ts_ms) <= 60_000
+                {
                     let entry = self
                         .basis_map
                         .entry((pv, hv, symbol.to_string()))
-                        .or_insert_with(|| DualEwmaBasis::new(120.0, 1800.0));
+                        .or_insert_with(|| DualEwmaBasis::new(60.0, 600.0));
                     entry.update(pb.mid(), hb.mid(), ts_ms);
                 }
             }
         }
+    }
+
+    /// Persistent cross-venue equilibrium basis `(primary_mid / hedge_mid - 1) * 1e4` in bps.
+    /// Uses per-pair `DualEwmaBasis` once warm (captures both persistent structural basis and
+    /// USDG/USDT FX without double-counting), falling back to cross-sectional USDG/USDC FX.
+    fn effective_pair_basis_bps_from(
+        basis_map: &HashMap<(VenueId, VenueId, String), DualEwmaBasis>,
+        usdg_fx: &UsdgFxTracker,
+        pv: VenueId,
+        hv: VenueId,
+        symbol: &str,
+        now: i64,
+    ) -> f64 {
+        if let Some(tracker) = basis_map.get(&(pv, hv, symbol.to_string())) {
+            if let Some(eq) = tracker.persistent_basis_bps(now) {
+                return eq;
+            }
+        }
+        let fx = usdg_fx.stable_fx_bps(now);
+        if hv.is_usdg_collateral() && !pv.is_usdg_collateral() {
+            fx
+        } else if pv.is_usdg_collateral() && !hv.is_usdg_collateral() {
+            -fx
+        } else {
+            0.0
+        }
+    }
+
+    fn effective_pair_basis_bps(
+        &self,
+        pv: VenueId,
+        hv: VenueId,
+        symbol: &str,
+        now: i64,
+    ) -> f64 {
+        Self::effective_pair_basis_bps_from(&self.basis_map, &self.usdg_fx, pv, hv, symbol, now)
     }
 
     async fn check_leader_defense(&mut self, task_id: &str, symbol: &str, leader_mid: f64, now: i64) {
@@ -1847,7 +1902,6 @@ impl VolEngine {
         }
 
         // Score candidate symbols and pick the best conflict-free eligible symbol
-        let fx_bps = self.usdg_fx.stable_fx_bps(now);
         let mut best: Option<SymbolScore> = None;
         for sym in cfg.canonical_symbols() {
             let conflict = self
@@ -1857,13 +1911,15 @@ impl VolEngine {
             let hb = self.bbos.read().get(&(cfg.hedge_venue, sym.clone())).copied();
             let vol = self.toxic.short_vol_bps(&sym);
             let mk = self.markout.ewma_bps(cfg.primary_venue, &sym, now);
+            let eq_basis_bps =
+                self.effective_pair_basis_bps(cfg.primary_venue, cfg.hedge_venue, &sym, now);
             let sc = score_symbol(
                 &sym,
                 cfg.primary_venue,
                 cfg.hedge_venue,
                 pb.as_ref(),
                 hb.as_ref(),
-                fx_bps,
+                eq_basis_bps,
                 vol,
                 mk,
                 conflict,
@@ -1934,6 +1990,8 @@ impl VolEngine {
             return;
         }
 
+        let eq_basis_bps =
+            self.effective_pair_basis_bps(cfg.primary_venue, cfg.hedge_venue, &chosen.symbol, now);
         let q_dec = compute_entry_quote(
             &p_spec,
             &p_bbo,
@@ -1942,8 +2000,7 @@ impl VolEngine {
             cfg.entry_offset_bps,
             cfg.max_entry_adverse_basis_bps,
             wear_widen,
-            fx_bps,
-            cfg.hedge_venue.is_usdg_collateral(),
+            eq_basis_bps,
         );
         if !q_dec.allowed {
             self.set_task_note(task_id, format!("basis_gate_{}: {}", chosen.symbol, q_dec.reason));
@@ -2916,6 +2973,14 @@ impl VolEngine {
                     }
                 };
 
+                let eq_basis_bps = Self::effective_pair_basis_bps_from(
+                    &self.basis_map,
+                    &self.usdg_fx,
+                    cfg.primary_venue,
+                    cfg.hedge_venue,
+                    &ac.cycle.symbol,
+                    now,
+                );
                 let q_dec = compute_exit_quote(
                     &p_spec,
                     &p_bbo,
@@ -2925,8 +2990,7 @@ impl VolEngine {
                     cfg.exit_start_edge_bps,
                     cfg.exit_end_edge_bps,
                     elapsed_frac,
-                    self.usdg_fx.stable_fx_bps(now),
-                    cfg.hedge_venue.is_usdg_collateral(),
+                    eq_basis_bps,
                 );
                 if !q_dec.allowed {
                     ExitAction::None
@@ -3517,13 +3581,15 @@ impl VolEngine {
                     .check_pair_conflict(&cfg.id, cfg.primary_venue, cfg.hedge_venue, &sym);
                 let pb = bbos.get(&(cfg.primary_venue, sym.clone()));
                 let hb = bbos.get(&(cfg.hedge_venue, sym.clone()));
+                let eq_basis_bps =
+                    self.effective_pair_basis_bps(cfg.primary_venue, cfg.hedge_venue, &sym, now);
                 symbol_scores.push(score_symbol(
                     &sym,
                     cfg.primary_venue,
                     cfg.hedge_venue,
                     pb,
                     hb,
-                    fx_bps,
+                    eq_basis_bps,
                     self.toxic.short_vol_bps(&sym),
                     self.markout.ewma_bps(cfg.primary_venue, &sym, now),
                     conflict,
