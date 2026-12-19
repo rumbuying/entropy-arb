@@ -309,6 +309,53 @@ impl MarkoutTracker {
     }
 }
 
+/// Tracks consecutive unfilled `stale_age` timeouts per `(primary_venue, symbol)` so
+/// quiet/dead books are temporarily demoted in `score_symbol` instead of hogging the #1
+/// slot with `short_vol = 0` and spinning forever without fills.
+#[derive(Debug, Default, Clone)]
+pub struct StaleQuoteTracker {
+    /// (venue, symbol) -> (consecutive_stale_count, last_stale_ts_ms)
+    counts: HashMap<(VenueId, String), (u32, i64)>,
+}
+
+impl StaleQuoteTracker {
+    const PTS_PER_STALE: f64 = 4.0;
+    const MAX_PENALTY_PTS: f64 = 24.0;
+    const DECAY_WINDOW_MS: i64 = 600_000;
+    const RESET_IDLE_MS: i64 = 900_000;
+
+    pub fn record_stale(&mut self, venue: VenueId, symbol: &str, now_ms: i64) -> u32 {
+        let key = (venue, symbol.to_string());
+        let entry = self.counts.entry(key).or_insert((0, 0));
+        if entry.1 > 0 && now_ms - entry.1 > Self::RESET_IDLE_MS {
+            entry.0 = 0;
+        }
+        entry.0 = entry.0.saturating_add(1).min(12);
+        entry.1 = now_ms;
+        entry.0
+    }
+
+    pub fn record_fill(&mut self, venue: VenueId, symbol: &str) {
+        self.counts.remove(&(venue, symbol.to_string()));
+    }
+
+    pub fn penalty_points(&self, venue: VenueId, symbol: &str, now_ms: i64) -> f64 {
+        let Some(&(count, last_ts)) = self.counts.get(&(venue, symbol.to_string())) else {
+            return 0.0;
+        };
+        if count == 0 || last_ts <= 0 {
+            return 0.0;
+        }
+        let age_ms = (now_ms - last_ts).max(0);
+        if age_ms >= Self::DECAY_WINDOW_MS {
+            return 0.0;
+        }
+        let base = (count as f64 * Self::PTS_PER_STALE).min(Self::MAX_PENALTY_PTS);
+        let decay = 1.0 - (age_ms as f64 / Self::DECAY_WINDOW_MS as f64);
+        base * decay
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SymbolScore {
     pub symbol: String,
@@ -319,6 +366,8 @@ pub struct SymbolScore {
     pub basis_bps: f64,
     #[serde(default)]
     pub eq_basis_bps: f64,
+    #[serde(default)]
+    pub stale_penalty_pts: f64,
     pub short_vol_bps: f64,
     pub markout_ewma_bps: f64,
     /// Net hourly funding carry advantage (bps/hr) in the optimal direction
@@ -332,6 +381,7 @@ pub struct SymbolScore {
 /// Score a candidate symbol for low-wear volume farming across (primary_venue, hedge_venue).
 /// `pair_eq_basis_bps` is the persistent equilibrium `(primary_mid / hedge_mid - 1) * 1e4`
 /// (from `DualEwmaBasis`, or USDG/USDC FX fallback before EWMA warms up).
+/// `stale_penalty_pts` is a decaying rotation penalty applied after consecutive unfilled `stale_age` timeouts.
 #[allow(clippy::too_many_arguments)]
 pub fn score_symbol(
     symbol: &str,
@@ -342,9 +392,11 @@ pub fn score_symbol(
     pair_eq_basis_bps: f64,
     short_vol_bps: f64,
     markout_ewma_bps: f64,
+    stale_penalty_pts: f64,
     conflict_reason: Option<String>,
 ) -> SymbolScore {
     let eq_basis_bps = pair_eq_basis_bps.clamp(-40.0, 40.0);
+    let stale_penalty = stale_penalty_pts.clamp(0.0, 30.0);
     let (Some(pb), Some(hb)) = (primary_bbo.filter(|b| b.is_valid()), hedge_bbo.filter(|b| b.is_valid())) else {
         return SymbolScore {
             symbol: symbol.to_string(),
@@ -354,6 +406,7 @@ pub fn score_symbol(
             hedge_spread_bps: 999.0,
             basis_bps: 0.0,
             eq_basis_bps,
+            stale_penalty_pts: stale_penalty,
             short_vol_bps,
             markout_ewma_bps,
             best_funding_carry_bps_hr: 0.0,
@@ -389,6 +442,7 @@ pub fn score_symbol(
             - 0.6 * basis_bps.abs()
             - 0.8 * short_vol_bps
             - 3.0 * neg_markout_penalty
+            - stale_penalty
             + 1.5 * best_funding_carry_bps_hr.min(2.0)
     } else {
         -1000.0
@@ -402,6 +456,7 @@ pub fn score_symbol(
         hedge_spread_bps: h_spread,
         basis_bps,
         eq_basis_bps,
+        stale_penalty_pts: stale_penalty,
         short_vol_bps,
         markout_ewma_bps,
         best_funding_carry_bps_hr,
@@ -459,10 +514,10 @@ mod tests {
             funding_rate_hourly: 0.00001,
             ts_ms: 1000,
         };
-        let s1 = score_symbol("ETH", VenueId::Bulk, VenueId::Arcus, Some(&tight), Some(&tight), 0.0, 0.5, 0.0, None);
-        let s2 = score_symbol("XRP", VenueId::Bulk, VenueId::Arcus, Some(&wide), Some(&wide), 0.0, 0.5, 0.0, None);
+        let s1 = score_symbol("ETH", VenueId::Bulk, VenueId::Arcus, Some(&tight), Some(&tight), 0.0, 0.5, 0.0, 0.0, None);
+        let s2 = score_symbol("XRP", VenueId::Bulk, VenueId::Arcus, Some(&wide), Some(&wide), 0.0, 0.5, 0.0, 0.0, None);
         assert!(s1.score > s2.score);
-        let s3 = score_symbol("BTC", VenueId::Bulk, VenueId::Arcus, Some(&tight), Some(&tight), 0.0, 0.5, 0.0, Some("foreign_grid".into()));
+        let s3 = score_symbol("BTC", VenueId::Bulk, VenueId::Arcus, Some(&tight), Some(&tight), 0.0, 0.5, 0.0, 0.0, Some("foreign_grid".into()));
         assert!(!s3.eligible);
     }
 
@@ -515,11 +570,60 @@ mod tests {
             funding_rate_hourly: 0.0,
             ts_ms: 1000,
         };
-        let unstripped = score_symbol("ETH", VenueId::Bulk, VenueId::Lighter, Some(&primary), Some(&hedge), 0.0, 0.5, 0.0, None);
-        let stripped = score_symbol("ETH", VenueId::Bulk, VenueId::Lighter, Some(&primary), Some(&hedge), -10.0, 0.5, 0.0, None);
+        let unstripped = score_symbol("ETH", VenueId::Bulk, VenueId::Lighter, Some(&primary), Some(&hedge), 0.0, 0.5, 0.0, 0.0, None);
+        let stripped = score_symbol("ETH", VenueId::Bulk, VenueId::Lighter, Some(&primary), Some(&hedge), -10.0, 0.5, 0.0, 0.0, None);
         assert!((unstripped.basis_bps - (-10.0)).abs() < 0.05);
         assert!(stripped.basis_bps.abs() < 0.05, "stripped basis should be ~0bp, got {}", stripped.basis_bps);
         assert_eq!(stripped.eq_basis_bps, -10.0);
         assert!(stripped.score > unstripped.score + 5.0);
+    }
+
+    #[test]
+    fn stale_quote_tracker_escalates_decays_and_resets_on_fill() {
+        let mut tr = StaleQuoteTracker::default();
+        assert_eq!(tr.penalty_points(VenueId::PopDex, "XAU", 1_000), 0.0);
+
+        // 1st timeout -> 4.0 pts immediately, 2.0 pts after 5 min, 0.0 pts after 10 min
+        assert_eq!(tr.record_stale(VenueId::PopDex, "XAU", 10_000), 1);
+        assert!((tr.penalty_points(VenueId::PopDex, "XAU", 10_000) - 4.0).abs() < 1e-6);
+        assert!((tr.penalty_points(VenueId::PopDex, "XAU", 310_000) - 2.0).abs() < 1e-6);
+        assert_eq!(tr.penalty_points(VenueId::PopDex, "XAU", 610_000), 0.0);
+
+        // Consecutive timeouts within 15 min escalate up to 24 pts
+        assert_eq!(tr.record_stale(VenueId::PopDex, "XAU", 200_000), 2);
+        assert!((tr.penalty_points(VenueId::PopDex, "XAU", 200_000) - 8.0).abs() < 1e-6);
+
+        // Any actual fill clears penalty immediately
+        tr.record_fill(VenueId::PopDex, "XAU");
+        assert_eq!(tr.penalty_points(VenueId::PopDex, "XAU", 200_000), 0.0);
+    }
+
+    #[test]
+    fn symbol_scorer_demotes_stale_dead_book_below_active_symbol() {
+        let dead = MarketBbo {
+            bid: 3664.0,
+            ask: 3664.4,
+            bid_size: 1.0,
+            ask_size: 1.0,
+            mark: 3664.2,
+            funding_rate_hourly: 0.0,
+            ts_ms: 1000,
+        };
+        let active = MarketBbo {
+            bid: 66.00,
+            ask: 66.01,
+            bid_size: 10.0,
+            ask_size: 10.0,
+            mark: 66.005,
+            funding_rate_hourly: 0.0,
+            ts_ms: 1000,
+        };
+        let s_dead_fresh = score_symbol("XAU", VenueId::PopDex, VenueId::Lighter, Some(&dead), Some(&dead), 0.0, 0.0, 0.0, 0.0, None);
+        let s_active = score_symbol("HYPE", VenueId::PopDex, VenueId::Lighter, Some(&active), Some(&active), 0.0, 2.0, 0.0, 0.0, None);
+        assert!(s_dead_fresh.score > s_active.score);
+        // After 1 stale timeout (-4 pts), active symbol rotates ahead of dead book
+        let s_dead_penalized = score_symbol("XAU", VenueId::PopDex, VenueId::Lighter, Some(&dead), Some(&dead), 0.0, 0.0, 0.0, 4.0, None);
+        assert!(s_active.score > s_dead_penalized.score);
+        assert_eq!(s_dead_penalized.stale_penalty_pts, 4.0);
     }
 }

@@ -11,11 +11,11 @@ use tokio::time::MissedTickBehavior;
 use tracing::{error, info, warn};
 use vol_core::{
     choose_direction, compute_chase_maker_price, compute_entry_quote, compute_exit_quote,
-    compute_ioc_price, now_ms, pacer_allows_new_cycle, quantize_common_qty, score_symbol,
-    AccountSnapshot, AssetClass, AttributionSummary, CyclePhase, CycleRecord, DualEwmaBasis,
-    FillEvent, ForeignOccupancy, JitterRng, MarketBbo, MarkoutTracker, OrderPolicy, Side,
-    SymbolScore, TaskStatus, ToxicGuard, UsEquitySession, UsdgFxTracker, VenueId, VolMode,
-    VolTaskConfig,
+    compute_ioc_price, is_tradfi_metal_symbol, is_tradfi_metal_weekend_closed, now_ms,
+    pacer_allows_new_cycle, quantize_common_qty, score_symbol, AccountSnapshot, AssetClass,
+    AttributionSummary, CyclePhase, CycleRecord, DualEwmaBasis, FillEvent, ForeignOccupancy,
+    JitterRng, MarketBbo, MarkoutTracker, OrderPolicy, Side, StaleQuoteTracker, SymbolScore,
+    TaskStatus, ToxicGuard, UsEquitySession, UsdgFxTracker, VenueId, VolMode, VolTaskConfig,
 };
 use vol_store::{StoredTask, VolStore, WearSnapshot};
 use vol_venues::{
@@ -246,6 +246,7 @@ pub struct VolEngine {
     guard: SharedAccountGuard,
     toxic: ToxicGuard,
     markout: MarkoutTracker,
+    stale_quotes: StaleQuoteTracker,
     usdg_fx: UsdgFxTracker,
     basis_map: HashMap<(VenueId, VenueId, String), DualEwmaBasis>,
     accounts: HashMap<VenueId, AccountSnapshot>,
@@ -310,6 +311,7 @@ impl VolEngine {
             guard,
             toxic: ToxicGuard::new(250, 2500),
             markout: MarkoutTracker::default(),
+            stale_quotes: StaleQuoteTracker::default(),
             usdg_fx: UsdgFxTracker::default(),
             basis_map: HashMap::new(),
             accounts: HashMap::new(),
@@ -1234,6 +1236,27 @@ impl VolEngine {
         Self::effective_pair_basis_bps_from(&self.basis_map, &self.usdg_fx, pv, hv, symbol, now)
     }
 
+    fn candidate_conflict(
+        &self,
+        task_id: &str,
+        pv: VenueId,
+        hv: VenueId,
+        symbol: &str,
+    ) -> Option<String> {
+        self.guard
+            .check_pair_conflict(task_id, pv, hv, symbol)
+            .or_else(|| {
+                if !self.sim_mode
+                    && is_tradfi_metal_symbol(symbol)
+                    && is_tradfi_metal_weekend_closed()
+                {
+                    Some("tradfi_weekend_closed".into())
+                } else {
+                    None
+                }
+            })
+    }
+
     async fn check_leader_defense(&mut self, task_id: &str, symbol: &str, leader_mid: f64, now: i64) {
         let action = {
             let Some(tr) = self.tasks.get_mut(task_id) else {
@@ -1464,6 +1487,7 @@ impl VolEngine {
                 ac.cycle.primary_entry_qty += fill.qty;
                 ac.cycle.primary_entry_notional += notional;
                 ac.cycle.primary_fee_usd += fill.fee_usd;
+                self.stale_quotes.record_fill(fill.venue, &fill.symbol);
                 self.markout.record_fill(
                     ac.cycle.cycle_id.clone(),
                     fill.venue,
@@ -1904,13 +1928,15 @@ impl VolEngine {
         // Score candidate symbols and pick the best conflict-free eligible symbol
         let mut best: Option<SymbolScore> = None;
         for sym in cfg.canonical_symbols() {
-            let conflict = self
-                .guard
-                .check_pair_conflict(task_id, cfg.primary_venue, cfg.hedge_venue, &sym);
+            let conflict =
+                self.candidate_conflict(task_id, cfg.primary_venue, cfg.hedge_venue, &sym);
             let pb = self.bbos.read().get(&(cfg.primary_venue, sym.clone())).copied();
             let hb = self.bbos.read().get(&(cfg.hedge_venue, sym.clone())).copied();
             let vol = self.toxic.short_vol_bps(&sym);
             let mk = self.markout.ewma_bps(cfg.primary_venue, &sym, now);
+            let stale_pen = self
+                .stale_quotes
+                .penalty_points(cfg.primary_venue, &sym, now);
             let eq_basis_bps =
                 self.effective_pair_basis_bps(cfg.primary_venue, cfg.hedge_venue, &sym, now);
             let sc = score_symbol(
@@ -1922,6 +1948,7 @@ impl VolEngine {
                 eq_basis_bps,
                 vol,
                 mk,
+                stale_pen,
                 conflict,
             );
             if sc.eligible {
@@ -2269,9 +2296,13 @@ impl VolEngine {
     }
 
     fn finalize_unfilled_entry_cancel(&mut self, task_id: &str, now: i64, reason: &str) {
+        let mut stale_sym: Option<(VenueId, String)> = None;
         if let Some(tr) = self.tasks.get_mut(task_id) {
             if let Some(ref mut ac) = tr.active_cycle {
                 if ac.cycle.primary_entry_qty <= 1e-12 {
+                    if reason == "entry_requote_stale_age" {
+                        stale_sym = Some((ac.cycle.primary_venue, ac.cycle.symbol.clone()));
+                    }
                     ac.active_order = None;
                     ac.cycle.phase = CyclePhase::Settled;
                     ac.cycle.settled_ts_ms = Some(now);
@@ -2284,6 +2315,17 @@ impl VolEngine {
                     }
                 }
             }
+        }
+        if let Some((pv, sym)) = stale_sym {
+            let n = self.stale_quotes.record_stale(pv, &sym, now);
+            info!(
+                "[vol-engine] [{}] stale_age demotion {} on {} (streak={}, penalty={:.1}pts)",
+                task_id,
+                sym,
+                pv,
+                n,
+                self.stale_quotes.penalty_points(pv, &sym, now)
+            );
         }
     }
 
@@ -3576,13 +3618,15 @@ impl VolEngine {
                 if !seen_pairs.insert((cfg.primary_venue, cfg.hedge_venue, sym.clone())) {
                     continue;
                 }
-                let conflict = self
-                    .guard
-                    .check_pair_conflict(&cfg.id, cfg.primary_venue, cfg.hedge_venue, &sym);
+                let conflict =
+                    self.candidate_conflict(&cfg.id, cfg.primary_venue, cfg.hedge_venue, &sym);
                 let pb = bbos.get(&(cfg.primary_venue, sym.clone()));
                 let hb = bbos.get(&(cfg.hedge_venue, sym.clone()));
                 let eq_basis_bps =
                     self.effective_pair_basis_bps(cfg.primary_venue, cfg.hedge_venue, &sym, now);
+                let stale_pen = self
+                    .stale_quotes
+                    .penalty_points(cfg.primary_venue, &sym, now);
                 symbol_scores.push(score_symbol(
                     &sym,
                     cfg.primary_venue,
@@ -3592,6 +3636,7 @@ impl VolEngine {
                     eq_basis_bps,
                     self.toxic.short_vol_bps(&sym),
                     self.markout.ewma_bps(cfg.primary_venue, &sym, now),
+                    stale_pen,
                     conflict,
                 ));
             }

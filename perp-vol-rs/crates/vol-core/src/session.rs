@@ -65,6 +65,31 @@ impl UsEquitySession {
     }
 }
 
+/// TradFi precious-metal perps (`XAU`, `XAG`) whose underlying spot/COMEX markets close
+/// over the weekend (Fri 17:00 ET -> Sun 18:00 ET).
+pub fn is_tradfi_metal_symbol(symbol: &str) -> bool {
+    matches!(symbol.trim().to_ascii_uppercase().as_str(), "XAU" | "XAG")
+}
+
+/// Whether TradFi precious-metal spot/COMEX markets are in weekend closure at `utc`
+/// (Fri 16:45 ET through Sun 18:15 ET, America/New_York auto-DST, including 15-min
+/// liquidity ramp buffers on both ends).
+pub fn is_tradfi_metal_weekend_closed_at(utc: DateTime<Utc>) -> bool {
+    let offset_hours = if is_us_eastern_dst(utc) { -4 } else { -5 };
+    let et = utc + Duration::hours(offset_hours);
+    let mins = et.hour() * 60 + et.minute();
+    match et.weekday() {
+        Weekday::Sat => true,
+        Weekday::Fri => mins >= 16 * 60 + 45,
+        Weekday::Sun => mins < 18 * 60 + 15,
+        _ => false,
+    }
+}
+
+pub fn is_tradfi_metal_weekend_closed() -> bool {
+    is_tradfi_metal_weekend_closed_at(Utc::now())
+}
+
 /// Exact US Eastern Time DST rule (since 2007):
 /// Starts 2nd Sunday of March at 07:00 UTC (02:00 EST -> 03:00 EDT).
 /// Ends 1st Sunday of November at 06:00 UTC (02:00 EDT -> 01:00 EST).
@@ -119,5 +144,33 @@ mod tests {
         assert!(UsEquitySession::allows_new_entry_at(entry_ok_edt));
         assert_eq!(UsEquitySession::at(pre_edt), UsEquitySession::PreClose);
         assert!(!UsEquitySession::allows_new_entry_at(pre_edt));
+    }
+
+    #[test]
+    fn tradfi_metal_weekend_gate_matches_comex_hours() {
+        assert!(is_tradfi_metal_symbol("XAU"));
+        assert!(is_tradfi_metal_symbol("xag"));
+        assert!(!is_tradfi_metal_symbol("HYPE"));
+        assert!(!is_tradfi_metal_symbol("SOL"));
+
+        // 2026-12-18 Fri (EST = UTC-5): 21:40 UTC = 16:40 ET (open), 21:45 UTC = 16:45 ET (closed)
+        let fri_open = Utc.with_ymd_and_hms(2026, 12, 18, 21, 40, 0).unwrap();
+        let fri_closed = Utc.with_ymd_and_hms(2026, 12, 18, 21, 45, 0).unwrap();
+        // 2026-12-19 Sat (closed all day)
+        let sat = Utc.with_ymd_and_hms(2026, 12, 19, 16, 40, 0).unwrap();
+        // 2026-12-20 Sun (EST = UTC-5): 23:10 UTC = 18:10 ET (closed), 23:15 UTC = 18:15 ET (open)
+        let sun_closed = Utc.with_ymd_and_hms(2026, 12, 20, 23, 10, 0).unwrap();
+        let sun_open = Utc.with_ymd_and_hms(2026, 12, 20, 23, 15, 0).unwrap();
+        assert!(!is_tradfi_metal_weekend_closed_at(fri_open));
+        assert!(is_tradfi_metal_weekend_closed_at(fri_closed));
+        assert!(is_tradfi_metal_weekend_closed_at(sat));
+        assert!(is_tradfi_metal_weekend_closed_at(sun_closed));
+        assert!(!is_tradfi_metal_weekend_closed_at(sun_open));
+
+        // 2026-07-17 Fri (EDT = UTC-4): 20:45 UTC = 16:45 ET (closed)
+        let fri_edt_closed = Utc.with_ymd_and_hms(2026, 7, 17, 20, 45, 0).unwrap();
+        let sun_edt_open = Utc.with_ymd_and_hms(2026, 7, 19, 22, 15, 0).unwrap(); // 18:15 EDT
+        assert!(is_tradfi_metal_weekend_closed_at(fri_edt_closed));
+        assert!(!is_tradfi_metal_weekend_closed_at(sun_edt_open));
     }
 }
