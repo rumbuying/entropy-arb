@@ -469,7 +469,7 @@
 
       <div class="card">
         <div class="card-title">
-          <span>各交易所当日资金变化（7 资金池去重）</span>
+          <span>各交易所当日资金变化（8 资金池去重）</span>
           <span id="dVenuesMeta" class="card-meta">纯变动 = 账面变动 - 净出入金</span>
         </div>
         <div class="scroll" style="max-height:340px;">
@@ -630,7 +630,7 @@
   <section class="grid-2">
     <div class="card">
       <div class="card-title">
-        <span>全账户 7 大资金池实时分布（已去重）</span>
+        <span>全账户 8 大资金池实时分布（已去重）</span>
         <span id="snapMeta" class="card-meta">--</span>
       </div>
       <div class="scroll">
@@ -706,7 +706,8 @@
       <label>交易所 / 资金池</label>
       <select id="cfVenue">
         <option value="arcus">Arcus</option>
-        <option value="bulk">Bulk</option>
+        <option value="bulk-arb">Bulk-Arb (套利+刷量)</option>
+        <option value="bulk">Bulk-Grid (网格独立)</option>
         <option value="hl-arb">Hyperliquid (套利)</option>
         <option value="lighter-main">Lighter-Main</option>
         <option value="lighter-rh">Lighter-RH</option>

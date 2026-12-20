@@ -50,16 +50,20 @@ CATEGORY_LABELS = {
     "grid": "网格 (Grid)",
 }
 
-# Deduplicated 6+1 real capital pools
+# Deduplicated 8 real capital pools (Bulk split into independent Grid vs Arb+Vol wallets on 2026-12-20)
 VENUE_LABELS = {
     "arcus": "Arcus (套利+刷量)",
-    "bulk": "Bulk (网格+套利+刷量)",
+    "bulk": "Bulk-Grid (网格独立)",
+    "bulk-arb": "Bulk-Arb (套利+刷量)",
     "hl-arb": "Hyperliquid (套利统一)",
     "lighter-main": "Lighter-Main (套利+刷量)",
     "lighter-rh": "Lighter-RH (套利+刷量)",
     "hl-grid": "Hyperliquid (网格独立)",
     "popdex": "PopDEX (套利+刷量)",
 }
+
+# Exact epoch-us boundary when perp-arb-rs switched VenueId::Bulk from shared Grid Bulk wallet to dedicated Bulk-Arb wallet
+BULK_ARB_SPLIT_TS_US = 1797780711012399
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 CARRY_CLOSE_LOG_RE = re.compile(
@@ -362,35 +366,43 @@ class LedgerStore:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def _cash_flows_by_date(self) -> tuple[dict[tuple[str, str], float], dict[tuple[str, str], float]]:
-        """Return (net_deposits[(date, cat)], adjustments[(date, cat)]).
+    def _cash_flows_by_date(
+        self,
+    ) -> tuple[dict[tuple[str, str], float], dict[tuple[str, str], float], dict[tuple[str, str], float]]:
+        """Return (net_deposits[(date, cat)], adjustments[(date, cat)], venue_deposits[(date, venue)]).
         Any category deposit/withdrawal also rolls up into `portfolio` unless category == `portfolio`.
         Any category adjustment also rolls up into `portfolio` unless category == `portfolio`.
         """
         deps: dict[tuple[str, str], float] = defaultdict(float)
         adjs: dict[tuple[str, str], float] = defaultdict(float)
+        venue_deps: dict[tuple[str, str], float] = defaultdict(float)
         with self._lock:
             rows = self.conn.execute(
-                "SELECT date_cst, flow_type, category, amount_usd FROM cash_flows"
+                "SELECT date_cst, flow_type, category, venue, amount_usd FROM cash_flows"
             ).fetchall()
         for r in rows:
             d = r["date_cst"]
             ft = r["flow_type"]
             cat = r["category"]
+            vslug = str(r["venue"] or "").strip().lower()
             amt = float(r["amount_usd"])
             if ft == "deposit":
                 deps[(d, cat)] += amt
                 if cat != "portfolio":
                     deps[(d, "portfolio")] += amt
+                if vslug:
+                    venue_deps[(d, vslug)] += amt
             elif ft == "withdrawal":
                 deps[(d, cat)] -= amt
                 if cat != "portfolio":
                     deps[(d, "portfolio")] -= amt
+                if vslug:
+                    venue_deps[(d, vslug)] -= amt
             elif ft == "adjustment":
                 adjs[(d, cat)] += amt
                 if cat != "portfolio":
                     adjs[(d, "portfolio")] += amt
-        return deps, adjs
+        return deps, adjs, venue_deps
 
     # ==================== Live Sampling ====================
 
@@ -406,10 +418,10 @@ class LedgerStore:
         ts = now_ms()
         d_str = ts_ms_to_cst_date(ts)
 
-        # Deduplicated 6+1 real venue balances
+        # Deduplicated 8 real venue balances
         venues: dict[str, float] = {}
 
-        # 1. From vol-bot (has real raw equity for arcus, bulk, lighter-main, lighter-rh, popdex)
+        # 1. From vol-bot (has real raw equity for arcus, bulk-arb, lighter-main, lighter-rh, popdex)
         vol_venues_map = {}
         if vol:
             for v in vol.get("venues") or []:
@@ -417,7 +429,7 @@ class LedgerStore:
             if (vol_venues_map.get("arcus") or {}).get("equity_usd", 0) > 0:
                 venues["arcus"] = float(vol_venues_map["arcus"]["equity_usd"])
             if (vol_venues_map.get("bulk") or {}).get("equity_usd", 0) > 0:
-                venues["bulk"] = float(vol_venues_map["bulk"]["equity_usd"])
+                venues["bulk-arb"] = float(vol_venues_map["bulk"]["equity_usd"])
             if (vol_venues_map.get("lighter") or {}).get("equity_usd", 0) > 0:
                 venues["lighter-main"] = float(vol_venues_map["lighter"]["equity_usd"])
             if (vol_venues_map.get("lighter_rh") or {}).get("equity_usd", 0) > 0:
@@ -425,17 +437,17 @@ class LedgerStore:
             if (vol_venues_map.get("popdex") or {}).get("equity_usd", 0) > 0:
                 venues["popdex"] = float(vol_venues_map["popdex"]["equity_usd"])
 
-        # 2. From grid-bot (has bulk + independent hl-grid)
+        # 2. From grid-bot (independent Grid Bulk wallet -> `bulk` + independent `hl-grid`)
         if grid_st:
             for v in grid_st.get("venues") or []:
                 acc = v.get("account") or {}
                 eq = float(acc.get("equity_usd") or 0.0)
                 if v.get("venue") == "hyperliquid" and eq > 0:
                     venues["hl-grid"] = eq
-                elif v.get("venue") == "bulk" and eq > 0 and "bulk" not in venues:
+                elif v.get("venue") == "bulk" and eq > 0:
                     venues["bulk"] = eq
 
-        # 3. From arb-bot (has hl-arb / entropy-io + fallback for shared venues)
+        # 3. From arb-bot (has hl-arb / entropy-io + fallback for shared venues including raw bulk-arb)
         arb_isolated_eq = None
         arb_raw_eq = None
         arb_vol_off = None
@@ -451,6 +463,11 @@ class LedgerStore:
             hl_arb_eq = float((arb_v.get("entropy-io") or {}).get("current") or 0.0)
             if hl_arb_eq > 0:
                 venues["hl-arb"] = hl_arb_eq
+            if "bulk-arb" not in venues:
+                for pb in ((arb.get("carry") or {}).get("pool_balances") or []):
+                    if pb.get("venue") == "bulk" and float(pb.get("equity_usd") or 0.0) > 0:
+                        venues["bulk-arb"] = float(pb["equity_usd"])
+                        break
             for src_k, dst_k in (
                 ("arcus", "arcus"),
                 ("lighter-main", "lighter-main"),
@@ -596,6 +613,8 @@ class LedgerStore:
                             seen_ts.add(ts_us)
                             ts_m = ts_us // 1000
                             iso_v = collapse_arb_venues(r.get("venues") or {})
+                            if ts_us >= BULK_ARB_SPLIT_TS_US and "bulk" in iso_v:
+                                iso_v["bulk-arb"] = iso_v.pop("bulk")
                             tot = sum(iso_v.values())
                             # Filter transient REST 429 drops (< $50 on active pool) or partial <2 venues
                             if len(iso_v) < 2 or tot < 100.0:
@@ -1049,7 +1068,7 @@ class LedgerStore:
         arb_daily, arb_v_bounds = self._collect_arb_history()
         vol_daily = self._collect_vol_history()
         grid_daily, grid_v_bounds = self._collect_grid_history()
-        deps_map, adjs_map = self._cash_flows_by_date()
+        deps_map, adjs_map, venue_deps_map = self._cash_flows_by_date()
 
         # Also read our own deduplicated portfolio snapshots (6 pools)
         with self._lock:
@@ -1156,12 +1175,18 @@ class LedgerStore:
             p_last: dict[str, float] = {}
 
             if d in snap_by_day and first_snap_date and d > first_snap_date:
-                # Post-bootstrap days: rely purely on authoritative raw 6-pool snapshots
+                # Post-bootstrap days: rely purely on authoritative raw multi-pool snapshots
                 # (avoids isolated arb venue equity leaking into raw portfolio equity)
                 for _ts, vmap in snap_by_day[d]:
                     for vk, val in vmap.items():
                         if vk not in p_first:
-                            p_first[vk] = portfolio_prev_venues.get(vk, val)
+                            if vk in portfolio_prev_venues:
+                                p_first[vk] = portfolio_prev_venues[vk]
+                            elif abs(venue_deps_map.get((d, vk), 0.0)) > 1e-6:
+                                # Newly onboarded pool with explicit initial deposit: open at $0 so (close - 0 - deposit) = true PnL!
+                                p_first[vk] = 0.0
+                            else:
+                                p_first[vk] = val
                         p_last[vk] = val
             else:
                 # Historical days (pre-ledger) and bootstrap day: seed from arb & grid bounds
@@ -2059,7 +2084,8 @@ class LedgerStore:
         intraday_series = []
         if day_snaps:
             base_eq = p_row["open_equity_usd"] if p_row["open_equity_usd"] > 0 else float(day_snaps[0]["portfolio_equity_usd"])
-            # Parse venue maps & filter out transient single-venue API-dropout snapshots (e.g. 6/7 venues polled)
+            # Parse venue maps & filter out transient single-venue API-dropout dips
+            # (compare against immediate window neighbors so mid-day new-venue onboarding keeps all earlier snapshots!)
             parsed_snaps: list[tuple[int, float, dict[str, float]]] = []
             for s in day_snaps:
                 try:
@@ -2067,12 +2093,20 @@ class LedgerStore:
                 except Exception:
                     vj = {}
                 parsed_snaps.append((int(s["ts_ms"]), float(s["portfolio_equity_usd"]), vj))
-            max_vcnt = max((len(vj) for _, _, vj in parsed_snaps), default=0)
-            if max_vcnt >= 3:
-                snap_venues = [row for row in parsed_snaps if len(row[2]) >= max_vcnt]
-                if not snap_venues:
-                    snap_venues = parsed_snaps
-            else:
+            snap_venues: list[tuple[int, float, dict[str, float]]] = []
+            n_ps = len(parsed_snaps)
+            for idx, row in enumerate(parsed_snaps):
+                vcnt = len(row[2])
+                if n_ps >= 5 and 0 < idx < n_ps - 1:
+                    lo = max(0, idx - 3)
+                    hi = min(n_ps, idx + 4)
+                    neigh_max = max(len(parsed_snaps[j][2]) for j in range(lo, hi) if j != idx)
+                    prev_max = max(len(parsed_snaps[j][2]) for j in range(lo, idx))
+                    next_max = max(len(parsed_snaps[j][2]) for j in range(idx + 1, hi))
+                    if vcnt < prev_max and vcnt < next_max and neigh_max >= 3:
+                        continue
+                snap_venues.append(row)
+            if not snap_venues:
                 snap_venues = parsed_snaps
 
             # Align each cash flow's effective timestamp to the exact snapshot where the venue (or total equity) jumped,
@@ -2092,8 +2126,8 @@ class LedgerStore:
                 for i in range(1, len(snap_venues)):
                     ts_cur, eq_cur, vj_cur = snap_venues[i]
                     _, eq_prev, vj_prev = snap_venues[i - 1]
-                    if vslug and vslug in vj_cur and vslug in vj_prev:
-                        step_d = float(vj_cur[vslug]) - float(vj_prev[vslug])
+                    if vslug and vslug in vj_cur:
+                        step_d = float(vj_cur[vslug]) - float(vj_prev.get(vslug, 0.0))
                     else:
                         step_d = eq_cur - eq_prev
                     if step_d * signed > 0 and abs(step_d - signed) <= max(20.0, abs(signed) * 0.25):

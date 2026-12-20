@@ -367,7 +367,7 @@ impl RiskManager {
         let req_free = (notional_usd / 2.5).max(35.0);
         let min_post_ratio = (self.cfg.min_free_margin_ratio - 0.05).max(0.20);
         for v in [short_venue, long_venue] {
-            let im_rate = if v == VenueId::Bulk { 0.38 } else { 0.20 };
+            let im_rate = 0.20;
             let est_im = notional_usd * im_rate;
             let ratio_opt = self.effective_free_margin_ratio(v);
             let free_opt = self.effective_free_collateral(v);
@@ -416,7 +416,7 @@ impl RiskManager {
                     // Constraint 1: free >= notional / 2.5 => notional <= free * 2.5
                     let cap_free = free * 2.5;
                     // Constraint 2: (free - im_rate * notional) / eq >= min_post_ratio
-                    let im_rate = if v == VenueId::Bulk { 0.38 } else { 0.20 };
+                    let im_rate = 0.20;
                     let est_eq = if ratio > 1e-6 { free / ratio } else { 0.0 };
                     let cap_post = if est_eq > 1e-6 {
                         ((free - min_post_ratio * est_eq) / im_rate).max(0.0)
