@@ -644,6 +644,55 @@ def parse_trades_and_markouts() -> tuple[dict, dict, dict]:
             "avg_markout_5s_bps": avg(m_by_sym.get(sym, [])),
         }
 
+    def _classify_trade(t: dict) -> dict:
+        row = dict(t)
+        note = str(t.get("hedge_err") or "").strip()
+        if note.startswith("CARRY_OPEN"):
+            row["action"] = "open"
+            row["action_label"] = "开仓"
+            detail = note[len("CARRY_OPEN"):].strip().replace("(", "").replace(")", "")
+            row["action_detail"] = detail.replace(" apr=", " · ")
+            row["action_severity"] = "open"
+        elif note.startswith("CARRY_CLOSE"):
+            row["action"] = "close"
+            row["action_label"] = "平仓"
+            inner = note[len("CARRY_CLOSE"):].strip().strip("()")
+            reason_raw = inner.split(":", 1)[0].strip()
+            exec_mode = inner.split(":", 1)[1].strip() if ":" in inner else ""
+            reason_map = {
+                "apr_decay": "费率衰减",
+                "apr_decay_live": "持续低息",
+                "basis_take_profit": "基差止盈",
+                "smart_rotation": "智能换仓",
+                "funding_flip": "费率反转",
+                "liq_distance_guard": "强平保护",
+                "low_venue_margin_guard": "保证金保护",
+                "short_squeeze_guard": "防爆空保护",
+                "long_crash_guard": "防爆多保护",
+                "emergency": "紧急平仓",
+            }
+            cn = reason_map.get(reason_raw, reason_raw or "平仓")
+            row["action_detail"] = f"{cn}·{exec_mode}" if exec_mode else cn
+            row["action_severity"] = (
+                "guard"
+                if reason_raw
+                in (
+                    "funding_flip",
+                    "liq_distance_guard",
+                    "low_venue_margin_guard",
+                    "short_squeeze_guard",
+                    "long_crash_guard",
+                    "emergency",
+                )
+                else "close"
+            )
+        else:
+            row["action"] = "sniper"
+            row["action_label"] = "狙击"
+            row["action_detail"] = note if (note and not t.get("hedge_ok")) else "Mode B"
+            row["action_severity"] = "sniper"
+        return row
+
     trades_summary = {
         "total": len(trades),
         "ok": len(ok_list),
@@ -654,7 +703,7 @@ def parse_trades_and_markouts() -> tuple[dict, dict, dict]:
         "f2s_p50_ms": pctl(f2s_vals, 0.5),
         "f2h_p50_ms": pctl(f2h_vals, 0.5),
         "f2h_p95_ms": pctl(f2h_vals, 0.95),
-        "recent": list(reversed(trades[-30:])),
+        "recent": [_classify_trade(x) for x in reversed(trades[-30:])],
     }
     markout_summary = {
         "samples": len(markouts),

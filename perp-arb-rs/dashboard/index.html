@@ -250,6 +250,7 @@
   .badge.equity { color: var(--accent); background: var(--accent-soft); }
   .badge.reg { color: var(--green); background: var(--green-soft); }
   .badge.ext { color: var(--yellow); background: var(--yellow-soft); }
+  .badge.err { color: var(--red); background: var(--red-soft); }
   .badge.cls { color: var(--muted); background: var(--line); }
 
   .logs {
@@ -552,6 +553,7 @@
           <tr>
             <th>时间 (CST)</th>
             <th>标的</th>
+            <th>类型</th>
             <th>Maker 腿</th>
             <th>对冲腿</th>
             <th class="r">数量</th>
@@ -563,7 +565,7 @@
           </tr>
         </thead>
         <tbody id="trades-tbody">
-          <tr><td colspan="10" style="text-align:center;color:var(--muted);padding:18px;font-family:var(--sans)">暂无成交记录，挂单队列运行中…</td></tr>
+          <tr><td colspan="11" style="text-align:center;color:var(--muted);padding:18px;font-family:var(--sans)">暂无成交记录，挂单队列运行中…</td></tr>
         </tbody>
       </table>
     </div>
@@ -973,9 +975,14 @@
           const ts = fmtCst((t.ts_us || 0) / 1e6);
           const gStr = t.gross_edge_bps != null ? `${t.gross_edge_bps >= 0 ? "+" : ""}${t.gross_edge_bps.toFixed(2)}` : "--";
           const nStr = t.net_edge_bps != null ? `${t.net_edge_bps >= 0 ? "+" : ""}${t.net_edge_bps.toFixed(2)}` : "--";
+          const sev = t.action_severity || (t.action === "open" ? "open" : (t.action === "close" ? "close" : "sniper"));
+          const bCls = sev === "open" ? "reg" : (sev === "guard" ? "err" : (sev === "close" ? "ext" : "equity"));
+          const aLbl = t.action_label || (t.action === "open" ? "开仓" : (t.action === "close" ? "平仓" : "狙击"));
+          const aDet = t.action_detail ? ` <span class="neu" style="font-size:11px">${esc(t.action_detail)}</span>` : "";
           return `<tr>
             <td>${ts}</td>
             <td><b>${esc(t.symbol)}</b></td>
+            <td><span class="badge ${bCls}">${esc(aLbl)}</span>${aDet}</td>
             <td>${esc(t.maker_venue)} <span class="${t.maker_side === "buy" ? "pos" : "neg"}">${esc(t.maker_side)}</span></td>
             <td>${esc(t.hedge_venue)} <span class="${t.hedge_side === "buy" ? "pos" : "neg"}">${esc(t.hedge_side)}</span></td>
             <td class="r">${Number(t.qty || 0).toFixed(4)}</td>
