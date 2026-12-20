@@ -443,7 +443,7 @@ pub fn score_symbol(
             - 0.8 * short_vol_bps
             - 3.0 * neg_markout_penalty
             - stale_penalty
-            + 1.5 * best_funding_carry_bps_hr.min(2.0)
+            + 6.0 * best_funding_carry_bps_hr.min(5.0)
     } else {
         -1000.0
     };

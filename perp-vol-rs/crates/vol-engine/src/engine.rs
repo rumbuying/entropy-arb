@@ -1927,6 +1927,7 @@ impl VolEngine {
 
         // Score candidate symbols and pick the best conflict-free eligible symbol
         let mut best: Option<SymbolScore> = None;
+        let mut carry_gated_count = 0usize;
         for sym in cfg.canonical_symbols() {
             let conflict =
                 self.candidate_conflict(task_id, cfg.primary_venue, cfg.hedge_venue, &sym);
@@ -1952,6 +1953,13 @@ impl VolEngine {
                 conflict,
             );
             if sc.eligible {
+                if cfg.min_funding_carry_apr_pct > 0.0 {
+                    let carry_apr_pct = sc.best_funding_carry_bps_hr * 8760.0 / 100.0;
+                    if carry_apr_pct < cfg.min_funding_carry_apr_pct {
+                        carry_gated_count += 1;
+                        continue;
+                    }
+                }
                 if best.as_ref().map(|b| sc.score > b.score).unwrap_or(true) {
                     best = Some(sc);
                 }
@@ -1959,10 +1967,15 @@ impl VolEngine {
         }
 
         let Some(chosen) = best else {
-            self.set_task_note(
-                task_id,
-                "no_eligible_symbol (all conflicted with arb/grid or missing/wide BBO)".into(),
-            );
+            let note = if carry_gated_count > 0 {
+                format!(
+                    "carry_below_min ({} symbols < {:.1}% APR)",
+                    carry_gated_count, cfg.min_funding_carry_apr_pct
+                )
+            } else {
+                "no_eligible_symbol (all conflicted with arb/grid or missing/wide BBO)".into()
+            };
+            self.set_task_note(task_id, note);
             return;
         };
 
@@ -2871,7 +2884,59 @@ impl VolEngine {
             && tr.stored.config.asset_class == AssetClass::UsEquity
             && tr.stored.config.eod_flatten_equity
             && UsEquitySession::now() != UsEquitySession::Regular;
-        if held_secs >= ac.cycle.planned_hold_secs || ac.flatten_requested || eod_unwind {
+
+        // Smart carry hold extension: if planned hold elapsed while underwater AND live funding carry
+        // in our open direction is still positive, hold up to `carry_extend_hold_max_secs` so funding
+        // + basis mean-reversion amortize entry wear instead of locking in a loss.
+        let mut extend_for_carry = false;
+        let extend_cap = tr.stored.config.carry_extend_hold_max_secs;
+        if held_secs >= ac.cycle.planned_hold_secs
+            && !ac.flatten_requested
+            && !eod_unwind
+            && extend_cap > ac.cycle.planned_hold_secs
+            && held_secs < extend_cap
+        {
+            let bbos = self.bbos.read();
+            if let (Some(pb), Some(hb)) = (
+                bbos.get(&(ac.cycle.primary_venue, ac.cycle.symbol.clone())),
+                bbos.get(&(ac.cycle.hedge_venue, ac.cycle.symbol.clone())),
+            ) {
+                let dir_hourly = -ac.cycle.primary_side.sign() * pb.funding_rate_hourly
+                    - ac.cycle.primary_side.opposite().sign() * hb.funding_rate_hourly;
+                let dir_apr_pct = dir_hourly * 8760.0 * 100.0;
+                let p_open = ac.cycle.primary_open_qty().abs();
+                let h_open = ac.cycle.hedge_open_qty().abs();
+                let p_mtm = if p_open > 1e-12 && ac.cycle.primary_entry_qty > 1e-12 {
+                    let avg_in = ac.cycle.primary_entry_notional / ac.cycle.primary_entry_qty;
+                    ac.cycle.primary_side.sign() * (pb.mid() - avg_in) * p_open
+                } else {
+                    0.0
+                };
+                let h_mtm = if h_open > 1e-12 && ac.cycle.hedge_entry_qty > 1e-12 {
+                    let avg_in = ac.cycle.hedge_entry_notional / ac.cycle.hedge_entry_qty;
+                    ac.cycle.primary_side.opposite().sign() * (hb.mid() - avg_in) * h_open
+                } else {
+                    0.0
+                };
+                let est_net_usd = p_mtm + h_mtm
+                    - ac.cycle.primary_fee_usd
+                    - ac.cycle.hedge_fee_usd
+                    + ac.cycle.est_funding_pnl_usd;
+                let min_carry = tr.stored.config.min_funding_carry_apr_pct.max(5.0);
+                if dir_apr_pct >= min_carry && est_net_usd < 0.0 {
+                    extend_for_carry = true;
+                    tr.last_note = Some(format!(
+                        "carry_hold_extend ({}s/{}s, carry=+{:.1}% APR, est_net=${:.3})",
+                        held_secs, extend_cap, dir_apr_pct, est_net_usd
+                    ));
+                }
+            }
+        }
+
+        if (held_secs >= ac.cycle.planned_hold_secs && !extend_for_carry)
+            || ac.flatten_requested
+            || eod_unwind
+        {
             ac.cycle.phase = CyclePhase::QuotingExit;
             ac.exit_started_ts_ms = Some(now);
             if eod_unwind && ac.cycle.close_reason.is_none() {
@@ -3778,6 +3843,8 @@ mod tests {
             ioc_slippage_bps: 25.0,
             max_order_age_secs: 120,
             direction_policy: DirectionPolicy::PrimaryLong,
+            min_funding_carry_apr_pct: 0.0,
+            carry_extend_hold_max_secs: 0,
             leverage: 4,
         }
     }

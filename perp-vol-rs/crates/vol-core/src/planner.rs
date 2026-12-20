@@ -74,9 +74,25 @@ pub fn choose_direction(
                 }
             }
         },
+        DirectionPolicy::CarryAligned => {
+            let long_carry = hedge_bbo.funding_rate_hourly - primary_bbo.funding_rate_hourly;
+            if long_carry.abs() > 1e-9 {
+                if long_carry > 0.0 {
+                    Side::Buy
+                } else {
+                    Side::Sell
+                }
+            } else {
+                match last_side {
+                    Some(s) => s.opposite(),
+                    None => Side::Buy,
+                }
+            }
+        }
         DirectionPolicy::Auto => {
-            // If margin imbalance between venues is notable (>12pp), alternate against last direction
-            if (primary_free_ratio - hedge_free_ratio).abs() > 0.12 {
+            // Only override funding carry for margin skew when one venue is actually constrained (<42% free)
+            let min_free = primary_free_ratio.min(hedge_free_ratio);
+            if min_free < 0.42 && (primary_free_ratio - hedge_free_ratio).abs() > 0.15 {
                 if let Some(prev) = last_side {
                     return prev.opposite();
                 }
@@ -496,6 +512,8 @@ mod tests {
             ioc_slippage_bps: 25.0,
             max_order_age_secs: 120,
             direction_policy: DirectionPolicy::Auto,
+            min_funding_carry_apr_pct: 0.0,
+            carry_extend_hold_max_secs: 0,
             leverage: 4,
         };
         let mut c = CycleRecord::new("cyc-1".into(), &cfg, "ETH".into(), Side::Buy, 0.1, 900, 1000);
@@ -720,5 +738,42 @@ mod tests {
         // Buy exit at t=1.0 joins primary bid 2996.9 cleanly
         let q_buy_1 = compute_exit_quote(&spec, &p_bbo, &h_bbo, Side::Buy, -10.0, 1.5, 0.0, 1.0, -10.0);
         assert!((q_buy_1.price - 2996.9).abs() < 1e-6, "buy t=1 got {}", q_buy_1.price);
+    }
+
+    #[test]
+    fn carry_aligned_and_auto_respect_funding_with_healthy_margin() {
+        let p_bbo = MarketBbo {
+            bid: 100.0,
+            ask: 100.1,
+            bid_size: 10.0,
+            ask_size: 10.0,
+            mark: 100.05,
+            funding_rate_hourly: 0.00005, // ~43.8% APR (longs pay -> Primary should SELL)
+            ts_ms: 1000,
+        };
+        let h_bbo = MarketBbo {
+            bid: 100.0,
+            ask: 100.1,
+            bid_size: 10.0,
+            ask_size: 10.0,
+            mark: 100.05,
+            funding_rate_hourly: 0.00001, // ~8.8% APR
+            ts_ms: 1000,
+        };
+        // Even with wide free-margin disparity (96% vs 35%), CarryAligned NEVER flips against funding!
+        assert_eq!(
+            choose_direction(DirectionPolicy::CarryAligned, Some(Side::Sell), &p_bbo, &h_bbo, 0.96, 0.35, 1),
+            Side::Sell
+        );
+        // Auto respects funding when both venues have healthy free margin (>= 42%)
+        assert_eq!(
+            choose_direction(DirectionPolicy::Auto, Some(Side::Sell), &p_bbo, &h_bbo, 0.96, 0.55, 1),
+            Side::Sell
+        );
+        // Auto only flips on margin skew when one venue is truly tight (< 42% free)
+        assert_eq!(
+            choose_direction(DirectionPolicy::Auto, Some(Side::Sell), &p_bbo, &h_bbo, 0.96, 0.35, 1),
+            Side::Buy
+        );
     }
 }

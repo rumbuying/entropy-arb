@@ -599,6 +599,8 @@ mod tests {
             ioc_slippage_bps: 25.0,
             max_order_age_secs: 120,
             direction_policy: DirectionPolicy::Auto,
+            min_funding_carry_apr_pct: 0.0,
+            carry_extend_hold_max_secs: 0,
             leverage: 4,
         };
         store

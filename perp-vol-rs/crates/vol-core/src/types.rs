@@ -165,6 +165,8 @@ impl Default for AssetClass {
 pub enum DirectionPolicy {
     /// Pick direction dynamically by funding carry & cross-venue free-margin skew
     Auto,
+    /// Strictly trade in the positive cross-venue funding carry direction (never flips against carry)
+    CarryAligned,
     /// Alternate Long / Short across cycles
     Alternate,
     PrimaryLong,
@@ -474,6 +476,12 @@ pub struct VolTaskConfig {
     pub max_order_age_secs: u64,
     #[serde(default)]
     pub direction_policy: DirectionPolicy,
+    /// Minimum cross-venue funding carry APR (%) required to open a new cycle (0.0 = disabled).
+    #[serde(default)]
+    pub min_funding_carry_apr_pct: f64,
+    /// Optional extended hold cap (seconds) when live carry remains positive and cycle is still underwater (0 = disabled).
+    #[serde(default)]
+    pub carry_extend_hold_max_secs: u64,
     #[serde(default = "default_leverage")]
     pub leverage: u32,
 }
@@ -1046,6 +1054,8 @@ mod venue_ledger_tests {
             ioc_slippage_bps: 25.0,
             max_order_age_secs: 120,
             direction_policy: DirectionPolicy::PrimaryLong,
+            min_funding_carry_apr_pct: 0.0,
+            carry_extend_hold_max_secs: 0,
             leverage: 4,
         };
         // Bulk Long 0.1 ETH @ 2000 -> closed @ 2100 (+$10, 0 fee, -$0.02 funding)
