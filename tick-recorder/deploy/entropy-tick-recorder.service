@@ -1,0 +1,21 @@
+[Unit]
+Description=Entropy Zero-Interference Microstructure Tick Recorder (Read-Only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/code/entropy/tick-recorder
+ExecStart=/usr/bin/python3.11 /root/code/entropy/tick-recorder/recorder.py
+Restart=always
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=10
+Nice=10
+CPUQuota=30%
+MemoryMax=192M
+Environment=TICK_RETENTION_DAYS=30
+Environment=TICK_HEALTH_PORT=9105
+
+[Install]
+WantedBy=multi-user.target

@@ -1229,18 +1229,26 @@ pub fn evaluate_carry_exit(
         return ExitDecision::Exit("basis_take_profit");
     }
 
-    // 3. Soft decay exit (respects minimum hold period so fees are amortized first)
+    // 3. Soft decay exit (respects minimum hold period so fees are amortized first,
+    //    and refuses to dump into a hostile exit basis while funding is still non-negative!)
     if held_hours >= cfg.min_hold_hours
         && live_spread_apr < cfg.exit_apr_pct
         && hist24_spread_apr < cfg.exit_apr_pct
     {
-        return ExitDecision::Exit("apr_decay");
+        let hostile_non_neg_exit = live_spread_apr >= 0.0
+            && exit_basis_bps < -8.0
+            && total_exit_net_bps < -10.0
+            && held_hours < 48.0;
+        if !hostile_non_neg_exit {
+            return ExitDecision::Exit("apr_decay");
+        }
     }
 
     // 3b. Stale zero-APR escape: ONLY after >= 24h hold, when 24h history has also cooled (< 12%),
     //     live spread has stayed collapsed (< 3% APR) for >= 6 consecutive scans (30 min),
-    //     AND exit basis is clean (>= -4bp) or round-trip net basis is near breakeven (>= -2bp).
-    //     Prevents single-scan 1h dips from whipsawing durable high-hist24 positions into wide spreads.
+    //     exit basis is clean (>= -4bp) or round-trip net basis is near breakeven (>= -2bp),
+    //     AND closing will NOT lock in a deep net loss (< -10bp total_exit_net_bps) while funding
+    //     is still non-inverted (>= -5% APR, capped at 72h so dead capital isn't trapped forever).
     let stale_live_hours = (cfg.min_hold_hours * 3.0).max(STALE_LIVE_MIN_HOURS);
     let stale_live_apr = (cfg.exit_apr_pct * 0.5).min(3.0);
     if held_hours >= stale_live_hours
@@ -1250,7 +1258,11 @@ pub fn evaluate_carry_exit(
         && (exit_basis_bps >= STALE_LIVE_MIN_EXIT_BASIS_BPS
             || net_basis_pnl_bps >= STALE_LIVE_MIN_NET_BASIS_BPS)
     {
-        return ExitDecision::Exit("apr_decay_live");
+        let deep_loss_block =
+            live_spread_apr >= -5.0 && total_exit_net_bps < -10.0 && held_hours < 72.0;
+        if !deep_loss_block {
+            return ExitDecision::Exit("apr_decay_live");
+        }
     }
 
     // 4. Cost-aware smart rotation: ONLY rotate when portfolio is full, current position has
@@ -4481,6 +4493,35 @@ mod tests {
         assert_eq!(
             evaluate_carry_exit(&cfg, &windfall_entry_pos, t_25h, 0.0, 10.0, -5.0, None, true),
             ExitDecision::Exit("apr_decay_live")
+        );
+        // 4c. Deep-loss guard (WLFI regression): even when exit_basis >= -4bp, refuse to realize a
+        //     deep >10bp round-trip net loss on `apr_decay_live` while funding is non-inverted (>= -5%)
+        //     and held < 72h; allow exit once funding turns sharply negative (< -5%) or >= 72h stale cap.
+        let mut wlfi_loss_pos = stale_pos.clone();
+        wlfi_loss_pos.entry_basis_bps = -22.0; // -22 - 2 - 9 = -33bp net basis, +10bp funding => -23bp total
+        wlfi_loss_pos.est_cum_funding_usd = 0.18;
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &wlfi_loss_pos, t_25h, 1.0, 8.0, -2.0, None, true),
+            ExitDecision::Hold
+        );
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &wlfi_loss_pos, t_25h, -6.0, 8.0, -2.0, None, true),
+            ExitDecision::Exit("apr_decay_live")
+        );
+        let t_73h = opened + 73 * 3_600_000_000;
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &wlfi_loss_pos, t_73h, 1.0, 8.0, -2.0, None, true),
+            ExitDecision::Exit("apr_decay_live")
+        );
+        // 4d. Soft `apr_decay` refuses to dump into a hostile exit basis (< -8bp) at deep net loss
+        //     while live funding is still non-negative, but exits immediately once basis normalizes.
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &wlfi_loss_pos, t_9h, 2.0, 3.0, -12.0, None, false),
+            ExitDecision::Hold
+        );
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &wlfi_loss_pos, t_9h, 2.0, 3.0, -3.0, None, false),
+            ExitDecision::Exit("apr_decay")
         );
 
         let good_alt = CarryCandidateQuote {
