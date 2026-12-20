@@ -131,10 +131,12 @@
   main { max-width: 1360px; margin: 0 auto; padding: 20px 24px 56px; }
 
   .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 16px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-bottom: 16px; }
   .grid-2 { display: grid; grid-template-columns: 1.25fr 1fr; gap: 14px; margin-bottom: 16px; }
   .grid-2-eq { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 16px; }
   @media (max-width: 1080px) {
     .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-3 { grid-template-columns: 1fr; }
     .grid-2, .grid-2-eq { grid-template-columns: 1fr; }
   }
   @media (max-width: 640px) {
@@ -251,6 +253,86 @@
     margin-top: 10px; color: var(--muted); font-size: 11.5px;
     display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
   }
+
+  /* Daily Review Board (Today / Yesterday) */
+  .daily-section { margin-bottom: 24px; }
+  .daily-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 12px 16px; margin-bottom: 14px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    box-shadow: var(--shadow);
+  }
+  .daily-title-wrap { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .daily-title { font-size: 15px; font-weight: 700; letter-spacing: -.2px; }
+  .daily-nav { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .daily-nav .btn-nav { padding: 5px 9px; font-size: 12px; }
+  .daily-nav input[type="date"] {
+    background: var(--panel-soft); border: 1px solid var(--border); color: var(--text);
+    border-radius: 7px; padding: 4px 8px; font-family: var(--mono); font-size: 12px;
+  }
+  .section-divider {
+    display: flex; align-items: center; gap: 10px; margin: 22px 0 14px;
+    color: var(--muted); font-size: 12px; font-weight: 600;
+  }
+  .section-divider::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+
+  .spark-wrap { position: relative; width: 100%; height: 68px; margin-top: 4px; }
+  .spark-wrap svg { width: 100%; height: 100%; display: block; }
+
+  .svc-card { display: flex; flex-direction: column; padding: 15px 17px; }
+  .svc-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+  .svc-name { display: inline-flex; align-items: center; gap: 7px; font-size: 13.5px; font-weight: 600; }
+  .svc-link { font-size: 11.5px; color: var(--muted); transition: color .15s; }
+  .svc-link:hover { color: var(--accent); }
+  .svc-pnl { font-family: var(--mono); font-size: 24px; font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; }
+  .svc-metrics {
+    display: flex; flex-wrap: wrap; gap: 6px 12px; margin: 8px 0 10px; padding: 7px 9px;
+    background: var(--panel-soft); border: 1px solid var(--border); border-radius: 8px;
+    font-size: 11px; color: var(--dim); font-family: var(--mono); font-variant-numeric: tabular-nums;
+  }
+  .svc-metrics b { color: var(--text); font-weight: 600; }
+  .svc-sources { display: flex; flex-direction: column; gap: 7px; margin-top: 2px; flex: 1; }
+  .src-item {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+    padding-top: 6px; border-top: 1px dashed var(--line); font-size: 12px;
+  }
+  .src-item:first-child { border-top: 0; padding-top: 0; }
+  .src-main { min-width: 0; flex: 1; }
+  .src-lbl { font-weight: 500; color: var(--text); line-height: 1.35; word-break: break-word; }
+  .src-dtl { font-size: 11px; color: var(--muted); font-family: var(--mono); margin-top: 1px; line-height: 1.35; }
+  .src-val { font-family: var(--mono); font-weight: 600; font-size: 12.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+  .driver-list { display: flex; flex-direction: column; gap: 9px; max-height: 390px; overflow-y: auto; padding-right: 2px; }
+  .driver-row {
+    padding: 8px 10px; border-radius: 8px;
+    background: var(--panel-soft); border: 1px solid var(--border);
+  }
+  .driver-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .driver-left { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
+  .svc-tag {
+    display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 10.5px; font-weight: 600; white-space: nowrap;
+  }
+  .svc-tag.arb { background: var(--blue-soft); color: var(--blue); }
+  .svc-tag.vol { background: var(--yellow-soft); color: var(--yellow); }
+  .svc-tag.grid { background: var(--purple-soft); color: var(--purple); }
+  .driver-title { font-size: 12.5px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .driver-pnl { font-family: var(--mono); font-weight: 700; font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .driver-dtl { font-size: 11px; color: var(--muted); font-family: var(--mono); margin-top: 3px; }
+  .driver-bar-track { height: 4px; border-radius: 99px; background: var(--line); margin-top: 6px; overflow: hidden; }
+  .driver-bar-fill { height: 100%; border-radius: 99px; }
+  .driver-bar-fill.pos-bar { background: var(--green); }
+  .driver-bar-fill.neg-bar { background: var(--red); }
+
+  .cf-strip {
+    margin-top: 10px; padding: 8px 10px; border-radius: 8px;
+    background: var(--panel-soft); border: 1px solid var(--border);
+    font-size: 11.5px; display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center;
+  }
+  .cf-chip {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 6px;
+    background: var(--panel); border: 1px solid var(--border); font-family: var(--mono); font-size: 11px;
+  }
+  .flow-arrow { color: var(--muted); margin: 0 3px; }
 </style>
 </head>
 <body>
@@ -274,6 +356,145 @@
 </header>
 
 <main>
+  <!-- ====================================================================== -->
+  <!-- Daily Review Board (Today / Yesterday / Any Date)                      -->
+  <!-- ====================================================================== -->
+  <section id="daily" class="daily-section">
+    <div class="daily-bar">
+      <div class="daily-title-wrap">
+        <span class="daily-title">每日复盘看板</span>
+        <span id="dailyDateBadge" class="pill active"><span class="dot"></span>今日 --</span>
+        <span id="dailyModeBadge" class="pill on">实时更新</span>
+      </div>
+      <div class="daily-nav">
+        <div class="seg-group" id="dailyTabGroup">
+          <button class="seg-btn active" id="tabToday" onclick="selectDailyDate('today')">今日</button>
+          <button class="seg-btn" id="tabYesterday" onclick="selectDailyDate('yesterday')">昨日</button>
+        </div>
+        <button class="btn btn-nav" id="btnPrevDay" onclick="stepDailyDate(-1)">← 前一天</button>
+        <input type="date" id="dailyDatePicker" onchange="if(this.value) selectDailyDate(this.value)">
+        <button class="btn btn-nav" id="btnNextDay" onclick="stepDailyDate(1)">后一天 →</button>
+      </div>
+    </div>
+
+    <!-- Row 1: Total Capital Change & Intraday PnL Curve -->
+    <div class="grid-4">
+      <div class="card">
+        <div class="card-title">
+          <span>当日总资金变化</span>
+          <span id="dCapMeta" class="card-meta">7 资金池去重</span>
+        </div>
+        <div id="dCloseEq" class="big">$--</div>
+        <div id="dCapPath" class="subline"><span>日初 <b>$--</b></span><span>账面 <b>--</b></span></div>
+        <div id="dCapDep" class="subline" style="margin-top:4px;"><span>当日净出入金 <b>$0.00</b></span></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>当日真实净收益</span>
+          <span id="dRoiBadge" class="pill">ROI --</span>
+        </div>
+        <div id="dNetPnl" class="big">$--</div>
+        <div id="dPnlSub" class="subline"><span>三服务合计 <b>--</b></span><span>对账差 <b>--</b></span></div>
+        <div class="subline" style="margin-top:4px;"><span class="muted">已自动剔除当日出入金干扰</span></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>当日成交量与成本</span>
+          <span id="dTradesMeta" class="card-meta">-- 笔</span>
+        </div>
+        <div id="dVolTotal" class="big">$--</div>
+        <div id="dCostSub" class="subline"><span>手续费 <b>$--</b></span><span>资金费 <b>$--</b></span></div>
+        <div id="dSnapSub" class="subline" style="margin-top:4px;"><span class="muted">分钟快照 -- 条</span></div>
+      </div>
+
+      <div class="card" style="padding:14px 16px;">
+        <div class="card-title" style="margin-bottom:4px;">
+          <span>当日分时净收益走势</span>
+          <span id="dSparkRange" class="card-meta">--</span>
+        </div>
+        <div class="spark-wrap" id="dSparkWrap">
+          <svg id="dSparkSvg" viewBox="0 0 320 68" preserveAspectRatio="none"></svg>
+          <div class="tooltip" id="dSparkTip"></div>
+        </div>
+        <div id="dSparkMeta" class="subline" style="margin-top:4px;"><span>00:00</span><span>--</span></div>
+      </div>
+    </div>
+
+    <!-- Row 2: Three Services Daily PnL & Sources -->
+    <div class="grid-3">
+      <div class="card svc-card" id="svcCardArb">
+        <div class="svc-head">
+          <span class="svc-name"><i class="swatch" style="background:#2563eb"></i>套利引擎 (Arb)</span>
+          <a href="/arb/" class="svc-link">明细控制台 →</a>
+        </div>
+        <div id="dArbPnl" class="svc-pnl">$--</div>
+        <div id="dArbMetrics" class="svc-metrics">加载中...</div>
+        <div id="dArbSources" class="svc-sources"></div>
+      </div>
+
+      <div class="card svc-card" id="svcCardVol">
+        <div class="svc-head">
+          <span class="svc-name"><i class="swatch" style="background:#f59e0b"></i>刷量引擎 (Vol)</span>
+          <a href="/vol/" class="svc-link">刷量控制台 →</a>
+        </div>
+        <div id="dVolPnl" class="svc-pnl">$--</div>
+        <div id="dVolMetrics" class="svc-metrics">加载中...</div>
+        <div id="dVolSources" class="svc-sources"></div>
+      </div>
+
+      <div class="card svc-card" id="svcCardGrid">
+        <div class="svc-head">
+          <span class="svc-name"><i class="swatch" style="background:#8b5cf6"></i>网格引擎 (Grid)</span>
+          <a href="/grid/" class="svc-link">网格控制台 →</a>
+        </div>
+        <div id="dGridPnl" class="svc-pnl">$--</div>
+        <div id="dGridMetrics" class="svc-metrics">加载中...</div>
+        <div id="dGridSources" class="svc-sources"></div>
+      </div>
+    </div>
+
+    <!-- Row 3: Unified Top PnL Drivers + Per-Exchange Capital Changes -->
+    <div class="grid-2-eq">
+      <div class="card">
+        <div class="card-title">
+          <span>当日盈亏来源归因榜（按影响金额排序）</span>
+          <span id="dDriversMeta" class="card-meta">-- 项</span>
+        </div>
+        <div id="dDriversList" class="driver-list">
+          <div class="muted" style="padding:12px 0;">加载中...</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>各交易所当日资金变化（7 资金池去重）</span>
+          <span id="dVenuesMeta" class="card-meta">纯变动 = 账面变动 - 净出入金</span>
+        </div>
+        <div class="scroll" style="max-height:340px;">
+          <table>
+            <thead>
+              <tr>
+                <th>交易所 / 资金池</th>
+                <th class="num">日初</th>
+                <th class="num">日末</th>
+                <th class="num">净出入金</th>
+                <th class="num">纯交易/调拨</th>
+                <th class="num">占比</th>
+              </tr>
+            </thead>
+            <tbody id="dVenuesBody"></tbody>
+            <tfoot id="dVenuesFoot"></tfoot>
+          </table>
+        </div>
+        <div id="dCashFlowsStrip" class="cf-strip" style="display:none;"></div>
+      </div>
+    </div>
+  </section>
+
+  <div class="section-divider">月度 / 年度 / 全历史总账本</div>
+
   <!-- Top 4 Overall Portfolio KPIs -->
   <section class="grid-4">
     <div class="card">
@@ -517,6 +738,8 @@ let STATE = {
   end: '',
   summary: null,
   periods: null,
+  dailyDate: 'today',
+  dailyReport: null,
 };
 
 const CAT_META = {
@@ -552,6 +775,7 @@ function toggleTheme() {
   } catch (e) {}
   syncThemeLabel();
   if (STATE.periods) renderCharts(STATE.periods);
+  if (STATE.dailyReport) renderDailySparkline(STATE.dailyReport);
 }
 syncThemeLabel();
 
@@ -849,7 +1073,7 @@ function renderCharts(data) {
 
 function renderTable(data) {
   const gLabel = data.granularity === 'day' ? '分日' : (data.granularity === 'month' ? '分月' : '分年');
-  document.getElementById('tableTitle').textContent = `${gLabel}收益总账本` + (data.granularity !== 'day' ? '（点击周期可下钻）' : '');
+  document.getElementById('tableTitle').textContent = `${gLabel}收益总账本` + (data.granularity !== 'day' ? '（点击周期可下钻）' : '（点击日期可查看该日复盘看板）');
   const periods = [...(data.periods || [])].reverse();
   document.getElementById('tableMeta').textContent = `共 ${periods.length} 个周期`;
 
@@ -861,7 +1085,7 @@ function renderTable(data) {
     const g = row.categories.grid;
     const pCell = canDrill
       ? `<span class="drill mono" onclick="drillPeriod('${row.period}')">${row.period}</span>`
-      : `<span class="mono">${row.period}</span>`;
+      : `<span class="drill mono" title="在顶部每日复盘看板查看该日详情" onclick="jumpToDaily('${row.period}')">${row.period}</span>`;
     return `
       <tr>
         <td>${pCell}</td>
@@ -921,6 +1145,281 @@ function renderCashFlows(list) {
   }).join('') || '<tr><td colspan="7" class="muted">暂无出入金或校准记录（入金/出金/空投返佣请点右上角添加）</td></tr>';
 }
 
+function fmtHmCst(tsMs) {
+  const d = new Date(tsMs + (new Date().getTimezoneOffset() + 480) * 60000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function renderServiceSources(elId, sources, emptyText) {
+  const el = document.getElementById(elId);
+  if (!sources || !sources.length) {
+    el.innerHTML = `<div class="muted" style="font-size:11.5px;padding:4px 0;">${escHtml(emptyText || '当日无明细记录')}</div>`;
+    return;
+  }
+  el.innerHTML = sources.slice(0, 6).map(s => `
+    <div class="src-item">
+      <div class="src-main">
+        <div class="src-lbl">${escHtml(s.label)}</div>
+        <div class="src-dtl">${escHtml(s.detail || '')}</div>
+      </div>
+      <div class="src-val ${pnlCls(s.pnl_usd)}">${fmtSignUsd(s.pnl_usd, 2)}</div>
+    </div>
+  `).join('');
+}
+
+function renderDailySparkline(rep) {
+  const svg = document.getElementById('dSparkSvg');
+  const series = (rep && rep.total && rep.total.intraday_series) || [];
+  const isDark = document.documentElement.classList.contains('dark');
+  const txtCol = isDark ? '#94a3b8' : '#64748b';
+  if (!series.length) {
+    svg.innerHTML = `<text x="160" y="38" text-anchor="middle" fill="${txtCol}" font-size="11">该日无分钟级快照</text>`;
+    document.getElementById('dSparkRange').textContent = '无分时快照';
+    document.getElementById('dSparkMeta').innerHTML = '<span>--</span><span>--</span>';
+    return;
+  }
+  const W = 320, H = 68, padX = 4, padY = 6;
+  const pnls = series.map(pt => pt[2]);
+  const minP = Math.min(0, ...pnls);
+  const maxP = Math.max(0, ...pnls);
+  const rawMin = Math.min(...pnls);
+  const rawMax = Math.max(...pnls);
+  const span = Math.max(0.5, maxP - minP);
+  const lo = minP - span * 0.1;
+  const hi = maxP + span * 0.1;
+  const xOf = (i) => padX + (series.length === 1 ? (W - 2 * padX) / 2 : (i / (series.length - 1)) * (W - 2 * padX));
+  const yOf = (v) => padY + (1 - (v - lo) / (hi - lo)) * (H - 2 * padY);
+  const y0 = yOf(0);
+  const lastPnl = pnls[pnls.length - 1];
+  const stroke = lastPnl >= 0 ? (isDark ? '#34d399' : '#059669') : (isDark ? '#f87171' : '#dc2626');
+  const fillCol = lastPnl >= 0 ? (isDark ? 'rgba(52,211,153,0.16)' : 'rgba(5,150,105,0.12)') : (isDark ? 'rgba(248,113,113,0.16)' : 'rgba(220,38,38,0.12)');
+
+  const linePts = series.map((pt, i) => `${xOf(i).toFixed(1)},${yOf(pt[2]).toFixed(1)}`).join(' ');
+  const areaPts = `${xOf(0).toFixed(1)},${y0.toFixed(1)} ${linePts} ${xOf(series.length - 1).toFixed(1)},${y0.toFixed(1)}`;
+  const colW = (W - 2 * padX) / Math.max(1, series.length);
+
+  let html = `<line x1="${padX}" y1="${y0.toFixed(1)}" x2="${W - padX}" y2="${y0.toFixed(1)}" stroke="${txtCol}" stroke-dasharray="3,3" stroke-width="1" opacity="0.5"/>`;
+  html += `<polygon points="${areaPts}" fill="${fillCol}"/>`;
+  html += `<polyline fill="none" stroke="${stroke}" stroke-width="1.8" points="${linePts}"/>`;
+  html += `<circle cx="${xOf(series.length - 1).toFixed(1)}" cy="${yOf(lastPnl).toFixed(1)}" r="2.8" fill="${stroke}"/>`;
+  series.forEach((pt, i) => {
+    const cx = xOf(i);
+    html += `<rect x="${(cx - colW / 2).toFixed(1)}" y="0" width="${Math.max(3, colW).toFixed(1)}" height="${H}" fill="transparent" data-idx="${i}" class="spark-hit"/>`;
+  });
+  svg.innerHTML = html;
+
+  document.getElementById('dSparkRange').textContent = `低 ${fmtSignUsd(rawMin, 2)} / 高 ${fmtSignUsd(rawMax, 2)}`;
+  document.getElementById('dSparkMeta').innerHTML =
+    `<span>${fmtHmCst(series[0][0])} → ${fmtHmCst(series[series.length - 1][0])}</span>` +
+    `<span>末值 <b class="${pnlCls(lastPnl)}">${fmtSignUsd(lastPnl, 2)}</b></span>`;
+
+  const tip = document.getElementById('dSparkTip');
+  const wrap = document.getElementById('dSparkWrap');
+  svg.querySelectorAll('.spark-hit').forEach(el => {
+    el.addEventListener('mousemove', (ev) => {
+      const pt = series[Number(el.dataset.idx)];
+      const rect = wrap.getBoundingClientRect();
+      tip.style.display = 'block';
+      tip.style.left = Math.min(rect.width - 155, Math.max(4, ev.clientX - rect.left + 8)) + 'px';
+      tip.style.top = Math.max(-28, ev.clientY - rect.top - 48) + 'px';
+      tip.innerHTML = `<b>${fmtHmCst(pt[0])} CST</b><br>净收益: <b class="${pnlCls(pt[2])}">${fmtSignUsd(pt[2], 2)}</b><br>总权益: ${fmtUsd(pt[1], 2)}`;
+    });
+    el.addEventListener('mouseleave', () => { tip.style.display = 'none'; });
+  });
+}
+
+function renderDailyReport(rep) {
+  STATE.dailyReport = rep;
+  const t = rep.total || {};
+  const sv = rep.services || {};
+  const arb = sv.arb || {};
+  const vol = sv.vol || {};
+  const grid = sv.grid || {};
+
+  // Header tabs & badges
+  document.getElementById('tabToday').textContent = `今日 (${rep.today_cst.slice(5)})`;
+  document.getElementById('tabYesterday').textContent = `昨日 (${rep.yesterday_cst.slice(5)})`;
+  document.getElementById('tabToday').classList.toggle('active', !!rep.is_today);
+  document.getElementById('tabYesterday').classList.toggle('active', !!rep.is_yesterday);
+  document.getElementById('dailyDatePicker').value = rep.date_cst;
+  document.getElementById('dailyDatePicker').max = rep.today_cst;
+  document.getElementById('btnNextDay').disabled = !rep.next_date;
+  document.getElementById('btnNextDay').style.opacity = rep.next_date ? '1' : '0.45';
+
+  const dayTag = rep.is_today ? '今日' : (rep.is_yesterday ? '昨日' : '历史');
+  document.getElementById('dailyDateBadge').innerHTML = `<span class="dot"></span>${dayTag} ${rep.date_cst}`;
+  const modeEl = document.getElementById('dailyModeBadge');
+  if (rep.is_today) {
+    modeEl.className = 'pill on';
+    modeEl.textContent = '实时更新';
+  } else if (rep.has_data) {
+    modeEl.className = 'pill info';
+    modeEl.textContent = '历史复盘';
+  } else {
+    modeEl.className = 'pill warn';
+    modeEl.textContent = '当日无记录';
+  }
+
+  // Row 1: Total Capital & PnL
+  document.getElementById('dCapMeta').textContent = `${(rep.venues || []).length} 资金池去重`;
+  document.getElementById('dCloseEq').textContent = fmtUsd(t.close_equity_usd || 0, 2);
+  document.getElementById('dCapPath').innerHTML =
+    `<span>日初 <b>${fmtUsd(t.open_equity_usd || 0, 2)}</b></span>` +
+    `<span>账面 <b class="${pnlCls(t.raw_change_usd)}">${fmtSignUsd(t.raw_change_usd || 0, 2)}</b></span>`;
+  const dep = t.net_deposit_usd || 0;
+  const depPill = Math.abs(dep) > 0.005
+    ? `<span class="pill ${dep > 0 ? 'on' : 'warn'}" style="padding:1px 6px;font-size:11px;">${fmtSignUsd(dep, 2)}</span>`
+    : `<b class="muted">$0.00</b>`;
+  const adjHtml = Math.abs(t.adjustment_usd || 0) > 0.005
+    ? `<span>校准 <b>${fmtSignUsd(t.adjustment_usd, 2)}</b></span>`
+    : '';
+  document.getElementById('dCapDep').innerHTML = `<span>当日净出入金 ${depPill}</span>${adjHtml}`;
+
+  const pnlEl = document.getElementById('dNetPnl');
+  pnlEl.textContent = fmtSignUsd(t.pnl_usd || 0, 2);
+  pnlEl.className = 'big ' + pnlCls(t.pnl_usd);
+  const roiEl = document.getElementById('dRoiBadge');
+  roiEl.textContent = `ROI ${fmtPct(t.roi_pct || 0)}`;
+  roiEl.className = 'pill ' + ((t.roi_pct || 0) >= 0 ? 'on' : 'bad');
+  document.getElementById('dPnlSub').innerHTML =
+    `<span>三服务合计 <b class="${pnlCls(t.strategy_sum_pnl_usd)}">${fmtSignUsd(t.strategy_sum_pnl_usd || 0, 2)}</b></span>` +
+    `<span>对账差 <b class="muted">${fmtSignUsd(t.reconcile_gap_usd || 0, 2)}</b></span>`;
+
+  document.getElementById('dTradesMeta').textContent = `${t.trades_count || 0} 笔`;
+  document.getElementById('dVolTotal').textContent = fmtUsd(t.volume_usd || 0, 0);
+  document.getElementById('dCostSub').innerHTML =
+    `<span>手续费 <b class="neg">-${fmtUsd(t.fees_usd || 0, 2)}</b></span>` +
+    `<span>资金费 <b class="${pnlCls(t.funding_usd)}">${fmtSignUsd(t.funding_usd || 0, 2)}</b></span>`;
+  document.getElementById('dSnapSub').innerHTML = `<span class="muted">分钟级快照 ${t.snapshots_count || 0} 条</span>`;
+
+  renderDailySparkline(rep);
+
+  // Row 2: Three Services Cards
+  const aEl = document.getElementById('dArbPnl');
+  aEl.textContent = fmtSignUsd(arb.pnl_usd || 0, 2);
+  aEl.className = 'svc-pnl ' + pnlCls(arb.pnl_usd);
+  document.getElementById('dArbMetrics').innerHTML =
+    `<span>已平 <b class="${pnlCls(arb.closed_pnl_usd)}">${fmtSignUsd(arb.closed_pnl_usd || 0, 2)}</b></span>` +
+    `<span>在仓浮盈 <b class="${pnlCls(arb.open_mtm_residual_usd)}">${fmtSignUsd(arb.open_mtm_residual_usd || 0, 2)}</b></span>` +
+    `<span>开 <b>${arb.open_count || 0}</b> / 平 <b>${arb.close_count || 0}</b></span>` +
+    `<span>ROI <b class="${pnlCls(arb.roi_pct)}">${fmtPct(arb.roi_pct || 0)}</b></span>`;
+  renderServiceSources('dArbSources', arb.sources, '当日无套利平仓或显著波动');
+
+  const vEl = document.getElementById('dVolPnl');
+  vEl.textContent = fmtSignUsd(vol.pnl_usd || 0, 2);
+  vEl.className = 'svc-pnl ' + pnlCls(vol.pnl_usd);
+  document.getElementById('dVolMetrics').innerHTML =
+    `<span>有效量 <b>${fmtUsd(vol.volume_usd || 0, 0)}</b></span>` +
+    `<span>磨损 <b>${(vol.wear_bps || 0).toFixed(2)} bp</b></span>` +
+    `<span>价差 <b class="${pnlCls(vol.gross_spread_usd)}">${fmtSignUsd(vol.gross_spread_usd || 0, 2)}</b></span>` +
+    `<span>费 <b class="neg">-${fmtUsd(vol.fees_usd || 0, 2)}</b></span>`;
+  renderServiceSources('dVolSources', vol.sources, '当日无刷量成交');
+
+  const gEl = document.getElementById('dGridPnl');
+  gEl.textContent = fmtSignUsd(grid.pnl_usd || 0, 2);
+  gEl.className = 'svc-pnl ' + pnlCls(grid.pnl_usd);
+  document.getElementById('dGridMetrics').innerHTML =
+    `<span>已实现 <b class="${pnlCls(grid.realized_delta_usd)}">${fmtSignUsd(grid.realized_delta_usd || 0, 2)}</b></span>` +
+    `<span>浮盈变动 <b class="${pnlCls(grid.unrealized_delta_usd)}">${fmtSignUsd(grid.unrealized_delta_usd || 0, 2)}</b></span>` +
+    `<span>资费 <b class="${pnlCls(grid.funding_delta_usd)}">${fmtSignUsd(grid.funding_delta_usd || 0, 2)}</b></span>` +
+    `<span>成交 <b>${grid.trades_count || 0}笔</b></span>`;
+  renderServiceSources('dGridSources', grid.sources, '当日无网格成交或变动');
+
+  // Row 3 Left: Top PnL Drivers
+  const drivers = rep.top_drivers || [];
+  document.getElementById('dDriversMeta').textContent = `共 ${drivers.length} 项归因`;
+  document.getElementById('dDriversList').innerHTML = drivers.length
+    ? drivers.map(d => `
+      <div class="driver-row">
+        <div class="driver-top">
+          <div class="driver-left">
+            <span class="svc-tag ${escHtml(d.service)}">${escHtml(d.service_label)}</span>
+            <span class="driver-title" title="${escHtml(d.title)}">${escHtml(d.title)}</span>
+          </div>
+          <span class="driver-pnl ${pnlCls(d.pnl_usd)}">${fmtSignUsd(d.pnl_usd, 2)}</span>
+        </div>
+        <div class="driver-dtl">${escHtml(d.detail || '')}</div>
+        <div class="driver-bar-track">
+          <div class="driver-bar-fill ${d.pnl_usd >= 0 ? 'pos-bar' : 'neg-bar'}" style="width:${Math.max(2, d.bar_pct || 0)}%"></div>
+        </div>
+      </div>
+    `).join('')
+    : '<div class="muted" style="padding:16px 0;text-align:center;">该日暂无盈亏归因数据</div>';
+
+  // Row 3 Right: Per-Exchange Capital Changes
+  const venues = rep.venues || [];
+  let sumOpen = 0, sumClose = 0, sumDep = 0, sumTrd = 0;
+  venues.forEach(v => {
+    sumOpen += v.open_usd || 0;
+    sumClose += v.close_usd || 0;
+    sumDep += v.deposit_usd || 0;
+    sumTrd += v.trading_delta_usd || 0;
+  });
+  document.getElementById('dVenuesBody').innerHTML = venues.length
+    ? venues.map(v => `
+      <tr>
+        <td><b>${escHtml(v.label)}</b></td>
+        <td class="num muted">${fmtUsd(v.open_usd, 2)}</td>
+        <td class="num"><b>${fmtUsd(v.close_usd, 2)}</b></td>
+        <td class="num ${Math.abs(v.deposit_usd) > 0.005 ? (v.deposit_usd > 0 ? 'pos' : 'neg') : 'muted'}">${Math.abs(v.deposit_usd) > 0.005 ? fmtSignUsd(v.deposit_usd, 2) : '--'}</td>
+        <td class="num ${pnlCls(v.trading_delta_usd)}"><b>${fmtSignUsd(v.trading_delta_usd, 2)}</b></td>
+        <td class="num muted">${(v.share_pct || 0).toFixed(1)}%</td>
+      </tr>
+    `).join('')
+    : '<tr><td colspan="6" class="muted">该日暂无分交易所快照</td></tr>';
+
+  document.getElementById('dVenuesFoot').innerHTML = venues.length ? `
+    <tr>
+      <td>合计</td>
+      <td class="num">${fmtUsd(sumOpen, 2)}</td>
+      <td class="num">${fmtUsd(sumClose, 2)}</td>
+      <td class="num">${Math.abs(sumDep) > 0.005 ? fmtSignUsd(sumDep, 2) : '--'}</td>
+      <td class="num ${pnlCls(sumTrd)}">${fmtSignUsd(sumTrd, 2)}</td>
+      <td class="num">100.0%</td>
+    </tr>` : '';
+
+  const cfStrip = document.getElementById('dCashFlowsStrip');
+  const cfs = rep.cash_flows || [];
+  if (cfs.length) {
+    cfStrip.style.display = 'flex';
+    cfStrip.innerHTML = `<span class="muted" style="font-weight:600;">当日出入金/校准:</span>` + cfs.map(f => {
+      const signed = f.flow_type === 'withdrawal' ? -Math.abs(f.amount_usd) : f.amount_usd;
+      const tLbl = f.flow_type === 'deposit' ? '入金' : (f.flow_type === 'withdrawal' ? '出金' : '校准');
+      return `<span class="cf-chip"><span>${tLbl}</span><b>${escHtml(f.venue)}</b><span class="${pnlCls(signed)}">${fmtSignUsd(signed, 2)}</span></span>`;
+    }).join('');
+  } else {
+    cfStrip.style.display = 'none';
+  }
+}
+
+async function loadDailyReport(dateParam) {
+  if (dateParam) STATE.dailyDate = dateParam;
+  const q = encodeURIComponent(STATE.dailyDate || 'today');
+  const rep = await fetchJson(`./api/daily-report?date=${q}`);
+  renderDailyReport(rep);
+}
+
+function selectDailyDate(dateParam) {
+  STATE.dailyDate = dateParam;
+  loadDailyReport(dateParam).catch(e => {
+    document.getElementById('footStatus').textContent = '每日复盘加载失败: ' + e.message;
+  });
+}
+
+function stepDailyDate(delta) {
+  const rep = STATE.dailyReport;
+  if (!rep) return;
+  const target = delta < 0 ? rep.prev_date : rep.next_date;
+  if (target) selectDailyDate(target);
+}
+
+function jumpToDaily(dateStr) {
+  selectDailyDate(dateStr);
+  const el = document.getElementById('daily');
+  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
 async function loadPeriods() {
   const start = document.getElementById('startDate').value;
   const end = document.getElementById('endDate').value;
@@ -935,12 +1434,14 @@ async function loadPeriods() {
 
 async function loadAll() {
   try {
-    const [sum, cf] = await Promise.all([
+    const [sum, cf, rep] = await Promise.all([
       fetchJson('./api/summary'),
       fetchJson('./api/cashflows?limit=100'),
+      fetchJson(`./api/daily-report?date=${encodeURIComponent(STATE.dailyDate || 'today')}`),
     ]);
     renderSummary(sum);
     renderCashFlows(cf.cash_flows || []);
+    renderDailyReport(rep);
     await loadPeriods();
   } catch (e) {
     document.getElementById('footStatus').textContent = '加载失败: ' + e.message;
@@ -1012,6 +1513,14 @@ async function deleteCashFlow(id) {
     alert('删除失败: ' + e.message);
   }
 }
+
+(function initFromQuery() {
+  try {
+    const qs = new URLSearchParams(window.location.search);
+    const d = qs.get('date');
+    if (d) STATE.dailyDate = d;
+  } catch (e) {}
+})();
 
 loadAll();
 setInterval(loadAll, 30000);

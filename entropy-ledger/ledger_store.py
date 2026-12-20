@@ -18,6 +18,7 @@ import glob
 import io
 import json
 import math
+import re
 import sqlite3
 import threading
 import time
@@ -52,12 +53,29 @@ CATEGORY_LABELS = {
 # Deduplicated 6+1 real capital pools
 VENUE_LABELS = {
     "arcus": "Arcus (套利+刷量)",
-    "bulk": "Bulk (网格+刷量)",
+    "bulk": "Bulk (网格+套利+刷量)",
     "hl-arb": "Hyperliquid (套利统一)",
     "lighter-main": "Lighter-Main (套利+刷量)",
     "lighter-rh": "Lighter-RH (套利+刷量)",
     "hl-grid": "Hyperliquid (网格独立)",
     "popdex": "PopDEX (套利+刷量)",
+}
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+CARRY_CLOSE_LOG_RE = re.compile(
+    r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+.*?\[CARRY-CLOSE-OK\]\s+([A-Z0-9]+)\b.*?rt_basis_net=([+-]?\d+(?:\.\d+)?)bp\s*\|\s*est_funding=\$([+-]?\d+(?:\.\d+)?)"
+)
+ARB_CLOSE_REASON_CN = {
+    "apr_decay": "费率衰减",
+    "apr_decay_live": "持续低息",
+    "basis_take_profit": "基差止盈",
+    "smart_rotation": "智能换仓",
+    "funding_flip": "费率反转",
+    "liq_distance_guard": "强平保护",
+    "low_venue_margin_guard": "保证金保护",
+    "short_squeeze_guard": "防爆空保护",
+    "long_crash_guard": "防爆多保护",
+    "emergency": "紧急平仓",
 }
 
 
@@ -1550,3 +1568,605 @@ class LedgerStore:
                 p["volume_usd"],
             ])
         return buf.getvalue()
+
+    def _date_bounds_ms(self, date_cst: str) -> tuple[int, int]:
+        dt = datetime.strptime(date_cst, "%Y-%m-%d").replace(tzinfo=CST_TZ)
+        start_ms = int(dt.timestamp() * 1000)
+        end_ms = int((dt + timedelta(days=1)).timestamp() * 1000)
+        return start_ms, end_ms
+
+    def _load_arb_close_log_index(self) -> list[tuple[float, str, float, float]]:
+        rows: list[tuple[float, str, float, float]] = []
+        log_path = self.arb_logs_dir / "run-24h.log"
+        if not log_path.exists():
+            return rows
+        try:
+            with log_path.open("r", encoding="utf-8", errors="replace") as fh:
+                for raw in fh:
+                    if "CARRY-CLOSE-OK" not in raw:
+                        continue
+                    ln = ANSI_RE.sub("", raw)
+                    m = CARRY_CLOSE_LOG_RE.search(ln)
+                    if not m:
+                        continue
+                    ts_s = datetime.fromisoformat(m.group(1).replace("Z", "+00:00")).timestamp()
+                    rows.append((ts_s, m.group(2).upper(), float(m.group(3)), float(m.group(4))))
+        except OSError:
+            pass
+        return rows
+
+    def _arb_daily_attribution(self, date_cst: str, start_ms: int, end_ms: int, arb_total_pnl: float) -> dict[str, Any]:
+        close_idx = self._load_arb_close_log_index()
+        trades_files = sorted(self.arb_logs_dir.glob("archive-*/trades.jsonl"))
+        live_tf = self.arb_logs_dir / "trades.jsonl"
+        if live_tf.exists():
+            trades_files.append(live_tf)
+
+        seen_ts: set[tuple[int, str]] = set()
+        open_cnt = 0
+        close_cnt = 0
+        sniper_cnt = 0
+        open_fees = 0.0
+        sniper_pnl = 0.0
+        by_sym: dict[str, dict[str, Any]] = {}
+        close_events: list[dict[str, Any]] = []
+
+        for tf in trades_files:
+            try:
+                with tf.open("r", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            t = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        ts_us = int(t.get("ts_us") or 0)
+                        ts_ms = ts_us // 1000
+                        if not (start_ms <= ts_ms < end_ms):
+                            continue
+                        sym = str(t.get("symbol") or "").upper()
+                        key = (ts_us, sym)
+                        if key in seen_ts:
+                            continue
+                        seen_ts.add(key)
+                        qty = float(t.get("qty") or 0.0)
+                        px = float(t.get("maker_px") or 0.0)
+                        ntl = qty * px
+                        fees = float(t.get("maker_fee_usd") or 0.0) + float(t.get("hedge_fee_usd") or 0.0)
+                        note = str(t.get("hedge_err") or "").strip()
+
+                        if note.startswith("CARRY_OPEN"):
+                            open_cnt += 1
+                            open_fees += fees
+                        elif note.startswith("CARRY_CLOSE"):
+                            close_cnt += 1
+                            inner = note[len("CARRY_CLOSE"):].strip().strip("()")
+                            reason_raw = inner.split(":", 1)[0].strip()
+                            exec_mode = inner.split(":", 1)[1].strip() if ":" in inner else ""
+                            reason_cn = ARB_CLOSE_REASON_CN.get(reason_raw, reason_raw or "平仓")
+
+                            if t.get("realized_pnl_usd") is not None:
+                                tot_pnl = float(t["realized_pnl_usd"])
+                                fund_usd = float(t.get("realized_funding_usd") or 0.0)
+                                basis_usd = float(t.get("realized_basis_net_usd") or (tot_pnl - fund_usd))
+                            else:
+                                net_bps = t.get("net_edge_bps")
+                                basis_usd = (ntl * float(net_bps) / 1e4) if (ntl > 0 and net_bps is not None) else 0.0
+                                fund_usd = 0.0
+                                t_s = ts_us / 1e6
+                                best_dt = 5.0
+                                for c_ts, c_sym, c_rt_bps, c_fund in close_idx:
+                                    dt = abs(c_ts - t_s)
+                                    if c_sym == sym and dt < best_dt:
+                                        best_dt = dt
+                                        fund_usd = c_fund
+                                        if ntl > 0:
+                                            basis_usd = ntl * c_rt_bps / 1e4
+                                tot_pnl = basis_usd + fund_usd
+
+                            close_events.append({
+                                "ts_ms": ts_ms,
+                                "symbol": sym,
+                                "venues": f"{t.get('maker_venue', '')}→{t.get('hedge_venue', '')}",
+                                "reason": f"{reason_cn}·{exec_mode}" if exec_mode else reason_cn,
+                                "notional_usd": round(ntl, 2),
+                                "funding_usd": round(fund_usd, 4),
+                                "basis_net_usd": round(basis_usd, 4),
+                                "pnl_usd": round(tot_pnl, 4),
+                            })
+                            agg = by_sym.setdefault(sym, {
+                                "symbol": sym,
+                                "closes": 0,
+                                "notional_usd": 0.0,
+                                "funding_usd": 0.0,
+                                "basis_net_usd": 0.0,
+                                "pnl_usd": 0.0,
+                                "reasons": [],
+                            })
+                            agg["closes"] += 1
+                            agg["notional_usd"] += ntl
+                            agg["funding_usd"] += fund_usd
+                            agg["basis_net_usd"] += basis_usd
+                            agg["pnl_usd"] += tot_pnl
+                            if reason_cn not in agg["reasons"]:
+                                agg["reasons"].append(reason_cn)
+                        else:
+                            sniper_cnt += 1
+                            net_bps = t.get("net_edge_bps")
+                            if ntl > 0 and net_bps is not None:
+                                sniper_pnl += ntl * float(net_bps) / 1e4
+            except OSError:
+                continue
+
+        closed_pnl_sum = sum(x["pnl_usd"] for x in by_sym.values())
+        closed_fund_sum = sum(x["funding_usd"] for x in by_sym.values())
+        closed_basis_sum = sum(x["basis_net_usd"] for x in by_sym.values())
+        open_mtm_residual = arb_total_pnl - closed_pnl_sum - sniper_pnl
+
+        sources = []
+        for sym, agg in sorted(by_sym.items(), key=lambda kv: abs(kv[1]["pnl_usd"]), reverse=True):
+            r_str = "/".join(agg["reasons"][:2])
+            sources.append({
+                "label": f"{sym} 平仓 ({agg['closes']}笔 · {r_str})",
+                "detail": f"息 {agg['funding_usd']:+.2f} · 基差&费 {agg['basis_net_usd']:+.2f} · 量 ${agg['notional_usd']:.0f}",
+                "pnl_usd": round(agg["pnl_usd"], 4),
+                "funding_usd": round(agg["funding_usd"], 4),
+                "basis_net_usd": round(agg["basis_net_usd"], 4),
+                "kind": "close",
+            })
+        if sniper_cnt > 0:
+            sources.append({
+                "label": f"Mode B 美股狙击 ({sniper_cnt}笔)",
+                "detail": "日内高频基差套利净收益",
+                "pnl_usd": round(sniper_pnl, 4),
+                "kind": "sniper",
+            })
+        if abs(open_mtm_residual) >= 0.01 or not sources:
+            sources.append({
+                "label": "在仓浮盈 / 未结基差与资费变动",
+                "detail": f"当日新开 {open_cnt} 笔 (入场费约 ${open_fees:.2f}) + 持仓实时基差/资费波动",
+                "pnl_usd": round(open_mtm_residual, 4),
+                "kind": "open_mtm",
+            })
+
+        return {
+            "open_count": open_cnt,
+            "close_count": close_cnt,
+            "sniper_count": sniper_cnt,
+            "closed_pnl_usd": round(closed_pnl_sum, 4),
+            "closed_funding_usd": round(closed_fund_sum, 4),
+            "closed_basis_net_usd": round(closed_basis_sum, 4),
+            "open_mtm_residual_usd": round(open_mtm_residual, 4),
+            "sources": sources,
+            "close_events": sorted(close_events, key=lambda x: x["ts_ms"], reverse=True)[:15],
+        }
+
+    def _vol_daily_attribution(self, start_ms: int, end_ms: int) -> dict[str, Any]:
+        if not self.vol_db_path.exists():
+            return {"gross_spread_usd": 0.0, "fees_usd": 0.0, "funding_usd": 0.0, "wear_bps": 0.0, "cpm_usd_per_m": 0.0, "sources": []}
+        by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        tot_vol = 0.0
+        tot_gross = 0.0
+        tot_fee = 0.0
+        tot_fund = 0.0
+        tot_net = 0.0
+        try:
+            conn = sqlite3.connect(f"file:{self.vol_db_path}?mode=ro", uri=True, timeout=3.0)
+            cur = conn.execute(
+                """
+                SELECT task_id, symbol, target_volume_usd, net_pnl_usd, record_json
+                FROM cycles
+                WHERE phase = 'SETTLED' AND target_volume_usd > 0
+                  AND settled_ts_ms >= ? AND settled_ts_ms < ?
+                """,
+                (start_ms, end_ms),
+            )
+            for task_id, sym, tvol, net_pnl, rec_raw in cur.fetchall():
+                rec = {}
+                try:
+                    rec = json.loads(rec_raw or "{}")
+                except Exception:
+                    pass
+                gross = float(rec.get("gross_spread_pnl_usd") or 0.0)
+                fee = float(rec.get("primary_fee_usd") or 0.0) + float(rec.get("hedge_fee_usd") or 0.0)
+                fund = float(rec.get("est_funding_pnl_usd") or 0.0)
+                tvol_f = float(tvol or 0.0)
+                net_f = float(net_pnl or 0.0)
+                tot_vol += tvol_f
+                tot_gross += gross
+                tot_fee += fee
+                tot_fund += fund
+                tot_net += net_f
+                agg = by_key.setdefault((str(task_id), str(sym)), {
+                    "task_id": str(task_id),
+                    "symbol": str(sym),
+                    "cycles": 0,
+                    "volume_usd": 0.0,
+                    "gross_usd": 0.0,
+                    "fee_usd": 0.0,
+                    "funding_usd": 0.0,
+                    "pnl_usd": 0.0,
+                })
+                agg["cycles"] += 1
+                agg["volume_usd"] += tvol_f
+                agg["gross_usd"] += gross
+                agg["fee_usd"] += fee
+                agg["funding_usd"] += fund
+                agg["pnl_usd"] += net_f
+            conn.close()
+        except Exception:
+            pass
+
+        wear_bps = (-tot_net / tot_vol * 1e4) if tot_vol > 1e-6 else 0.0
+        cpm = (-tot_net / tot_vol * 1e6) if tot_vol > 1e-6 else 0.0
+        sources = []
+        for agg in sorted(by_key.values(), key=lambda x: abs(x["pnl_usd"]), reverse=True):
+            wb = (-agg["pnl_usd"] / agg["volume_usd"] * 1e4) if agg["volume_usd"] > 1e-6 else 0.0
+            sources.append({
+                "label": f"{agg['symbol']} ({agg['task_id']})",
+                "detail": f"{agg['cycles']}轮 · 有效量 ${agg['volume_usd']:,.0f} · 磨损 {wb:.2f}bp (价差 {agg['gross_usd']:+.2f} / 费 -${agg['fee_usd']:.2f} / 息 {agg['funding_usd']:+.3f})",
+                "pnl_usd": round(agg["pnl_usd"], 4),
+                "volume_usd": round(agg["volume_usd"], 2),
+                "wear_bps": round(wb, 2),
+                "kind": "vol_sym",
+            })
+        return {
+            "gross_spread_usd": round(tot_gross, 4),
+            "fees_usd": round(tot_fee, 4),
+            "funding_usd": round(tot_fund, 4),
+            "wear_bps": round(wear_bps, 2),
+            "cpm_usd_per_m": round(cpm, 1),
+            "sources": sources,
+        }
+
+    def _grid_daily_attribution(
+        self, start_ms: int, end_ms: int, open_snap: dict | None, close_snap: dict | None, grid_total_pnl: float
+    ) -> dict[str, Any]:
+        realized_delta = 0.0
+        unrealized_delta = 0.0
+        funding_delta = 0.0
+        fees_delta = 0.0
+        if open_snap and close_snap:
+            realized_delta = float(close_snap.get("grid_realized_usd") or 0.0) - float(open_snap.get("grid_realized_usd") or 0.0)
+            unrealized_delta = float(close_snap.get("grid_unrealized_usd") or 0.0) - float(open_snap.get("grid_unrealized_usd") or 0.0)
+            funding_delta = float(close_snap.get("grid_funding_usd") or 0.0) - float(open_snap.get("grid_funding_usd") or 0.0)
+            fees_delta = float(close_snap.get("grid_fees_usd") or 0.0) - float(open_snap.get("grid_fees_usd") or 0.0)
+
+        per_grid: dict[str, dict[str, Any]] = {}
+        if self.grid_db_path.exists():
+            try:
+                conn = sqlite3.connect(f"file:{self.grid_db_path}?mode=ro", uri=True, timeout=3.0)
+                for gid, venue, sym, status in conn.execute("SELECT id, venue, symbol, status FROM grids").fetchall():
+                    per_grid[str(gid)] = {
+                        "grid_id": str(gid),
+                        "venue": str(venue),
+                        "symbol": str(sym),
+                        "status": str(status),
+                        "fills": 0,
+                        "buys": 0,
+                        "sells": 0,
+                        "volume_usd": 0.0,
+                        "fee_usd": 0.0,
+                        "funding_usd": 0.0,
+                    }
+                for gid, venue, sym, side, px, qty, fee in conn.execute(
+                    "SELECT grid_id, venue, symbol, side, price, qty, fee_usd FROM fills WHERE ts_ms >= ? AND ts_ms < ?",
+                    (start_ms, end_ms),
+                ).fetchall():
+                    g = per_grid.setdefault(str(gid), {
+                        "grid_id": str(gid),
+                        "venue": str(venue),
+                        "symbol": str(sym),
+                        "status": "",
+                        "fills": 0,
+                        "buys": 0,
+                        "sells": 0,
+                        "volume_usd": 0.0,
+                        "fee_usd": 0.0,
+                        "funding_usd": 0.0,
+                    })
+                    g["fills"] += 1
+                    if str(side).lower() == "buy":
+                        g["buys"] += 1
+                    else:
+                        g["sells"] += 1
+                    g["volume_usd"] += abs(float(px or 0.0) * float(qty or 0.0))
+                    g["fee_usd"] += float(fee or 0.0)
+                for gid, amt in conn.execute(
+                    "SELECT grid_id, amount_usd FROM funding_payments WHERE grid_id IS NOT NULL AND ts_ms >= ? AND ts_ms < ?",
+                    (start_ms, end_ms),
+                ).fetchall():
+                    if str(gid) in per_grid:
+                        per_grid[str(gid)]["funding_usd"] += float(amt or 0.0)
+                conn.close()
+            except Exception:
+                pass
+
+        sources = []
+        active_fill_syms = [f"{g['venue']}·{g['symbol']}({g['fills']}笔)" for g in per_grid.values() if g["fills"] > 0]
+        if abs(realized_delta) >= 0.005 or active_fill_syms:
+            sources.append({
+                "label": "网格套利已实现收益",
+                "detail": "成交标的: " + (", ".join(active_fill_syms) if active_fill_syms else "当日无新配对成交"),
+                "pnl_usd": round(realized_delta, 4),
+                "kind": "grid_realized",
+            })
+        if abs(unrealized_delta) >= 0.005:
+            held_syms = [f"{g['venue']}·{g['symbol']}" for g in per_grid.values()]
+            sources.append({
+                "label": "网格持仓未实现浮盈变动",
+                "detail": "持仓市值随标的价格波动 (" + (", ".join(held_syms) if held_syms else "活跃网格") + ")",
+                "pnl_usd": round(unrealized_delta, 4),
+                "kind": "grid_unrealized",
+            })
+        if abs(funding_delta) >= 0.005:
+            f_parts = [f"{g['symbol']} {g['funding_usd']:+.3f}" for g in per_grid.values() if abs(g["funding_usd"]) >= 0.001]
+            sources.append({
+                "label": "网格持仓资金费",
+                "detail": ", ".join(f_parts) if f_parts else "永续合约定时资费结算",
+                "pnl_usd": round(funding_delta, 4),
+                "kind": "grid_funding",
+            })
+        if not sources:
+            sources.append({
+                "label": "网格当日综合变动",
+                "detail": "无显著成交或持仓变动",
+                "pnl_usd": round(grid_total_pnl, 4),
+                "kind": "grid_other",
+            })
+
+        return {
+            "realized_delta_usd": round(realized_delta, 4),
+            "unrealized_delta_usd": round(unrealized_delta, 4),
+            "funding_delta_usd": round(funding_delta, 4),
+            "fees_delta_usd": round(fees_delta, 4),
+            "grids": list(per_grid.values()),
+            "sources": sources,
+        }
+
+    def get_daily_report(self, date_cst: str | None = None) -> dict[str, Any]:
+        """Detailed single-day review report for Today / Yesterday / any historical CST date."""
+        today = today_cst()
+        yesterday = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+        req = (date_cst or "").strip().lower()
+        if not req or req == "today":
+            target = today
+        elif req == "yesterday":
+            target = yesterday
+        else:
+            target = date_cst.strip()
+            datetime.strptime(target, "%Y-%m-%d")  # validate format
+
+        start_ms, end_ms = self._date_bounds_ms(target)
+        with self._lock:
+            avail = [
+                r["date_cst"]
+                for r in self.conn.execute(
+                    "SELECT DISTINCT date_cst FROM daily_ledger ORDER BY date_cst DESC"
+                ).fetchall()
+            ]
+            dl_rows = {
+                r["category"]: dict(r)
+                for r in self.conn.execute(
+                    "SELECT * FROM daily_ledger WHERE date_cst = ?", (target,)
+                ).fetchall()
+            }
+            # Opening snapshot: prefer previous day's last snapshot (matches daily_ledger continuity), else today's first
+            prev_last = self.conn.execute(
+                "SELECT * FROM snapshots WHERE date_cst < ? ORDER BY ts_ms DESC LIMIT 1",
+                (target,),
+            ).fetchone()
+            day_snaps = [
+                dict(r)
+                for r in self.conn.execute(
+                    "SELECT * FROM snapshots WHERE date_cst = ? ORDER BY ts_ms ASC",
+                    (target,),
+                ).fetchall()
+            ]
+            flows = [
+                dict(r)
+                for r in self.conn.execute(
+                    """
+                    SELECT id, ts_ms, date_cst, flow_type, category, venue, amount_usd, note
+                    FROM cash_flows
+                    WHERE date_cst = ?
+                    ORDER BY ts_ms ASC, id ASC
+                    """,
+                    (target,),
+                ).fetchall()
+            ]
+
+        open_snap = dict(prev_last) if prev_last else (day_snaps[0] if day_snaps else None)
+        close_snap = day_snaps[-1] if day_snaps else open_snap
+
+        def _cat_row(cat: str) -> dict[str, Any]:
+            r = dl_rows.get(cat) or {}
+            return {
+                "open_equity_usd": round(float(r.get("open_equity_usd") or 0.0), 4),
+                "close_equity_usd": round(float(r.get("close_equity_usd") or 0.0), 4),
+                "net_deposit_usd": round(float(r.get("net_deposit_usd") or 0.0), 4),
+                "adjustment_usd": round(float(r.get("adjustment_usd") or 0.0), 4),
+                "pnl_usd": round(float(r.get("pnl_usd") or 0.0), 4),
+                "roi_pct": round(float(r.get("roi_pct") or 0.0), 4),
+                "fees_usd": round(float(r.get("fees_usd") or 0.0), 4),
+                "funding_usd": round(float(r.get("funding_usd") or 0.0), 4),
+                "volume_usd": round(float(r.get("volume_usd") or 0.0), 2),
+                "trades_count": int(r.get("trades_count") or 0),
+            }
+
+        p_row = _cat_row("portfolio")
+        a_row = _cat_row("arb")
+        v_row = _cat_row("vol")
+        g_row = _cat_row("grid")
+
+        # Per-venue capital changes (open -> close, deposits separated from trading/transfer delta)
+        open_v: dict[str, float] = {}
+        close_v: dict[str, float] = {}
+        try:
+            if open_snap and open_snap.get("venues_json"):
+                open_v = json.loads(open_snap["venues_json"])
+        except Exception:
+            pass
+        try:
+            if close_snap and close_snap.get("venues_json"):
+                close_v = json.loads(close_snap["venues_json"])
+        except Exception:
+            pass
+        if not close_v and dl_rows.get("portfolio", {}).get("venues_close_json"):
+            try:
+                close_v = json.loads(dl_rows["portfolio"]["venues_close_json"])
+            except Exception:
+                pass
+
+        venue_dep: dict[str, float] = defaultdict(float)
+        for fl in flows:
+            vslug = str(fl.get("venue") or "").strip().lower()
+            amt = float(fl.get("amount_usd") or 0.0)
+            if fl.get("flow_type") == "deposit":
+                venue_dep[vslug] += abs(amt)
+            elif fl.get("flow_type") == "withdrawal":
+                venue_dep[vslug] -= abs(amt)
+
+        all_venues = sorted(
+            set(open_v.keys()) | set(close_v.keys()) | set(venue_dep.keys()),
+            key=lambda k: float(close_v.get(k) or 0.0),
+            reverse=True,
+        )
+        tot_close_v = sum(float(close_v.get(k) or 0.0) for k in all_venues)
+        venues_table = []
+        for vk in all_venues:
+            if not vk or vk == "other":
+                continue
+            ov = float(open_v.get(vk) or 0.0)
+            cv = float(close_v.get(vk) or 0.0)
+            dep = float(venue_dep.get(vk) or 0.0)
+            raw_d = cv - ov
+            trd_d = raw_d - dep
+            venues_table.append({
+                "venue": vk,
+                "label": VENUE_LABELS.get(vk, vk),
+                "open_usd": round(ov, 2),
+                "close_usd": round(cv, 2),
+                "raw_delta_usd": round(raw_d, 2),
+                "deposit_usd": round(dep, 2),
+                "trading_delta_usd": round(trd_d, 2),
+                "share_pct": round((cv / tot_close_v * 100.0) if tot_close_v > 1e-6 else 0.0, 1),
+            })
+
+        # Intraday equity curve (adjusted for intraday deposit/withdrawal timestamps so curve shows true PnL path)
+        intraday_series = []
+        if day_snaps:
+            base_eq = p_row["open_equity_usd"] if p_row["open_equity_usd"] > 0 else float(day_snaps[0]["portfolio_equity_usd"])
+            # Parse venue maps & filter out transient single-venue API-dropout snapshots (e.g. 6/7 venues polled)
+            parsed_snaps: list[tuple[int, float, dict[str, float]]] = []
+            for s in day_snaps:
+                try:
+                    vj = json.loads(s.get("venues_json") or "{}")
+                except Exception:
+                    vj = {}
+                parsed_snaps.append((int(s["ts_ms"]), float(s["portfolio_equity_usd"]), vj))
+            max_vcnt = max((len(vj) for _, _, vj in parsed_snaps), default=0)
+            if max_vcnt >= 3:
+                snap_venues = [row for row in parsed_snaps if len(row[2]) >= max_vcnt]
+                if not snap_venues:
+                    snap_venues = parsed_snaps
+            else:
+                snap_venues = parsed_snaps
+
+            # Align each cash flow's effective timestamp to the exact snapshot where the venue (or total equity) jumped,
+            # so a deposit recorded a few minutes after on-chain arrival never creates a false spike in the intraday chart.
+            eff_flows: list[tuple[int, float]] = []
+            for fl in flows:
+                ftype = fl.get("flow_type")
+                if ftype not in ("deposit", "withdrawal"):
+                    continue
+                signed = abs(float(fl.get("amount_usd") or 0.0)) * (1.0 if ftype == "deposit" else -1.0)
+                if abs(signed) < 1e-6:
+                    continue
+                vslug = str(fl.get("venue") or "").strip().lower()
+                eff_ts = int(fl.get("ts_ms") or start_ms)
+                best_diff = None
+                best_ts = None
+                for i in range(1, len(snap_venues)):
+                    ts_cur, eq_cur, vj_cur = snap_venues[i]
+                    _, eq_prev, vj_prev = snap_venues[i - 1]
+                    if vslug and vslug in vj_cur and vslug in vj_prev:
+                        step_d = float(vj_cur[vslug]) - float(vj_prev[vslug])
+                    else:
+                        step_d = eq_cur - eq_prev
+                    if step_d * signed > 0 and abs(step_d - signed) <= max(20.0, abs(signed) * 0.25):
+                        diff = abs(step_d - signed)
+                        if best_diff is None or diff < best_diff:
+                            best_diff = diff
+                            best_ts = ts_cur
+                if best_ts is not None:
+                    eff_ts = best_ts
+                eff_flows.append((eff_ts, signed))
+
+            step = max(1, len(snap_venues) // 120)
+            sampled = snap_venues[::step]
+            if sampled[-1] is not snap_venues[-1]:
+                sampled.append(snap_venues[-1])
+            for ts_ms, eq_raw, _ in sampled:
+                cum_dep = sum(amt for fts, amt in eff_flows if fts <= ts_ms)
+                adj_pnl = eq_raw - base_eq - cum_dep
+                intraday_series.append([
+                    ts_ms,
+                    round(eq_raw, 2),
+                    round(adj_pnl, 2),
+                ])
+
+        # Concrete PnL attribution for the 3 engines
+        arb_attr = self._arb_daily_attribution(target, start_ms, end_ms, a_row["pnl_usd"])
+        vol_attr = self._vol_daily_attribution(start_ms, end_ms)
+        grid_attr = self._grid_daily_attribution(start_ms, end_ms, open_snap, close_snap, g_row["pnl_usd"])
+
+        # Unified Top PnL Drivers across all 3 engines
+        drivers = []
+        for s in arb_attr["sources"]:
+            drivers.append({"service": "arb", "service_label": "套利", "title": s["label"], "detail": s["detail"], "pnl_usd": s["pnl_usd"]})
+        for s in vol_attr["sources"]:
+            drivers.append({"service": "vol", "service_label": "刷量", "title": s["label"], "detail": s["detail"], "pnl_usd": s["pnl_usd"]})
+        for s in grid_attr["sources"]:
+            drivers.append({"service": "grid", "service_label": "网格", "title": s["label"], "detail": s["detail"], "pnl_usd": s["pnl_usd"]})
+        drivers.sort(key=lambda x: abs(x["pnl_usd"]), reverse=True)
+        max_abs = max((abs(d["pnl_usd"]) for d in drivers), default=1.0) or 1.0
+        for d in drivers:
+            d["bar_pct"] = round(min(100.0, abs(d["pnl_usd"]) / max_abs * 100.0), 1)
+
+        # Previous / Next calendar dates
+        t_dt = datetime.strptime(target, "%Y-%m-%d")
+        prev_d = (t_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+        next_d = (t_dt + timedelta(days=1)).strftime("%Y-%m-%d")
+        strat_sum = round(a_row["pnl_usd"] + v_row["pnl_usd"] + g_row["pnl_usd"], 4)
+        reconcile_gap = round(p_row["pnl_usd"] - strat_sum, 4)
+
+        return {
+            "date_cst": target,
+            "today_cst": today,
+            "yesterday_cst": yesterday,
+            "is_today": target == today,
+            "is_yesterday": target == yesterday,
+            "prev_date": prev_d,
+            "next_date": next_d if next_d <= today else None,
+            "available_dates": avail,
+            "has_data": bool(dl_rows or day_snaps),
+            "total": {
+                **p_row,
+                "raw_change_usd": round(p_row["close_equity_usd"] - p_row["open_equity_usd"], 4),
+                "strategy_sum_pnl_usd": strat_sum,
+                "reconcile_gap_usd": reconcile_gap,
+                "snapshots_count": len(day_snaps),
+                "intraday_series": intraday_series,
+            },
+            "services": {
+                "arb": {**a_row, **arb_attr},
+                "vol": {**v_row, **vol_attr},
+                "grid": {**g_row, **grid_attr},
+            },
+            "venues": venues_table,
+            "cash_flows": flows,
+            "top_drivers": drivers[:16],
+        }

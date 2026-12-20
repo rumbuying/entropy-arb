@@ -110,6 +110,14 @@ class LedgerHandler(BaseHTTPRequestHandler):
             self._send_json(200, STORE.get_summary())
             return
 
+        if path == "/api/daily-report":
+            try:
+                dt = (qs.get("date") or [None])[0] or None
+                self._send_json(200, STORE.get_daily_report(date_cst=dt))
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
         if path == "/api/periods":
             gran = (qs.get("granularity") or ["day"])[0]
             start = (qs.get("start") or [None])[0] or None
