@@ -32,6 +32,15 @@ pub struct TradeLogRecord {
     pub fill_to_hedge_done_ms: f64,
     pub hedge_ok: bool,
     pub hedge_err: Option<String>,
+    /// Final realized total net PnL (USD) for closing trades (`realized_basis_net_usd + realized_funding_usd`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realized_pnl_usd: Option<f64>,
+    /// Cumulative accrued funding (USD) attributed to this closed position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realized_funding_usd: Option<f64>,
+    /// Round-trip net basis & fees PnL (USD) attributed to this closed position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realized_basis_net_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

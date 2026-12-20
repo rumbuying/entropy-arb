@@ -579,6 +579,38 @@ def parse_daily_summary(current_equity: dict) -> dict:
     return res
 
 
+CARRY_CLOSE_LOG_RE = re.compile(
+    r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+.*?\[CARRY-CLOSE-OK\]\s+([A-Z0-9]+)\b.*?rt_basis_net=([+-]?\d+(?:\.\d+)?)bp\s*\|\s*est_funding=\$([+-]?\d+(?:\.\d+)?)"
+)
+_CLOSE_FUNDING_CACHE: dict = {"sig": None, "rows": []}
+
+
+def _load_close_funding_index() -> list[tuple[float, str, float, float]]:
+    log_path = LOGS_DIR / "run-24h.log"
+    sig = _file_sig(log_path)
+    if sig is None:
+        return []
+    if _CLOSE_FUNDING_CACHE["sig"] == sig:
+        return _CLOSE_FUNDING_CACHE["rows"]
+    rows: list[tuple[float, str, float, float]] = []
+    try:
+        with log_path.open("r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                if "CARRY-CLOSE-OK" not in raw:
+                    continue
+                ln = strip_ansi(raw)
+                m = CARRY_CLOSE_LOG_RE.search(ln)
+                if not m:
+                    continue
+                ts_s = datetime.fromisoformat(m.group(1).replace("Z", "+00:00")).timestamp()
+                rows.append((ts_s, m.group(2).upper(), float(m.group(3)), float(m.group(4))))
+    except OSError:
+        pass
+    _CLOSE_FUNDING_CACHE["sig"] = sig
+    _CLOSE_FUNDING_CACHE["rows"] = rows
+    return rows
+
+
 def parse_trades_and_markouts() -> tuple[dict, dict, dict]:
     tr_path = LOGS_DIR / "trades.jsonl"
     mo_path = LOGS_DIR / "markouts.jsonl"
@@ -644,6 +676,8 @@ def parse_trades_and_markouts() -> tuple[dict, dict, dict]:
             "avg_markout_5s_bps": avg(m_by_sym.get(sym, [])),
         }
 
+    close_idx = _load_close_funding_index()
+
     def _classify_trade(t: dict) -> dict:
         row = dict(t)
         note = str(t.get("hedge_err") or "").strip()
@@ -686,6 +720,26 @@ def parse_trades_and_markouts() -> tuple[dict, dict, dict]:
                 )
                 else "close"
             )
+            if row.get("realized_pnl_usd") is None:
+                qty = float(t.get("qty") or 0.0)
+                px = float(t.get("maker_px") or 0.0)
+                ntl = qty * px
+                net_bps = t.get("net_edge_bps")
+                basis_usd = (ntl * float(net_bps) / 1e4) if (ntl > 0 and net_bps is not None) else 0.0
+                fund_usd = 0.0
+                t_s = float(t.get("ts_us") or 0.0) / 1e6
+                sym_u = str(t.get("symbol") or "").upper()
+                best_dt = 5.0
+                for c_ts, c_sym, c_rt_bps, c_fund in close_idx:
+                    dt = abs(c_ts - t_s)
+                    if c_sym == sym_u and dt < best_dt:
+                        best_dt = dt
+                        fund_usd = c_fund
+                        if ntl > 0:
+                            basis_usd = ntl * c_rt_bps / 1e4
+                row["realized_basis_net_usd"] = round(basis_usd, 4)
+                row["realized_funding_usd"] = round(fund_usd, 4)
+                row["realized_pnl_usd"] = round(basis_usd + fund_usd, 4)
         else:
             row["action"] = "sniper"
             row["action_label"] = "狙击"

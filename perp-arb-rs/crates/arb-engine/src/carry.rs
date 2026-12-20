@@ -3736,6 +3736,9 @@ impl FundingCarryEngine {
                 if leg1_was_maker { "maker" } else { "taker" },
                 q.live_apr_pct
             )),
+            realized_pnl_usd: None,
+            realized_funding_usd: None,
+            realized_basis_net_usd: None,
         });
 
         let pos = CarryPosition {
@@ -4016,6 +4019,11 @@ impl FundingCarryEngine {
             out2.filled_qty * venue_price_to_usd(v2, px2, usdt_fx) * (spec2.taker_fee_bps / 1e4);
 
         let closed_matched = filled1.min(out2.filled_qty);
+        let closed_frac = (closed_matched / qty.max(1e-12)).clamp(0.0, 1.0);
+        let closed_notional_usd = closed_matched * 0.5 * (short_close_usd + long_close_usd);
+        let realized_basis_net_usd = closed_notional_usd * (net_rt_bps / 1e4);
+        let realized_funding_usd = pos.est_cum_funding_usd * closed_frac;
+        let realized_pnl_usd = realized_basis_net_usd + realized_funding_usd;
         self.telemetry.record_trade(TradeLogRecord {
             ts_us: now_us(),
             symbol: pos.symbol.clone(),
@@ -4039,6 +4047,9 @@ impl FundingCarryEngine {
                 reason,
                 if leg1_was_maker { "maker" } else { "taker" }
             )),
+            realized_pnl_usd: Some(realized_pnl_usd),
+            realized_funding_usd: Some(realized_funding_usd),
+            realized_basis_net_usd: Some(realized_basis_net_usd),
         });
 
         // If a partial Maker close left significant inventory behind, keep tracking the remainder!

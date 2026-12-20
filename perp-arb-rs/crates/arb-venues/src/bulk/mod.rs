@@ -859,10 +859,11 @@ impl ExchangeAdapter for BulkAdapter {
         // Bulk allows 10x-40x cross leverage so raw `marginUsed` is tiny (~6-10% of notional),
         // which hides pre-existing account leverage (e.g. legacy Grid positions) and can cause
         // newly opened Carry legs to immediately breach `min_liq_distance_pct = 45%`.
-        // Enforce a conservative 2x (50% IMR) effective margin floor against total account notional
-        // so RiskManager automatically down-scales new Bulk Carry legs to stay well above 50% liq distance!
+        // Enforce a 38% effective margin floor against total account notional (matching RiskManager's
+        // Bulk IM projection) so co-located Grid + Carry legs stay comfortably above both the 22%
+        // emergency margin guard and the 45% on-chain liquidation distance guard without whipsaw!
         let total_notional = j_f64(margin.get("notional")).abs();
-        let eff_used = used.max(total_notional * 0.50);
+        let eff_used = used.max(total_notional * 0.38);
         let free = (equity - eff_used).max(0.0);
         Ok(AccountSnapshot {
             venue: Some(VenueId::Bulk),

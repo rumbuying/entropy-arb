@@ -1167,6 +1167,9 @@ impl ArbEngine {
                 fill_to_hedge_done_ms: to_done_ms,
                 hedge_ok: ok,
                 hedge_err: outcome.err,
+                realized_pnl_usd: None,
+                realized_funding_usd: None,
+                realized_basis_net_usd: None,
             });
         }
     }
