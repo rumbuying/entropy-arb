@@ -1,7 +1,7 @@
-# perp-arb-rs v2.2 — Dual-Mode Parallel Configuration (5 Capital Pools: HL Unified + Arcus + Lighter-RH + Lighter Mainnet + PopDEX)
-# Mode A (Primary, 24/7):       Cross-Venue Funding-Rate + Basis Carry Allocator (HL Main + Lighter Mainnet + Lighter-RH + Arcus + PopDEX)
+# perp-arb-rs v2.3 — Dual-Mode Parallel Configuration (6 Capital Pools: HL Unified + Arcus + Lighter-RH + Lighter Mainnet + PopDEX + Bulk)
+# Mode A (Primary, 24/7):       Cross-Venue Funding-Rate + Basis-Carry Hybrid Allocator (HL Main + Lighter Mainnet + Lighter-RH + Arcus + PopDEX + Bulk)
 # Mode B (Weekday Booster):     Mon-Fri US Regular (09:30-15:50 ET) 20ms USDC-USDC Sniper (Arcus 0bp Maker -> Entropy hl:io 0.90bp Taker)
-# Symbol sets for Mode A and Mode B are 100% DISJOINT! (PopDEX activates automatically once POPDEX_MAIN_ADDRESS & POPDEX_AGENT_PRIVATE_KEY are set in .env)
+# Symbol sets for Mode A and Mode B are 100% DISJOINT! (PopDEX & Bulk activate automatically once credentials are present in env)
 
 [general]
 lighter_signer_so = "vendor/lighter/lighter-signer-linux-amd64.so"
@@ -18,9 +18,9 @@ vol_ledger_path = "/root/code/entropy/perp-vol-rs/data/venue-ledger.json"
 [risk]
 # 0.35 (with projected post-open floor 0.30) keeps >= 5% buffer above co-located perp-vol-rs (0.30)
 min_free_margin_ratio = 0.35
-max_net_exposure_usd = 300.0
-max_global_exposure_usd = 500.0
-daily_loss_limit_usd = 25.0
+max_net_exposure_usd = 480.0
+max_global_exposure_usd = 700.0
+daily_loss_limit_usd = 35.0
 # Lighter ceiling ~40/min per account: hard cap 34/min with 12/min reserved for hedges/exits
 lighter_rpm_hard = 34
 lighter_rpm_hedge_reserve = 12
@@ -33,20 +33,28 @@ symbol_cooldown_sec = 300
 [carry]
 enabled = true
 rebalance_interval_sec = 300
-# Crypto slots (10) + dedicated US-Equity slots (3, never crowded out by Crypto!)
-max_active_positions = 10
-max_equity_positions = 3
-# APR-tiered per-leg sizing: >=60% (hist>=30%) -> $380, 30-60% -> $300, <30% -> $220
-position_notional_usd = 300.0
+# Crypto slots (12) + dedicated US-Equity slots (4, never crowded out by Crypto!)
+max_active_positions = 12
+max_equity_positions = 4
+# APR-tiered per-leg sizing ($4.6k 6-pool tier): >=60% (hist>=30%) -> $460, 30-60% -> $360, <30% -> $260
+position_notional_usd = 360.0
 high_apr_threshold_pct = 60.0
-high_apr_notional_usd = 380.0
+high_apr_notional_usd = 460.0
 low_apr_threshold_pct = 30.0
-low_apr_notional_usd = 220.0
-# Boot-time cross-venue auto-discovery (strictly skips ignored_symbols & Bulk!)
+low_apr_notional_usd = 260.0
+# Boot-time cross-venue auto-discovery (strictly skips ignored_symbols!)
 auto_discover_candidates = true
 auto_discover_max_crypto = 55
 auto_discover_max_equity = 15
 auto_discover_min_24h_vol_usd = 100000.0
+# Basis-Carry Hybrid & Dynamic Capital Pool Balancing:
+# Unlock positive net-basis opportunities (>= +12bp net of RT fees) when funding is tailwind (>= +5% live / >= 0% hist)
+basis_entry_min_net_bps = 12.0
+basis_entry_min_live_apr_pct = 5.0
+basis_entry_min_hist_apr_pct = 0.0
+# Tilt ranking toward idle margin pools (e.g. Bulk / PopDEX / Arcus) & dynamically scale down size on tight pools
+capital_balance_bonus_apr = 8.0
+min_scaled_notional_usd = 100.0
 # Low-frequency passive Maker ALO on non-Lighter leg + 1-shot Taker hedge (zero Lighter Nonce/RPM churn!)
 maker_exec_enabled = true
 maker_wait_secs = 55
@@ -125,11 +133,19 @@ venues = ["hl-main", "lighter-main"]
 
 [[carry.candidates]]
 symbol = "NEAR"
-venues = ["hl-main", "lighter-main", "arcus", "popdex"]
+venues = ["hl-main", "lighter-main", "arcus", "popdex", "bulk"]
 
 [[carry.candidates]]
 symbol = "LIT"
-venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex"]
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex", "bulk"]
+
+[[carry.candidates]]
+symbol = "ANT"
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex", "bulk"]
+
+[[carry.candidates]]
+symbol = "ZEC"
+venues = ["hl-main", "lighter-main", "arcus", "popdex", "bulk"]
 
 # BNB reserved for perp-vol-rs popdex-lighter-0bp (100% disjoint on shared accounts)
 
@@ -186,22 +202,22 @@ venues = ["hl-main", "lighter-main", "arcus", "popdex"]
 [[carry.candidates]]
 symbol = "MU"
 asset_class = "us-equity"
-venues = ["entropy-io", "lighter-rh", "arcus", "popdex"]
+venues = ["entropy-io", "lighter-rh", "arcus", "popdex", "bulk"]
 
 [[carry.candidates]]
 symbol = "SOXL"
 asset_class = "us-equity"
-venues = ["entropy-io", "lighter-rh", "popdex"]
+venues = ["entropy-io", "lighter-rh", "popdex", "bulk"]
 
 [[carry.candidates]]
 symbol = "NVDA"
 asset_class = "us-equity"
-venues = ["entropy-io", "lighter-rh", "arcus", "popdex"]
+venues = ["entropy-io", "lighter-rh", "arcus", "popdex", "bulk"]
 
 [[carry.candidates]]
 symbol = "SNDK"
 asset_class = "us-equity"
-venues = ["entropy-io", "lighter-rh", "arcus", "popdex"]
+venues = ["entropy-io", "lighter-rh", "arcus", "popdex", "bulk"]
 
 [[carry.candidates]]
 symbol = "NBIS"

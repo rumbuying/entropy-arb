@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/root/code/entropy/perp-arb-rs
-ExecStart=/root/code/entropy/perp-arb-rs/target/release/arb-bot --live --config /root/code/entropy/perp-arb-rs/config/strategy.toml --env-file /root/code/entropy/.env
+ExecStart=/root/code/entropy/perp-arb-rs/target/release/arb-bot --live --config /root/code/entropy/perp-arb-rs/config/strategy.toml --env-file /root/code/entropy/perp-grid-rs/.env --env-file /root/code/entropy/.env
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=15

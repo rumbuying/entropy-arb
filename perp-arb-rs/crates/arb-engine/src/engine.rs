@@ -351,6 +351,7 @@ impl ArbEngine {
                 "lighter-main" | "lighter" => Some(VenueId::LighterMain),
                 "lighter-rh" | "lighter_rh" => Some(VenueId::LighterRh),
                 "popdex" => Some(VenueId::PopDex),
+                "bulk" => Some(VenueId::Bulk),
                 "hl-main" => Some(VenueId::HlMain),
                 "entropy-io" => Some(VenueId::EntropyIo),
                 _ => None,
@@ -427,6 +428,7 @@ impl ArbEngine {
             VenueId::Arcus,
             VenueId::EntropyIo,
             VenueId::PopDex,
+            VenueId::Bulk,
         ] {
             if let Some(b) = books.get(&(v, symbol.to_string())).and_then(|b| b.bbo()) {
                 return Some(b.mid);
@@ -2067,6 +2069,7 @@ impl ArbEngine {
                     VenueId::LighterRh,
                     VenueId::LighterMain,
                     VenueId::PopDex,
+                    VenueId::Bulk,
                 ] {
                     let q = rm.position(v, sym);
                     if q.abs() > 1e-9 {
@@ -2137,7 +2140,10 @@ impl ArbEngine {
                 let lrh = rm.position(VenueId::LighterRh, sym);
                 let lmn = rm.position(VenueId::LighterMain, sym);
                 let pdx = rm.position(VenueId::PopDex, sym);
-                if arc.abs() + ent.abs() + hlm.abs() + lrh.abs() + lmn.abs() + pdx.abs() > 1e-9 {
+                let blk = rm.position(VenueId::Bulk, sym);
+                if arc.abs() + ent.abs() + hlm.abs() + lrh.abs() + lmn.abs() + pdx.abs() + blk.abs()
+                    > 1e-9
+                {
                     let mut p = String::new();
                     if hlm.abs() > 1e-9 {
                         p.push_str(&format!("H:{hlm:+.4} "));
@@ -2147,6 +2153,9 @@ impl ArbEngine {
                     }
                     if pdx.abs() > 1e-9 {
                         p.push_str(&format!("PD:{pdx:+.4} "));
+                    }
+                    if blk.abs() > 1e-9 {
+                        p.push_str(&format!("B:{blk:+.4} "));
                     }
                     ps.push(format!("{sym}({p}A:{arc:+.4} E:{ent:+.4} L:{lrh:+.4} net:{net:+.4})"));
                 }

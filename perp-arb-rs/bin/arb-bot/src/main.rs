@@ -3,10 +3,10 @@ use arb_core::{now_us, BotConfig, Side, VenueId};
 use arb_engine::{discover_carry_candidates, ArbEngine};
 use arb_telemetry::Telemetry;
 use arb_venues::{
-    ArcusAdapter, ArcusSigner, BinanceFuturesLeader, ExchangeAdapter, HlSigner, HyperliquidAdapter,
-    LighterFfiSigner, LighterRhAdapter, MakerOrderReq, MarketEvent, ModifyOrderReq, NonceParity,
-    PopDexAdapter, PopDexSigner, PrivateEvent, SharedBooks, SharedSpecs, TakerOrderReq,
-    POPDEX_MAINNET_CHAIN_ID,
+    ArcusAdapter, ArcusSigner, BinanceFuturesLeader, BulkAdapter, BulkSigner, ExchangeAdapter,
+    HlSigner, HyperliquidAdapter, LighterFfiSigner, LighterRhAdapter, MakerOrderReq, MarketEvent,
+    ModifyOrderReq, NonceParity, PopDexAdapter, PopDexSigner, PrivateEvent, SharedBooks,
+    SharedSpecs, TakerOrderReq, POPDEX_MAINNET_CHAIN_ID,
 };
 use clap::Parser;
 use parking_lot::RwLock;
@@ -24,9 +24,9 @@ struct Cli {
     #[arg(short, long, default_value = "config/strategy.toml")]
     config: PathBuf,
 
-    /// Optional path to .env file containing credentials
-    #[arg(long, default_value = "../.env")]
-    env_file: PathBuf,
+    /// Optional path(s) to .env file(s) containing credentials (repeatable)
+    #[arg(long, default_values_t = vec!["../.env".to_string()])]
+    env_file: Vec<String>,
 
     /// Shadow mode: connect live feeds, run full pricing/risk/Lead-Lag, emit ZERO real orders
     #[arg(long)]
@@ -69,10 +69,16 @@ struct Cli {
     duration_sec: Option<u64>,
 }
 
-fn load_env(path: &Path) {
-    if path.exists() {
-        let _ = dotenvy::from_path(path);
-    } else {
+fn load_env_files(paths: &[String]) {
+    let mut loaded_any = false;
+    for p in paths {
+        let path = Path::new(p);
+        if path.exists() {
+            let _ = dotenvy::from_path(path);
+            loaded_any = true;
+        }
+    }
+    if !loaded_any {
         let _ = dotenvy::dotenv();
     }
 }
@@ -97,7 +103,7 @@ fn env_req(key: &str) -> Result<String> {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     init_logging();
-    load_env(&cli.env_file);
+    load_env_files(&cli.env_file);
 
     if cli.popdex_keygen {
         let (pk, addr) = PopDexSigner::generate_fresh_keypair()?;
@@ -250,6 +256,23 @@ async fn main() -> Result<()> {
         _ => None,
     };
 
+    let bulk_owner = env_req("BULK_OWNER")
+        .or_else(|_| env_req("GRID_BULK_OWNER"))
+        .ok();
+    let bulk_signer = match env_req("BULK_SECRET").or_else(|_| env_req("GRID_BULK_SECRET")) {
+        Ok(sec) => match BulkSigner::from_base58(&sec, true) {
+            Ok(s) => {
+                info!("[boot] Bulk signer ready (pubkey={})", s.pubkey_b58);
+                Some(Arc::new(s))
+            }
+            Err(e) => {
+                warn!("[boot] Bulk secret invalid, disabling Bulk: {e}");
+                None
+            }
+        },
+        Err(_) => None,
+    };
+
     // Partition symbols by venue role (Mode B Maker-Taker + Mode A Funding Carry)
     let mut arc_syms: Vec<(String, Option<String>)> = Vec::new();
     let mut lrh_syms: Vec<(String, Option<String>)> = Vec::new();
@@ -258,6 +281,7 @@ async fn main() -> Result<()> {
     let mut hl_main_syms: Vec<(String, Option<String>)> = Vec::new();
     let mut bf_leader_syms: Vec<(String, Option<String>)> = Vec::new();
     let mut popdex_syms: Vec<(String, Option<String>)> = Vec::new();
+    let mut bulk_syms: Vec<(String, Option<String>)> = Vec::new();
     let ignored: std::collections::HashSet<String> = cfg
         .general
         .ignored_symbols
@@ -322,6 +346,7 @@ async fn main() -> Result<()> {
             &disc_excluded,
             popdex_signer.is_some() || cli.shadow,
             lighter_main_signer.is_some() || cli.shadow,
+            bulk_signer.is_some() || cli.shadow,
         )
         .await;
         if !discovered.is_empty() {
@@ -346,6 +371,7 @@ async fn main() -> Result<()> {
                         push_uniq(&mut hl_main_syms, &cc.symbol, None);
                     }
                     VenueId::PopDex => push_uniq(&mut popdex_syms, &cc.symbol, cc.popdex_symbol.clone()),
+                    VenueId::Bulk => push_uniq(&mut bulk_syms, &cc.symbol, cc.bulk_symbol.clone()),
                     VenueId::BinanceF => {}
                 }
             }
@@ -412,6 +438,15 @@ async fn main() -> Result<()> {
         Arc::clone(&books),
         Arc::clone(&specs),
     )?);
+    let bulk_active = !bulk_syms.is_empty() && (bulk_signer.is_some() || cli.shadow);
+    let bulk = Arc::new(BulkAdapter::new(
+        bulk_owner,
+        bulk_signer,
+        Arc::clone(&books),
+        Arc::clone(&specs),
+        market_tx.clone(),
+        private_tx.clone(),
+    )?);
 
     // When --flatten-legacy is set, dynamically discover ALL open positions across venues (skipping ignored_symbols!)
     if cli.flatten_legacy {
@@ -466,7 +501,12 @@ async fn main() -> Result<()> {
     } else {
         Vec::new()
     };
-    let (r_arc, r_lrh, r_lmn, r_ent, r_hlm, r_bf, r_pd) = tokio::join!(
+    let bulk_load_list = if bulk_active {
+        bulk_syms.clone()
+    } else {
+        Vec::new()
+    };
+    let (r_arc, r_lrh, r_lmn, r_ent, r_hlm, r_bf, r_pd, r_blk) = tokio::join!(
         arcus.load_markets(&arc_syms),
         lighter.load_markets(&lrh_syms),
         lighter_main.load_markets(&lmn_syms),
@@ -480,6 +520,13 @@ async fn main() -> Result<()> {
                 popdex.load_markets(&popdex_load_list).await
             }
         },
+        async {
+            if bulk_load_list.is_empty() {
+                Ok(())
+            } else {
+                bulk.load_markets(&bulk_load_list).await
+            }
+        },
     );
     r_arc?;
     r_lrh?;
@@ -489,6 +536,9 @@ async fn main() -> Result<()> {
     r_bf?;
     if let Err(e) = r_pd {
         warn!("[boot] PopDEX load_markets warning: {e}");
+    }
+    if let Err(e) = r_blk {
+        warn!("[boot] Bulk load_markets warning: {e}");
     }
 
     if need_signers {
@@ -533,6 +583,10 @@ async fn main() -> Result<()> {
     if !popdex_load_list.is_empty() {
         popdex.start_streams(market_tx.clone(), private_tx.clone(), shutdown_rx.clone());
     }
+    if !bulk_load_list.is_empty() {
+        let bulk_canon_syms: Vec<String> = bulk_load_list.iter().map(|(s, _)| s.clone()).collect();
+        bulk.spawn_streams(bulk_canon_syms, shutdown_rx.clone());
+    }
 
     // Mode 1: Prudent minimal-size live smoke probe (--probe)
     if cli.probe {
@@ -568,6 +622,9 @@ async fn main() -> Result<()> {
     }
     if popdex_active {
         adapters.insert(VenueId::PopDex, popdex);
+    }
+    if bulk_active {
+        adapters.insert(VenueId::Bulk, bulk);
     }
 
     let telemetry = Telemetry::start(
@@ -983,7 +1040,7 @@ async fn run_flatten_legacy(
                 }
                 VenueId::LighterRh => lighter.send_taker_ioc(req).await,
                 VenueId::PopDex => popdex.send_taker_ioc(req).await,
-                VenueId::LighterMain | VenueId::BinanceF => continue,
+                VenueId::LighterMain | VenueId::Bulk | VenueId::BinanceF => continue,
             };
             info!(
                 "[FLATTEN-LEG] {} {} {} qty={:.6} (ntl=${:.2}) -> status={:?} filled={:.6} avg={:?} err={:?}",

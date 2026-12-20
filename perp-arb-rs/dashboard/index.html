@@ -814,16 +814,25 @@
         ["lighter-rh", "Lighter-RH", "USDG"],
         ["lighter-main", "Lighter 主网", "USDC"],
         ["popdex", "PopDEX", "USDT"],
+        ["bulk", "Bulk", "USDC"],
       ];
+      const poolMap = {};
+      ((d.carry && d.carry.pool_balances) || []).forEach(pb => { poolMap[pb.venue] = pb; });
+      const rebalList = (d.carry && d.carry.rebalance_plan) || [];
+      const rebalHtml = rebalList.length > 0
+        ? `<div class="venue-row" style="border-top:1px dashed var(--line);margin-top:4px;padding-top:6px;font-size:11px;color:var(--warn);grid-template-columns:1fr">${rebalList.map(r => `<div>⇄ ${r.summary}</div>`).join("")}</div>`
+        : "";
       $("venue-list").innerHTML = vdefs.map(([k, label, ccy]) => {
         const v = vmap[k];
+        const pb = poolMap[k];
+        const freeTag = pb ? ` <span class="ccy">${Math.round((pb.free_margin_ratio || 0) * 100)}%闲</span>` : "";
         if (!v) return `<div class="venue-row"><span class="vtag">${label}</span><span>--</span><span class="neu">--</span></div>`;
         return `<div class="venue-row">
           <span class="vtag">${label}</span>
-          <span><b>$${v.current.toFixed(2)}</b><span class="ccy">${ccy}</span></span>
+          <span><b>$${v.current.toFixed(2)}</b><span class="ccy">${ccy}</span>${freeTag}</span>
           <span class="${clsSign(v.delta)}">${fmtUsd(v.delta, true)}</span>
         </div>`;
-      }).join("");
+      }).join("") + rebalHtml;
 
       $("res-usage").textContent = `${svc.memory_mb || 0} MB · CPU ${svc.cpu_sec || 0}s`;
       $("k-active-q").textContent = Math.round(g.arb_active_quotes || 0);

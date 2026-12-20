@@ -14,6 +14,7 @@ pub enum VenueId {
     BinanceF,
     #[serde(rename = "popdex")]
     PopDex,
+    Bulk,
 }
 
 impl VenueId {
@@ -26,6 +27,7 @@ impl VenueId {
             VenueId::HlMain => "hl-main",
             VenueId::BinanceF => "binance-f",
             VenueId::PopDex => "popdex",
+            VenueId::Bulk => "bulk",
         }
     }
 

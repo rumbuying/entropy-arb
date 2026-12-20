@@ -32,7 +32,7 @@ BIND_PORT = int(os.environ.get("ARB_WEB_PORT", "9101"))
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 POS_RE = re.compile(r"pos=\[(.*?)\]")
 POS_ITEM_RE = re.compile(
-    r"([A-Z0-9]+)\((?:H:([^ ]+) )?(?:LM:([^ ]+) )?(?:PD:([^ ]+) )?A:([^ ]+) E:([^ ]+) L:([^ ]+) net:([^)]+)\)"
+    r"([A-Z0-9]+)\((?:H:([^ ]+) )?(?:LM:([^ ]+) )?(?:PD:([^ ]+) )?(?:B:([^ ]+) )?A:([^ ]+) E:([^ ]+) L:([^ ]+) net:([^)]+)\)"
 )
 ET_TZ = ZoneInfo("America/New_York")
 CST_TZ = ZoneInfo("Asia/Shanghai")
@@ -702,10 +702,11 @@ def read_log_tail_and_positions(limit: int = 45) -> tuple[list[str], dict]:
                         "hl_main": float(pm.group(2)) if pm.group(2) else 0.0,
                         "lighter_main": float(pm.group(3)) if pm.group(3) else 0.0,
                         "popdex": float(pm.group(4)) if pm.group(4) else 0.0,
-                        "arcus": float(pm.group(5)),
-                        "entropy": float(pm.group(6)),
-                        "lighter_rh": float(pm.group(7)),
-                        "net": float(pm.group(8)),
+                        "bulk": float(pm.group(5)) if pm.group(5) else 0.0,
+                        "arcus": float(pm.group(6)),
+                        "entropy": float(pm.group(7)),
+                        "lighter_rh": float(pm.group(8)),
+                        "net": float(pm.group(9)),
                     }
             break
     res = (clean[-limit:], positions)

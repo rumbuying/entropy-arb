@@ -104,6 +104,7 @@ impl RiskManager {
             + self.position(VenueId::LighterRh, symbol)
             + self.position(VenueId::LighterMain, symbol)
             + self.position(VenueId::PopDex, symbol)
+            + self.position(VenueId::Bulk, symbol)
     }
 
     /// True if ANY trading venue currently holds a non-trivial position (>= `min_usd` notional)
@@ -119,6 +120,7 @@ impl RiskManager {
             VenueId::LighterRh,
             VenueId::LighterMain,
             VenueId::PopDex,
+            VenueId::Bulk,
         ]
         .iter()
         .any(|&v| self.position(v, symbol).abs() * ref_px >= min_usd)
@@ -388,6 +390,79 @@ impl RiskManager {
             }
         }
         Ok(())
+    }
+
+    /// Compute the largest Carry per-leg notional (`<= desired_notional`) that fits both venues'
+    /// free collateral and post-open free margin floor. Returns `0.0` if below `min_notional`.
+    pub fn max_safe_carry_notional(
+        &self,
+        short_venue: VenueId,
+        long_venue: VenueId,
+        desired_notional: f64,
+        min_notional: f64,
+    ) -> f64 {
+        if desired_notional <= 0.0 || min_notional <= 0.0 {
+            return 0.0;
+        }
+        let min_post_ratio = (self.cfg.min_free_margin_ratio - 0.05).max(0.20);
+        let mut cap = desired_notional;
+        for v in [short_venue, long_venue] {
+            if let Some(ratio) = self.effective_free_margin_ratio(v) {
+                if ratio < self.cfg.min_free_margin_ratio {
+                    return 0.0;
+                }
+                if let Some(free) = self.effective_free_collateral(v) {
+                    // Constraint 1: free >= notional / 2.5 => notional <= free * 2.5
+                    let cap_free = free * 2.5;
+                    // Constraint 2: (free - 0.20 * notional) / eq >= min_post_ratio
+                    let est_eq = if ratio > 1e-6 { free / ratio } else { 0.0 };
+                    let cap_post = if est_eq > 1e-6 {
+                        ((free - min_post_ratio * est_eq) / 0.20).max(0.0)
+                    } else {
+                        cap_free
+                    };
+                    cap = cap.min(cap_free).min(cap_post);
+                }
+            }
+        }
+        // Round down to nearest $10 for tidy sizing and keep a small 2% safety cushion
+        let safe = ((cap * 0.98) / 10.0).floor() * 10.0;
+        if safe >= min_notional {
+            safe.min(desired_notional)
+        } else {
+            0.0
+        }
+    }
+
+    /// Unified per-pool margin snapshots (`(pool_venue, equity_usd, free_usd, free_ratio)`),
+    /// consolidating Hyperliquid Unified (`HlMain` + `EntropyIo`) into a single `EntropyIo` pool.
+    pub fn pool_margin_snapshots(&self) -> Vec<(VenueId, f64, f64, f64)> {
+        let mut out = Vec::new();
+        for &v in &[
+            VenueId::EntropyIo,
+            VenueId::Arcus,
+            VenueId::LighterMain,
+            VenueId::LighterRh,
+            VenueId::PopDex,
+            VenueId::Bulk,
+        ] {
+            let eq = if v == VenueId::EntropyIo {
+                let e_io = self.accounts.get(&VenueId::EntropyIo).map(|a| a.equity_usd).unwrap_or(0.0);
+                let e_hl = self.accounts.get(&VenueId::HlMain).map(|a| a.equity_usd).unwrap_or(0.0);
+                e_io + e_hl
+            } else {
+                self.accounts.get(&v).map(|a| a.equity_usd).unwrap_or(0.0)
+            };
+            if eq < 10.0 {
+                continue;
+            }
+            let free = self.effective_free_collateral(v).unwrap_or(0.0);
+            let ratio = self
+                .effective_free_margin_ratio(v)
+                .unwrap_or_else(|| (free / eq).clamp(0.0, 1.0));
+            out.push((v, eq, free, ratio));
+        }
+        out
     }
 
     /// Pre-trade gate: can we post an OPENING maker quote on `maker_venue` hedged by `hedge_venue`?

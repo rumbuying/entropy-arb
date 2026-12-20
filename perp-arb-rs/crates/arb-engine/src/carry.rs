@@ -5,6 +5,7 @@ use arb_core::{
 };
 use arb_telemetry::{Telemetry, TradeLogRecord};
 use arb_venues::arcus::ARCUS_REST_URL;
+use arb_venues::bulk::{bulk_canonical_symbol, fetch_bulk_exchange_info, fetch_bulk_ticker};
 use arb_venues::hyperliquid::HL_API_URL;
 use arb_venues::lighter::{LIGHTER_MAIN_REST_URL, LIGHTER_RH_REST_URL};
 use arb_venues::popdex::{
@@ -219,6 +220,7 @@ pub fn merge_discovered_candidates(
             arcus_symbol: None,
             entropy_symbol: None,
             popdex_symbol: None,
+            bulk_symbol: None,
         });
         crypto_cnt += 1;
     }
@@ -240,6 +242,7 @@ pub fn merge_discovered_candidates(
             arcus_symbol: None,
             entropy_symbol: None,
             popdex_symbol: None,
+            bulk_symbol: None,
         });
         equity_cnt += 1;
     }
@@ -248,12 +251,13 @@ pub fn merge_discovered_candidates(
 }
 
 /// Boot-time multi-venue market auto-discovery across HL Main, EntropyIo, Lighter-Main, Lighter-RH,
-/// Arcus, and PopDEX (never touches Bulk). Gracefully falls back to `cfg.candidates` on any REST error.
+/// Arcus, PopDEX, and Bulk (strictly skipping `excluded`). Gracefully falls back to `cfg.candidates` on any REST error.
 pub async fn discover_carry_candidates(
     cfg: &CarryStrategyConfig,
     excluded: &HashSet<String>,
     popdex_enabled: bool,
     lighter_main_enabled: bool,
+    bulk_enabled: bool,
 ) -> Vec<CarryCandidateConfig> {
     let http = match Client::builder()
         .timeout(Duration::from_secs(10))
@@ -320,9 +324,15 @@ pub async fn discover_carry_candidates(
         }
         fetch_popdex_all_tickers(&http).await.ok()
     };
+    let f_blk = async {
+        if !bulk_enabled {
+            return None;
+        }
+        fetch_bulk_exchange_info(&http).await.ok()
+    };
 
-    let (r_hl, r_io, r_lm, r_lrh, r_arc, r_pd) =
-        tokio::join!(f_hl, f_io, f_lm, f_lrh, f_arc, f_pd);
+    let (r_hl, r_io, r_lm, r_lrh, r_arc, r_pd, r_blk) =
+        tokio::join!(f_hl, f_io, f_lm, f_lrh, f_arc, f_pd, f_blk);
 
     let clean_sym = |raw: &str| -> Option<String> {
         let s = raw.trim().to_uppercase();
@@ -461,11 +471,27 @@ pub async fn discover_carry_candidates(
         }
     }
 
+    let mut bulk_set: HashSet<String> = HashSet::new();
+    if let Some(rows) = r_blk {
+        for row in rows {
+            if row.get("status").and_then(|v| v.as_str()) != Some("TRADING") {
+                continue;
+            }
+            if let Some(native) = row.get("symbol").and_then(|v| v.as_str()) {
+                let canon = bulk_canonical_symbol(native);
+                if let Some(sym) = clean_sym(&canon) {
+                    bulk_set.insert(sym);
+                }
+            }
+        }
+    }
+
     let mut all_syms: HashSet<String> = HashSet::new();
     all_syms.extend(hl_vol.keys().cloned());
     all_syms.extend(io_vol.keys().cloned());
     all_syms.extend(arc_map.keys().cloned());
     all_syms.extend(pd_vol.keys().cloned());
+    all_syms.extend(bulk_set.iter().cloned());
 
     let min_vol = cfg.auto_discover_min_24h_vol_usd.max(0.0);
     let mut disc_crypto: Vec<(String, Vec<VenueId>, f64)> = Vec::new();
@@ -507,6 +533,9 @@ pub async fn discover_carry_candidates(
         }
         if pd_vol.contains_key(&sym) {
             venues.push(VenueId::PopDex);
+        }
+        if bulk_set.contains(&sym) {
+            venues.push(VenueId::Bulk);
         }
 
         if !has_valid_venue_pair(&venues) {
@@ -659,6 +688,128 @@ pub struct CarryCandidateQuote {
     pub reason: String,
 }
 
+/// Per-pool margin snapshot persisted in `logs/carry_state.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PoolMarginSummary {
+    pub venue: VenueId,
+    pub equity_usd: f64,
+    pub free_margin_usd: f64,
+    pub free_margin_ratio: f64,
+}
+
+/// Actionable cross-pool capital rebalance recommendation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PoolRebalanceAdvice {
+    pub from_venue: VenueId,
+    pub to_venue: VenueId,
+    pub amount_usd: f64,
+    pub from_free_ratio: f64,
+    pub to_free_ratio: f64,
+    pub summary: String,
+}
+
+/// Pure dynamic capital-balance ranking adjustment (+/- APR%) favouring idle margin pools
+/// over congested pools so capital deploys smoothly across all active venues.
+pub fn capital_balance_adjustment_apr(
+    short_free_ratio: Option<f64>,
+    long_free_ratio: Option<f64>,
+    max_bonus_apr: f64,
+) -> f64 {
+    if max_bonus_apr <= 0.0 {
+        return 0.0;
+    }
+    let min_r = match (short_free_ratio, long_free_ratio) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return 0.0,
+    };
+    (((min_r - 0.55) / 0.35) * max_bonus_apr).clamp(-max_bonus_apr, max_bonus_apr)
+}
+
+/// Pure cross-pool capital rebalance planner: detects severe margin imbalance (tight pool < 42% free
+/// while surplus pool > 68% free with >= 25pp spread) and computes exact transfer amounts ($10 step, >= $50).
+pub fn compute_pool_rebalance_plan(pools: &[(VenueId, f64, f64, f64)]) -> Vec<PoolRebalanceAdvice> {
+    let active: Vec<(VenueId, f64, f64, f64)> = pools
+        .iter()
+        .copied()
+        .filter(|&(_, eq, _, _)| eq >= 50.0)
+        .collect();
+    if active.len() < 2 {
+        return Vec::new();
+    }
+    let tot_eq: f64 = active.iter().map(|x| x.1).sum();
+    let tot_free: f64 = active.iter().map(|x| x.2).sum();
+    if tot_eq <= 1e-6 {
+        return Vec::new();
+    }
+    let target_ratio = (tot_free / tot_eq).clamp(0.45, 0.70);
+
+    let mut donors: Vec<(VenueId, f64, f64, f64)> = active
+        .iter()
+        .copied()
+        .filter(|&(_, _, _, r)| r > 0.68)
+        .collect();
+    let mut needy: Vec<(VenueId, f64, f64, f64)> = active
+        .iter()
+        .copied()
+        .filter(|&(_, _, _, r)| r < 0.42)
+        .collect();
+    // Richest donors first, tightest pools first
+    donors.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
+    needy.sort_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut out = Vec::new();
+    let mut donor_rem: Vec<f64> = donors
+        .iter()
+        .map(|&(_, eq, free, _)| {
+            // Keep donor >= max(target_ratio, 0.55) free after transfer
+            let keep_ratio = target_ratio.max(0.55);
+            let keep_free = eq * keep_ratio;
+            (free - keep_free).max(0.0)
+        })
+        .collect();
+
+    for &(to_v, to_eq, to_free, to_r) in &needy {
+        // Amount needed to lift `to_v` from `to_free / to_eq` up toward `target_ratio`:
+        // (to_free + x) / (to_eq + x) = target_ratio => x = (target_ratio * to_eq - to_free) / (1 - target_ratio)
+        let denom = (1.0 - target_ratio).max(0.20);
+        let mut need_usd = ((target_ratio * to_eq - to_free) / denom).max(0.0);
+        if need_usd < 50.0 {
+            continue;
+        }
+        for (idx, &(from_v, _, _, from_r)) in donors.iter().enumerate() {
+            if from_v == to_v || from_r - to_r < 0.25 || donor_rem[idx] < 50.0 {
+                continue;
+            }
+            let xfer = ((need_usd.min(donor_rem[idx]) / 10.0).floor() * 10.0).max(0.0);
+            if xfer < 50.0 {
+                continue;
+            }
+            donor_rem[idx] -= xfer;
+            need_usd -= xfer;
+            out.push(PoolRebalanceAdvice {
+                from_venue: from_v,
+                to_venue: to_v,
+                amount_usd: xfer,
+                from_free_ratio: from_r,
+                to_free_ratio: to_r,
+                summary: format!(
+                    "Transfer ~${:.0}: {} ({:.0}% free) -> {} ({:.0}% free)",
+                    xfer,
+                    from_v.as_str(),
+                    from_r * 100.0,
+                    to_v.as_str(),
+                    to_r * 100.0
+                ),
+            });
+            if need_usd < 50.0 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Persisted portfolio + scanner snapshot (`logs/carry_state.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CarryStateFile {
@@ -676,14 +827,21 @@ pub struct CarryStateFile {
     pub total_est_accrued_usd: f64,
     pub active_positions: Vec<CarryPosition>,
     pub top_candidates: Vec<CarryCandidateQuote>,
+    /// Live per-pool margin balances across all active trading pools.
+    #[serde(default)]
+    pub pool_balances: Vec<PoolMarginSummary>,
+    /// Automated cross-pool capital transfer suggestions when margin utilization diverges sharply.
+    #[serde(default)]
+    pub rebalance_plan: Vec<PoolRebalanceAdvice>,
     /// Live USDT/USD conversion rate used to normalize PopDEX USDT quotes against USDC venues.
     #[serde(default = "default_usdt_usd_rate")]
     pub usdt_usd_rate: f64,
     /// Compact rolling observations for Arcus funding (epoch_sec, apr_pct).
-    /// Persisted separately in `logs/arcus_funding_history.json` so `carry_state.json` stays tiny (~8KB);
-    /// `#[serde(default, skip_serializing)]` allows seamless one-time migration from legacy `carry_state.json`.
     #[serde(default, skip_serializing)]
     pub arcus_history: HashMap<String, Vec<(i64, f64)>>,
+    /// Compact rolling observations for Bulk funding (epoch_sec, apr_pct).
+    #[serde(default, skip_serializing)]
+    pub bulk_history: HashMap<String, Vec<(i64, f64)>>,
 }
 
 /// Summary metrics for `ArbEngine::log_status`.
@@ -923,15 +1081,18 @@ pub fn score_carry_pair_with_exec(
         None => 2.0 * (short_taker_fee_bps + long_taker_fee_bps),
     };
     let est_cost_bps = (roundtrip_fee_bps - entry_basis_bps).max(0.0);
+    let net_entry_basis_bps = entry_basis_bps - roundtrip_fee_bps;
     let hourly_carry_bps = composite_apr.max(0.0) * 100.0 / HOURS_PER_YEAR;
-    let payback_hours = if hourly_carry_bps > 1e-6 {
+    let payback_hours = if est_cost_bps <= 1e-6 {
+        0.0
+    } else if hourly_carry_bps > 1e-6 {
         est_cost_bps / hourly_carry_bps
     } else {
         9999.0
     };
-    // Fee- and basis-adjusted 7-day annualized ranking score
+    // Fee- and basis-adjusted 7-day annualized ranking score (lifted positive basis cap to +45bp for basis-carry hybrid)
     let net_7d_drag_apr =
-        (roundtrip_fee_bps - entry_basis_bps.clamp(-20.0, 20.0)) / 100.0 * (365.0 / 7.0);
+        (roundtrip_fee_bps - entry_basis_bps.clamp(-25.0, 45.0)) / 100.0 * (365.0 / 7.0);
     let score_apr = composite_apr - net_7d_drag_apr;
 
     let min_vol_usd = match (short_f.vol_24h_usd, long_f.vol_24h_usd) {
@@ -965,19 +1126,26 @@ pub fn score_carry_pair_with_exec(
         target_notional_usd * 1.25
     };
 
+    // Basis-Carry Hybrid trigger: immediate locked-in net positive basis protected by positive funding tailwind!
+    let basis_hybrid_ok = cfg.basis_entry_min_net_bps > 0.0
+        && net_entry_basis_bps >= cfg.basis_entry_min_net_bps
+        && live_apr >= cfg.basis_entry_min_live_apr_pct
+        && hist_apr >= cfg.basis_entry_min_hist_apr_pct;
+
     let mut reason = "ok".to_string();
     let mut eligible = true;
 
-    if live_apr < cfg.min_entry_apr_pct {
+    if !basis_hybrid_ok && live_apr < cfg.min_entry_apr_pct {
         eligible = false;
         reason = format!("live_apr<{:.0}%", cfg.min_entry_apr_pct);
-    } else if hist_apr < cfg.min_hist_apr_pct {
+    } else if !basis_hybrid_ok && hist_apr < cfg.min_hist_apr_pct {
         eligible = false;
         reason = format!("hist_apr<{:.0}%", cfg.min_hist_apr_pct);
     } else if entry_basis_bps < -cfg.max_entry_adverse_basis_bps {
         eligible = false;
         reason = format!("basis<{:.0}bp", -cfg.max_entry_adverse_basis_bps);
-    } else if roundtrip_fee_bps > MAX_DEFAULT_RT_FEE_BPS
+    } else if !basis_hybrid_ok
+        && roundtrip_fee_bps > MAX_DEFAULT_RT_FEE_BPS
         && entry_basis_bps < HIGH_FEE_MIN_ENTRY_BASIS_BPS
         && hist24 < HIGH_FEE_MIN_HIST24_APR
     {
@@ -997,6 +1165,9 @@ pub fn score_carry_pair_with_exec(
             eligible = false;
             reason = format!("vol<${:.0}k", cfg.min_24h_vol_usd / 1000.0);
         }
+    }
+    if eligible && basis_hybrid_ok && (live_apr < cfg.min_entry_apr_pct || hist_apr < cfg.min_hist_apr_pct) {
+        reason = format!("ok_basis(+{:.1}bp)", net_entry_basis_bps);
     }
 
     CarryCandidateQuote {
@@ -1052,7 +1223,9 @@ pub fn evaluate_carry_exit(
         0.0
     };
     let total_exit_net_bps = net_basis_pnl_bps + est_cum_funding_bps;
-    if net_basis_pnl_bps >= cfg.take_profit_basis_bps && live_spread_apr < 12.0 {
+    if (net_basis_pnl_bps >= cfg.take_profit_basis_bps && live_spread_apr < 12.0)
+        || (net_basis_pnl_bps >= cfg.take_profit_basis_bps * 1.6 && live_spread_apr < 25.0)
+    {
         return ExitDecision::Exit("basis_take_profit");
     }
 
@@ -1184,6 +1357,7 @@ pub struct FundingCarryEngine {
     shadow_mode: bool,
     state_path: String,
     arcus_history_path: String,
+    bulk_history_path: String,
     candidate_symbols: HashSet<String>,
     equity_symbols: HashSet<String>,
     excluded_symbols: HashSet<String>,
@@ -1217,6 +1391,7 @@ impl FundingCarryEngine {
     ) -> Arc<Self> {
         let state_path = format!("{}/carry_state.json", log_dir);
         let arcus_history_path = format!("{}/arcus_funding_history.json", log_dir);
+        let bulk_history_path = format!("{}/bulk_funding_history.json", log_dir);
         let candidate_symbols: HashSet<String> = cfg
             .candidates
             .iter()
@@ -1228,7 +1403,12 @@ impl FundingCarryEngine {
             .filter(|c| c.asset_class == AssetClass::UsEquity)
             .map(|c| c.symbol.to_uppercase())
             .collect();
-        let mut loaded = Self::load_state(&state_path, &arcus_history_path, &candidate_symbols);
+        let mut loaded = Self::load_state(
+            &state_path,
+            &arcus_history_path,
+            &bulk_history_path,
+            &candidate_symbols,
+        );
         loaded.enabled = cfg.enabled;
         loaded.rebalance_interval_sec = cfg.rebalance_interval_sec;
         loaded.max_active_positions = cfg.max_active_positions;
@@ -1253,6 +1433,7 @@ impl FundingCarryEngine {
             shadow_mode,
             state_path,
             arcus_history_path,
+            bulk_history_path,
             candidate_symbols,
             equity_symbols,
             excluded_symbols,
@@ -1274,6 +1455,7 @@ impl FundingCarryEngine {
     fn load_state(
         path: &str,
         arcus_history_path: &str,
+        bulk_history_path: &str,
         candidate_symbols: &HashSet<String>,
     ) -> CarryStateFile {
         let mut st = if let Ok(raw) = std::fs::read_to_string(path) {
@@ -1295,14 +1477,21 @@ impl FundingCarryEngine {
             CarryStateFile::default()
         };
 
-        // Load Arcus funding history from dedicated compact file if available; otherwise migrate
-        // any legacy embedded `arcus_history` loaded from `carry_state.json`.
+        // Load Arcus & Bulk rolling funding histories from dedicated compact files
         if let Ok(raw_hist) = std::fs::read_to_string(arcus_history_path) {
             match serde_json::from_str::<HashMap<String, Vec<(i64, f64)>>>(&raw_hist) {
                 Ok(h) => {
                     st.arcus_history = h;
                 }
                 Err(e) => warn!("[CARRY] failed to parse {}: {}", arcus_history_path, e),
+            }
+        }
+        if let Ok(raw_hist) = std::fs::read_to_string(bulk_history_path) {
+            match serde_json::from_str::<HashMap<String, Vec<(i64, f64)>>>(&raw_hist) {
+                Ok(h) => {
+                    st.bulk_history = h;
+                }
+                Err(e) => warn!("[CARRY] failed to parse {}: {}", bulk_history_path, e),
             }
         }
         if !candidate_symbols.is_empty() {
@@ -1312,6 +1501,8 @@ impl FundingCarryEngine {
                 .map(|p| p.symbol.to_uppercase())
                 .collect();
             st.arcus_history
+                .retain(|sym, _| candidate_symbols.contains(sym) || active_syms.contains(sym));
+            st.bulk_history
                 .retain(|sym, _| candidate_symbols.contains(sym) || active_syms.contains(sym));
         }
         st
@@ -1331,14 +1522,28 @@ impl FundingCarryEngine {
     }
 
     fn persist_arcus_history(&self) {
-        let hist = self.state.lock().arcus_history.clone();
-        if let Ok(json) = serde_json::to_string(&hist) {
+        let (arc_hist, blk_hist) = {
+            let st = self.state.lock();
+            (st.arcus_history.clone(), st.bulk_history.clone())
+        };
+        if let Ok(json) = serde_json::to_string(&arc_hist) {
             if let Some(parent) = std::path::Path::new(&self.arcus_history_path).parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             let tmp = format!("{}.tmp", self.arcus_history_path);
             if std::fs::write(&tmp, json).is_ok() {
                 let _ = std::fs::rename(&tmp, &self.arcus_history_path);
+            }
+        }
+        if !blk_hist.is_empty() {
+            if let Ok(json) = serde_json::to_string(&blk_hist) {
+                if let Some(parent) = std::path::Path::new(&self.bulk_history_path).parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let tmp = format!("{}.tmp", self.bulk_history_path);
+                if std::fs::write(&tmp, json).is_ok() {
+                    let _ = std::fs::rename(&tmp, &self.bulk_history_path);
+                }
             }
         }
     }
@@ -1691,12 +1896,21 @@ impl FundingCarryEngine {
                 .map(|p| p.symbol.to_uppercase())
                 .collect();
             for ((v, sym), data) in &live_map {
-                if *v == VenueId::Arcus
-                    && (self.candidate_symbols.is_empty()
-                        || self.candidate_symbols.contains(sym)
-                        || active_syms.contains(sym))
-                {
+                let tracked_sym = self.candidate_symbols.is_empty()
+                    || self.candidate_symbols.contains(sym)
+                    || active_syms.contains(sym);
+                if !tracked_sym {
+                    continue;
+                }
+                if *v == VenueId::Arcus {
                     let hist = st.arcus_history.entry(sym.clone()).or_default();
+                    let push = hist.last().map(|&(t, _)| now_s - t >= 240).unwrap_or(true);
+                    if push {
+                        hist.push((now_s, data.live_apr_pct));
+                    }
+                    hist.retain(|&(t, _)| t >= cutoff_s);
+                } else if *v == VenueId::Bulk {
+                    let hist = st.bulk_history.entry(sym.clone()).or_default();
                     let push = hist.last().map(|&(t, _)| now_s - t >= 240).unwrap_or(true);
                     if push {
                         hist.push((now_s, data.live_apr_pct));
@@ -1752,12 +1966,36 @@ impl FundingCarryEngine {
                 all_quotes.push(best);
             }
         }
+        // Rank candidates with dynamic capital-pool balance bonus (favouring idle pools over congested ones)
+        let pool_free_map: HashMap<VenueId, f64> = {
+            let rm = self.risk.lock();
+            [
+                VenueId::HlMain,
+                VenueId::EntropyIo,
+                VenueId::Arcus,
+                VenueId::LighterMain,
+                VenueId::LighterRh,
+                VenueId::PopDex,
+                VenueId::Bulk,
+            ]
+            .into_iter()
+            .filter_map(|v| rm.effective_free_margin_ratio(v).map(|r| (v, r)))
+            .collect()
+        };
+        let eff_rank_score = |q: &CarryCandidateQuote| -> f64 {
+            q.score_apr_pct
+                + capital_balance_adjustment_apr(
+                    pool_free_map.get(&q.short_venue).copied(),
+                    pool_free_map.get(&q.long_venue).copied(),
+                    self.cfg.capital_balance_bonus_apr,
+                )
+        };
         all_quotes.sort_by(|a, b| {
             b.eligible
                 .cmp(&a.eligible)
                 .then_with(|| {
-                    b.score_apr_pct
-                        .partial_cmp(&a.score_apr_pct)
+                    eff_rank_score(b)
+                        .partial_cmp(&eff_rank_score(a))
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
         });
@@ -1821,7 +2059,7 @@ impl FundingCarryEngine {
                     );
                     continue;
                 }
-                let target_notional = target_notional_for_quote(&self.cfg, q);
+                let mut target_notional = target_notional_for_quote(&self.cfg, q);
                 // Check risk gate (unified HL + Lighter RH/Main RPM + free margin ratio + post-open safety buffer)
                 let lighter_rpm_ok = [q.short_venue, q.long_venue]
                     .into_iter()
@@ -1832,13 +2070,41 @@ impl FundingCarryEngine {
                             .map(|a| a.rate_limit_hedge_ok())
                             .unwrap_or(true)
                     });
-                let gate = self.risk.lock().can_open_carry(
-                    q.short_venue,
-                    q.long_venue,
-                    &q.symbol,
-                    target_notional,
-                    lighter_rpm_ok,
-                );
+                let gate = {
+                    let rm = self.risk.lock();
+                    match rm.can_open_carry(
+                        q.short_venue,
+                        q.long_venue,
+                        &q.symbol,
+                        target_notional,
+                        lighter_rpm_ok,
+                    ) {
+                        Ok(()) => Ok(()),
+                        Err(why @ ("low_free_collateral" | "low_post_open_free_margin"))
+                            if self.cfg.min_scaled_notional_usd > 0.0 =>
+                        {
+                            let scaled = rm.max_safe_carry_notional(
+                                q.short_venue,
+                                q.long_venue,
+                                target_notional,
+                                self.cfg.min_scaled_notional_usd,
+                            );
+                            if scaled >= self.cfg.min_scaled_notional_usd {
+                                target_notional = scaled;
+                                rm.can_open_carry(
+                                    q.short_venue,
+                                    q.long_venue,
+                                    &q.symbol,
+                                    target_notional,
+                                    lighter_rpm_ok,
+                                )
+                            } else {
+                                Err(why)
+                            }
+                        }
+                        Err(why) => Err(why),
+                    }
+                };
                 if let Err(why) = gate {
                     debug!(
                         "[CARRY] skip open {} ({}->{}) ntl=${:.0} risk={}",
@@ -1871,6 +2137,7 @@ impl FundingCarryEngine {
         let need_lm = self.adapters.contains_key(&VenueId::LighterMain);
         let need_arc = self.adapters.contains_key(&VenueId::Arcus);
         let need_pd = self.adapters.contains_key(&VenueId::PopDex);
+        let need_blk = self.adapters.contains_key(&VenueId::Bulk);
 
         let f_hl = async {
             if !need_hl {
@@ -1947,8 +2214,33 @@ impl FundingCarryEngine {
             fetch_popdex_all_tickers(&self.http).await.ok()
         };
 
-        let (r_hl, r_io, r_lrh, r_lm, r_arc, r_pd) =
-            tokio::join!(f_hl, f_io, f_lrh, f_lm, f_arc, f_pd);
+        let bulk_natives: Vec<String> = if need_blk {
+            self.specs
+                .read()
+                .iter()
+                .filter(|((v, _), _)| *v == VenueId::Bulk)
+                .map(|(_, sp)| sp.venue_symbol.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let f_blk = async {
+            if bulk_natives.is_empty() {
+                return Vec::new();
+            }
+            let futs: Vec<_> = bulk_natives
+                .iter()
+                .map(|native| fetch_bulk_ticker(&self.http, native))
+                .collect();
+            futures_util::future::join_all(futs)
+                .await
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+        };
+
+        let (r_hl, r_io, r_lrh, r_lm, r_arc, r_pd, r_blk) =
+            tokio::join!(f_hl, f_io, f_lrh, f_lm, f_arc, f_pd, f_blk);
 
         // Parse HL Main
         if let Some(arr) = r_hl.as_ref().and_then(|v| v.as_array()) {
@@ -2154,6 +2446,24 @@ impl FundingCarryEngine {
             }
         }
 
+        // Parse Bulk (/api/v1/ticker/{native}: 1h fundingRate + quoteVolume)
+        for t in r_blk {
+            if t.canonical_symbol.is_empty() {
+                continue;
+            }
+            let apr = t.funding_rate_1h * HOURS_PER_YEAR * 100.0;
+            out.insert(
+                (VenueId::Bulk, t.canonical_symbol),
+                VenueFundingData {
+                    live_apr_pct: apr,
+                    avg24_apr_pct: apr,
+                    avg72_apr_pct: apr,
+                    vol_24h_usd: Some(t.quote_volume_24h),
+                    has_hist: true,
+                },
+            );
+        }
+
         out
     }
 
@@ -2163,37 +2473,40 @@ impl FundingCarryEngine {
         needed: &HashSet<(VenueId, String)>,
         now: i64,
     ) -> HashMap<(VenueId, String), VenueFundingData> {
-        // First apply Arcus persisted rolling history
+        // First apply Arcus & Bulk persisted rolling histories
         {
             let now_s = now / 1_000_000;
             let st = self.state.lock();
             for ((v, sym), data) in map.iter_mut() {
-                if *v == VenueId::Arcus {
-                    if let Some(pts) = st.arcus_history.get(sym) {
-                        if pts.len() >= 3 {
-                            let cut24 = now_s - 24 * 3600;
-                            let v24: Vec<f64> =
-                                pts.iter().filter(|&&(t, _)| t >= cut24).map(|x| x.1).collect();
-                            let v72: Vec<f64> = pts.iter().map(|x| x.1).collect();
-                            if !v24.is_empty() {
-                                data.avg24_apr_pct = v24.iter().sum::<f64>() / v24.len() as f64;
-                            }
-                            if !v72.is_empty() {
-                                data.avg72_apr_pct = v72.iter().sum::<f64>() / v72.len() as f64;
-                            }
-                            data.has_hist = true;
+                let hist_opt = match *v {
+                    VenueId::Arcus => st.arcus_history.get(sym),
+                    VenueId::Bulk => st.bulk_history.get(sym),
+                    _ => None,
+                };
+                if let Some(pts) = hist_opt {
+                    if pts.len() >= 3 {
+                        let cut24 = now_s - 24 * 3600;
+                        let v24: Vec<f64> =
+                            pts.iter().filter(|&&(t, _)| t >= cut24).map(|x| x.1).collect();
+                        let v72: Vec<f64> = pts.iter().map(|x| x.1).collect();
+                        if !v24.is_empty() {
+                            data.avg24_apr_pct = v24.iter().sum::<f64>() / v24.len() as f64;
                         }
+                        if !v72.is_empty() {
+                            data.avg72_apr_pct = v72.iter().sum::<f64>() / v72.len() as f64;
+                        }
+                        data.has_hist = true;
                     }
                 }
             }
         }
 
-        // Fetch HL Main, EntropyIo, and LighterRh 72h histories if stale/missing in cache
+        // Fetch HL Main, EntropyIo, Lighter, and PopDEX 72h histories if stale/missing in cache
         let mut to_fetch = Vec::new();
         {
             let cache = self.hist_cache.lock();
             for key in needed {
-                if key.0 == VenueId::Arcus {
+                if matches!(key.0, VenueId::Arcus | VenueId::Bulk) {
                     continue;
                 }
                 if let Some(ent) = cache.get(key) {
@@ -3786,12 +4099,27 @@ impl FundingCarryEngine {
             let est_daily = tot_ntl * (w_live / 100.0) / 365.0;
             let accrued: f64 = st.active_positions.iter().map(|p| p.est_cum_funding_usd).sum();
 
+            let pool_snaps = self.risk.lock().pool_margin_snapshots();
+            let rebalance_plan = compute_pool_rebalance_plan(&pool_snaps);
+            st.pool_balances = pool_snaps
+                .iter()
+                .map(|&(v, eq, free, ratio)| PoolMarginSummary {
+                    venue: v,
+                    equity_usd: eq,
+                    free_margin_usd: free,
+                    free_margin_ratio: ratio,
+                })
+                .collect();
+            st.rebalance_plan = rebalance_plan.clone();
             st.portfolio_notional_usd = tot_ntl;
             st.weighted_live_apr_pct = w_live;
             st.weighted_hist_apr_pct = w_hist;
             st.est_daily_usd = est_daily;
             st.total_est_accrued_usd = accrued;
             st.top_candidates = quotes.iter().take(16).cloned().collect();
+            for adv in &rebalance_plan {
+                info!("[CARRY-REBAL] {}", adv.summary);
+            }
 
             let top_str: Vec<String> = quotes
                 .iter()
@@ -4547,6 +4875,7 @@ mod tests {
             arcus_symbol: None,
             entropy_symbol: None,
             popdex_symbol: None,
+            bulk_symbol: None,
         }];
         let excluded: HashSet<String> = ["ETH", "SOL", "BTC", "SPY"]
             .iter()
@@ -4652,5 +4981,108 @@ mod tests {
         assert!(!should_fallback_to_taker_open(
             100.50, 100.0, 4.5, 0.0, 2.0, 2.0, 15.0, -1.0
         ));
+    }
+
+    #[test]
+    fn test_basis_carry_hybrid_unlocks_positive_basis_with_tailwind_funding() {
+        let mut cfg = test_cfg();
+        cfg.maker_exec_enabled = true;
+        cfg.basis_entry_min_net_bps = 12.0;
+        cfg.basis_entry_min_live_apr_pct = 5.0;
+        cfg.basis_entry_min_hist_apr_pct = 0.0;
+
+        // Moderate +10% APR (< 20% min_entry_apr) BUT huge +20bp positive basis on Bulk(0bp Maker) <-> Lighter(0bp Taker)!
+        let blk_f = VenueFundingData {
+            live_apr_pct: 12.0,
+            avg24_apr_pct: 8.0,
+            avg72_apr_pct: 6.0,
+            vol_24h_usd: Some(500_000.0),
+            has_hist: true,
+        };
+        let lm_f = VenueFundingData {
+            live_apr_pct: 2.0,
+            avg24_apr_pct: 2.0,
+            avg72_apr_pct: 2.0,
+            vol_24h_usd: None,
+            has_hist: true,
+        };
+        let q = score_carry_pair_with_exec(
+            &cfg,
+            "ANT",
+            AssetClass::Crypto,
+            VenueId::Bulk,
+            VenueId::LighterMain,
+            &blk_f,
+            &lm_f,
+            100.20,
+            100.22,
+            99.99,
+            100.00,
+            2.0,
+            1.0,
+            5_000.0,
+            5_000.0,
+            0.0, // Bulk 0bp Maker!
+            3.5,
+            0.0,
+            0.0, // Lighter 0bp Taker!
+        );
+        assert!(q.eligible, "basis-carry hybrid should unlock, got reason={}", q.reason);
+        assert!(q.reason.starts_with("ok_basis"), "reason={}", q.reason);
+        assert_eq!(q.maker_leg, Some(VenueId::Bulk));
+        assert!((q.roundtrip_fee_bps - 0.0).abs() < 1e-9);
+        assert_eq!(q.payback_hours, 0.0);
+
+        // If funding is negative tailwind (live_apr = -2%), even wide basis must be rejected!
+        let neg_blk = VenueFundingData {
+            live_apr_pct: 0.0,
+            ..blk_f
+        };
+        let q_neg = score_carry_pair_with_exec(
+            &cfg,
+            "ANT",
+            AssetClass::Crypto,
+            VenueId::Bulk,
+            VenueId::LighterMain,
+            &neg_blk,
+            &lm_f,
+            100.25,
+            100.27,
+            99.99,
+            100.00,
+            2.0,
+            1.0,
+            5_000.0,
+            5_000.0,
+            0.0,
+            3.5,
+            0.0,
+            0.0,
+        );
+        assert!(!q_neg.eligible);
+    }
+
+    #[test]
+    fn test_dynamic_capital_balance_bonus_and_rebalance_plan() {
+        // Idle pool pair (85%, 90%) gets strong positive bonus vs tight pair (36%, 90%)
+        let idle_bonus = capital_balance_adjustment_apr(Some(0.85), Some(0.90), 8.0);
+        let tight_pen = capital_balance_adjustment_apr(Some(0.36), Some(0.90), 8.0);
+        assert!(idle_bonus > 5.0 && idle_bonus <= 8.0, "idle_bonus={idle_bonus}");
+        assert!(tight_pen < -3.0 && tight_pen >= -8.0, "tight_pen={tight_pen}");
+
+        // Rebalance advisor recommends moving surplus USDC from idle PopDEX/Bulk to congested Lighter
+        let pools = vec![
+            (VenueId::PopDex, 850.0, 800.0, 0.94),
+            (VenueId::Bulk, 440.0, 400.0, 0.91),
+            (VenueId::Arcus, 730.0, 550.0, 0.75),
+            (VenueId::LighterMain, 410.0, 145.0, 0.35),
+            (VenueId::LighterRh, 445.0, 140.0, 0.31),
+        ];
+        let plan = compute_pool_rebalance_plan(&pools);
+        assert!(!plan.is_empty(), "expected actionable rebalance advice");
+        assert!(plan.iter().all(|a| a.amount_usd >= 50.0));
+        assert!(plan
+            .iter()
+            .any(|a| a.from_venue == VenueId::PopDex && matches!(a.to_venue, VenueId::LighterRh | VenueId::LighterMain)));
     }
 }

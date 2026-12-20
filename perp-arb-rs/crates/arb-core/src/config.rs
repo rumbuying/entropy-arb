@@ -110,6 +110,21 @@ pub struct CarryStrategyConfig {
     /// Single-leg anti-liquidation valve: auto-close dual legs if on-chain liquidation distance drops below this % (e.g. 45%)
     #[serde(default = "default_carry_min_liq_dist_pct")]
     pub min_liq_distance_pct: f64,
+    /// Basis-Carry Hybrid: allow opening a pair when net entry basis (`entry_basis_bps - roundtrip_fee_bps`) >= this threshold (0 = disabled)
+    #[serde(default = "default_carry_basis_entry_min_net_bps")]
+    pub basis_entry_min_net_bps: f64,
+    /// Basis-Carry Hybrid: minimum live funding APR (%) required as tailwind for basis-triggered entry
+    #[serde(default = "default_carry_basis_entry_min_live_apr")]
+    pub basis_entry_min_live_apr_pct: f64,
+    /// Basis-Carry Hybrid: minimum historical funding APR (%) required for basis-triggered entry
+    #[serde(default)]
+    pub basis_entry_min_hist_apr_pct: f64,
+    /// Dynamic capital pool balancing: ranking bonus/penalty (+/- APR%) favouring idle margin pools over congested pools
+    #[serde(default = "default_carry_capital_balance_bonus_apr")]
+    pub capital_balance_bonus_apr: f64,
+    /// Dynamic notional down-scaling floor (USD) when a tight margin pool cannot fit full target notional (0 = disabled)
+    #[serde(default = "default_carry_min_scaled_notional_usd")]
+    pub min_scaled_notional_usd: f64,
     /// Curated liquid Carry universe (strictly disjoint from Mode B & ignored_symbols)
     #[serde(default)]
     pub candidates: Vec<CarryCandidateConfig>,
@@ -151,6 +166,11 @@ impl Default for CarryStrategyConfig {
             emergency_free_margin_ratio: default_carry_emergency_margin_ratio(),
             max_adverse_move_pct: default_carry_max_adverse_move_pct(),
             min_liq_distance_pct: default_carry_min_liq_dist_pct(),
+            basis_entry_min_net_bps: default_carry_basis_entry_min_net_bps(),
+            basis_entry_min_live_apr_pct: default_carry_basis_entry_min_live_apr(),
+            basis_entry_min_hist_apr_pct: 0.0,
+            capital_balance_bonus_apr: default_carry_capital_balance_bonus_apr(),
+            min_scaled_notional_usd: default_carry_min_scaled_notional_usd(),
             candidates: Vec::new(),
         }
     }
@@ -172,6 +192,8 @@ pub struct CarryCandidateConfig {
     pub entropy_symbol: Option<String>,
     #[serde(default)]
     pub popdex_symbol: Option<String>,
+    #[serde(default)]
+    pub bulk_symbol: Option<String>,
 }
 
 fn default_asset_class_crypto() -> AssetClass {
@@ -353,6 +375,8 @@ pub struct SymbolConfig {
     pub entropy_symbol: Option<String>,
     #[serde(default)]
     pub popdex_symbol: Option<String>,
+    #[serde(default)]
+    pub bulk_symbol: Option<String>,
 }
 
 fn default_lighter_so() -> String { "vendor/lighter/lighter-signer-linux-amd64.so".into() }
@@ -423,5 +447,9 @@ fn default_carry_tp_basis_bps() -> f64 { 25.0 }
 fn default_carry_emergency_margin_ratio() -> f64 { 0.22 }
 fn default_carry_max_adverse_move_pct() -> f64 { 45.0 }
 fn default_carry_min_liq_dist_pct() -> f64 { 45.0 }
+fn default_carry_basis_entry_min_net_bps() -> f64 { 12.0 }
+fn default_carry_basis_entry_min_live_apr() -> f64 { 5.0 }
+fn default_carry_capital_balance_bonus_apr() -> f64 { 8.0 }
+fn default_carry_min_scaled_notional_usd() -> f64 { 100.0 }
 fn default_log_dir() -> String { "logs".into() }
 fn default_metrics_bind() -> String { "127.0.0.1:9100".into() }
