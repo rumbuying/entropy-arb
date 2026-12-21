@@ -736,6 +736,9 @@ pub struct CarryPosition {
     /// Consecutive 5-min scans where live spread APR fell below `stale_live_apr` (< 3%).
     #[serde(default)]
     pub stale_live_streak: u32,
+    /// Last execution timestamp (open, top-up, or delta-heal) in epoch us; guards Delta-Heal grace window.
+    #[serde(default)]
+    pub last_trade_ts_us: i64,
 }
 
 /// Scanned candidate summary surfaced to logs and the read-only dashboard.
@@ -1554,6 +1557,25 @@ pub fn effective_max_entry_adverse_basis_bps(
     }
 }
 
+/// Pure gate for Carry Delta-Heal: requires 90s post-trade grace (covers top-ups & prior heals!),
+/// no active Maker execution on this symbol, and fresh REST reconciles on BOTH legs after the trade.
+pub fn should_allow_delta_heal(
+    now_us_val: i64,
+    last_trade_ts_us: i64,
+    short_last_sync_us: i64,
+    long_last_sync_us: i64,
+    maker_busy: bool,
+) -> bool {
+    if maker_busy {
+        return false;
+    }
+    if now_us_val - last_trade_ts_us < 90_000_000 {
+        return false;
+    }
+    let min_sync_ts = last_trade_ts_us + 5_000_000;
+    short_last_sync_us > min_sync_ts && long_last_sync_us > min_sync_ts
+}
+
 /// Toxic-flow hedge-jump anti-snipe abort threshold (bps vs placement anchor).
 pub const ANTI_SNIPE_DRIFT_BPS: f64 = 2.5;
 
@@ -1869,7 +1891,7 @@ pub struct FundingCarryEngine {
     usdt_usd_rate: Mutex<f64>,
     cloid_seq: AtomicU64,
     active_maker: Mutex<Option<ActiveCarryMaker>>,
-    mismatch_streaks: Mutex<HashMap<String, u32>>,
+    mismatch_streaks: Mutex<HashMap<String, (bool, u32)>>,
     shutdown_rx: Mutex<Option<watch::Receiver<bool>>>,
 }
 
@@ -2272,7 +2294,7 @@ impl FundingCarryEngine {
                     .map(|b| b.mid);
                 (sm, lm)
             };
-            let (s_liq, l_liq, s_free, l_free, s_free_usd, l_free_usd, s_pos, l_pos) = {
+            let (s_liq, l_liq, s_free, l_free, s_free_usd, l_free_usd, s_pos, l_pos, s_sync_us, l_sync_us) = {
                 let rm = self.risk.lock();
                 (
                     rm.liq_price(pos.short_venue, &pos.symbol),
@@ -2283,6 +2305,8 @@ impl FundingCarryEngine {
                     rm.effective_free_collateral(pos.long_venue),
                     rm.position(pos.short_venue, &pos.symbol),
                     rm.position(pos.long_venue, &pos.symbol),
+                    rm.accounts.get(&pos.short_venue).map(|a| a.last_sync_us).unwrap_or(0),
+                    rm.accounts.get(&pos.long_venue).map(|a| a.last_sync_us).unwrap_or(0),
                 )
             };
 
@@ -2291,25 +2315,49 @@ impl FundingCarryEngine {
             );
             telemetry_updates.push((pos.symbol.clone(), snap));
 
-            // P0-2 Carry Delta-Mismatch Auto-Healer (only after 90s post-open grace, 2 consecutive 15s checks = 30s confirmed):
-            // If an execution partial-fill or transient Leg-2 drop left >= $15 naked single-leg imbalance, auto-trim excess!
-            let age_s = (now_us() - pos.opened_ts_us) / 1_000_000;
+            // P0-2 Carry Delta-Mismatch Auto-Healer:
+            // Strictly requires:
+            //   1) >= 90s grace after last open / top-up / heal (`last_trade_ts_us`)
+            //   2) No in-flight Maker execution on this symbol
+            //   3) BOTH venues completed a fresh REST reconcile >= 5s AFTER `last_trade_ts_us`
+            //   4) 3 consecutive 15s checks (45s) in the SAME mismatch direction (prevents reconcile-stagger ping-pong!)
+            let last_trade_ts = pos.last_trade_ts_us.max(pos.opened_ts_us);
+            let maker_busy = self
+                .active_maker
+                .lock()
+                .as_ref()
+                .map(|m| m.symbol == pos.symbol)
+                .unwrap_or(false);
+            let heal_allowed = should_allow_delta_heal(
+                now_us(),
+                last_trade_ts,
+                s_sync_us,
+                l_sync_us,
+                maker_busy,
+            );
             let mid_opt = s_mark.or(l_mark);
-            if age_s >= 90 && matches!(dec, ExitDecision::Hold) {
+            if !heal_allowed {
+                self.mismatch_streaks.lock().remove(&pos.symbol);
+            } else if matches!(dec, ExitDecision::Hold) {
                 if let Some(mid) = mid_opt.filter(|&m| m > 0.0) {
                     let s_open = (-s_pos).max(0.0);
                     let l_open = l_pos.max(0.0);
                     let diff_qty = (s_open - l_open).abs();
                     let diff_usd = diff_qty * mid;
                     if diff_usd >= 15.0 {
+                        let short_heavy = s_open > l_open;
                         let streak = {
                             let mut ms = self.mismatch_streaks.lock();
-                            let c = ms.entry(pos.symbol.clone()).or_insert(0);
-                            *c += 1;
-                            *c
+                            let entry = ms.entry(pos.symbol.clone()).or_insert((short_heavy, 0));
+                            if entry.0 == short_heavy {
+                                entry.1 += 1;
+                            } else {
+                                *entry = (short_heavy, 1);
+                            }
+                            entry.1
                         };
-                        if streak >= 2 && !self.shadow_mode {
-                            let (trim_v, trim_side) = if s_open > l_open {
+                        if streak >= 3 && !self.shadow_mode {
+                            let (trim_v, trim_side) = if short_heavy {
                                 (pos.short_venue, Side::Buy)
                             } else {
                                 (pos.long_venue, Side::Sell)
@@ -2332,7 +2380,7 @@ impl FundingCarryEngine {
                                 let tq = spec.floor_qty(diff_qty);
                                 if tq >= spec.min_base {
                                     warn!(
-                                        "[CARRY-DELTA-HEAL] {} on-chain mismatch s={:.6} l={:.6} (diff=${:.2}) confirmed 30s — trimming {:.6} on {} ({})!",
+                                        "[CARRY-DELTA-HEAL] {} on-chain mismatch s={:.6} l={:.6} (diff=${:.2}) confirmed 45s — trimming {:.6} on {} ({})!",
                                         pos.symbol, s_open, l_open, diff_usd, tq, trim_v, trim_side
                                     );
                                     if is_lighter_venue(trim_v) {
@@ -2358,6 +2406,19 @@ impl FundingCarryEngine {
                                         "[CARRY-DELTA-HEAL-DONE] {} {} filled={:.6}/{:.6} err={:?}",
                                         pos.symbol, trim_v, res.filled_qty, tq, res.err
                                     );
+                                    // Record fresh trade timestamp & trimmed qty so next reconcile never ping-pongs!
+                                    let heal_ts = now_us();
+                                    let trimmed_matched = s_open.min(l_open);
+                                    {
+                                        let mut st = self.state.lock();
+                                        if let Some(p) = st.active_positions.iter_mut().find(|x| x.symbol == pos.symbol) {
+                                            p.last_trade_ts_us = heal_ts;
+                                            if res.filled_qty > 1e-12 && trimmed_matched > 1e-12 {
+                                                p.qty = trimmed_matched;
+                                                p.notional_usd = trimmed_matched * mid;
+                                            }
+                                        }
+                                    }
                                     self.telemetry.notify_telegram_key(
                                         "arb.carry_delta_heal",
                                         format!(
@@ -4660,6 +4721,7 @@ impl FundingCarryEngine {
                         old.entry_basis_bps = (s_u / l_u - 1.0) * 1e4;
                     }
                     old.last_update_ts_us = now;
+                    old.last_trade_ts_us = now;
                     old.last_live_apr_pct = q.live_apr_pct;
                     old.last_hist24_apr_pct = q.hist24_apr_pct;
                     old.last_hist72_apr_pct = q.hist72_apr_pct;
@@ -4687,6 +4749,7 @@ impl FundingCarryEngine {
                     min_liq_dist_pct: None,
                     min_venue_free_ratio: None,
                     stale_live_streak: 0,
+                    last_trade_ts_us: now,
                 };
                 st.active_positions.retain(|p| p.symbol != q.symbol);
                 st.active_positions.push(pos);
@@ -5518,6 +5581,7 @@ mod tests {
             min_liq_dist_pct: None,
             min_venue_free_ratio: None,
             stale_live_streak: 0,
+            last_trade_ts_us: 0,
         };
 
         // 1. After 2 hours (< min_hold 8h) soft decay to +4% should HOLD (don't churn fees!)
@@ -5778,6 +5842,7 @@ mod tests {
             min_liq_dist_pct: None,
             min_venue_free_ratio: None,
             stale_live_streak: 0,
+            last_trade_ts_us: 0,
         };
 
         // 1. Healthy normal move (+10%, liq at $5.6 -> +154% dist, free margin 56% / 86%) => HOLD
@@ -6358,6 +6423,7 @@ mod tests {
             min_liq_dist_pct: None,
             min_venue_free_ratio: None,
             stale_live_streak: 6,
+            last_trade_ts_us: 0,
         };
         // Arcus returns liq_px = None, free_usd = $510 on $300 leg => synthetic 170% liq dist (healthy HOLD!)
         let (d_ok, s_ok) = evaluate_single_leg_safety_with_collateral(
@@ -6418,6 +6484,7 @@ mod tests {
             min_liq_dist_pct: None,
             min_venue_free_ratio: None,
             stale_live_streak: 6,
+            last_trade_ts_us: 0,
         };
         // apr_decay while non-inverted & < 72h -> net_floor = -2.0 + 7.6 - 7.0 = -1.4bp
         let min_b = soft_close_min_basis_bps(&cfg, &pos, "apr_decay", 24.0, 0.0);
@@ -6661,5 +6728,42 @@ mod tests {
         let merged = merge_discovered_candidates_scoped(&[], disc_cr, vec![], &HashSet::new(), &ex_v, 10, 5);
         let sol = merged.iter().find(|c| c.symbol == "SOL").expect("SOL must be unlocked on HL+Bulk");
         assert_eq!(sol.venues, vec![VenueId::HlMain, VenueId::Bulk]);
+    }
+
+    #[test]
+    fn test_delta_heal_grace_prevents_post_topup_ping_pong() {
+        let t_topup = 1_700_000_000_000_000i64;
+        // 7s after top-up (exact OP 07:51:38 incident!): PopDEX synced, Lighter stale -> MUST block!
+        assert!(!should_allow_delta_heal(
+            t_topup + 7_000_000,
+            t_topup,
+            t_topup + 6_000_000,
+            t_topup - 8_000_000,
+            false,
+        ));
+        // 100s after top-up, but one leg's REST snapshot is still pre-trade -> MUST block!
+        assert!(!should_allow_delta_heal(
+            t_topup + 100_000_000,
+            t_topup,
+            t_topup + 95_000_000,
+            t_topup + 2_000_000,
+            false,
+        ));
+        // 100s after top-up with active Maker execution in flight -> MUST block!
+        assert!(!should_allow_delta_heal(
+            t_topup + 100_000_000,
+            t_topup,
+            t_topup + 95_000_000,
+            t_topup + 95_000_000,
+            true,
+        ));
+        // 100s after top-up, BOTH venues freshly reconciled after trade, Maker idle -> ALLOW!
+        assert!(should_allow_delta_heal(
+            t_topup + 100_000_000,
+            t_topup,
+            t_topup + 95_000_000,
+            t_topup + 95_000_000,
+            false,
+        ));
     }
 }
