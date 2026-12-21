@@ -21,6 +21,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from ledger_store import CST_TZ, LedgerStore
+from tg_bot import TelegramQueryBot
 
 HERE = Path(__file__).resolve().parent
 ENTROPY_ENV_PATH = Path(os.environ.get("ENTROPY_ENV_PATH", "/root/code/entropy/.env"))
@@ -37,6 +38,7 @@ DIGEST_MIN_CST = int(os.environ.get("LEDGER_TG_DIGEST_MIN", "5"))
 LEDGER_PUBLIC_URL = os.environ.get("LEDGER_PUBLIC_URL", "https://taoli.coinfetcher.xyz/ledger/")
 
 TG_PREFS_LOCK = threading.Lock()
+SAMPLER_LOCK = threading.Lock()
 
 TG_NOTIFICATION_CATALOG: list[dict] = [
     {
@@ -526,15 +528,21 @@ def maybe_send_morning_digest() -> None:
 def run_sampler_once() -> None:
     global LAST_SAMPLE_TS, LAST_SAMPLE_ERR
     assert STORE is not None
-    try:
-        STORE.sample_live()
-        STORE.rebuild_daily_ledger()
-        LAST_SAMPLE_TS = time.time()
-        LAST_SAMPLE_ERR = ""
-        maybe_send_morning_digest()
-    except Exception as exc:
-        LAST_SAMPLE_ERR = str(exc)
-        print(f"[entropy-ledger] sample/rebuild error: {exc}", file=sys.stderr, flush=True)
+    with SAMPLER_LOCK:
+        try:
+            STORE.sample_live()
+            STORE.rebuild_daily_ledger()
+            LAST_SAMPLE_TS = time.time()
+            LAST_SAMPLE_ERR = ""
+            maybe_send_morning_digest()
+        except Exception as exc:
+            LAST_SAMPLE_ERR = str(exc)
+            print(f"[entropy-ledger] sample/rebuild error: {exc}", file=sys.stderr, flush=True)
+
+
+def refresh_if_stale(max_age_sec: float = 20.0) -> None:
+    if time.time() - LAST_SAMPLE_TS >= max_age_sec:
+        run_sampler_once()
 
 
 def sampler_loop() -> None:
@@ -748,6 +756,18 @@ def main() -> None:
     run_sampler_once()
     t = threading.Thread(target=sampler_loop, name="ledger-sampler", daemon=True)
     t.start()
+
+    tg_bot = TelegramQueryBot(
+        load_credentials=load_telegram_credentials,
+        get_store=lambda: STORE,
+        format_daily_digest=format_daily_digest,
+        refresh_if_stale=refresh_if_stale,
+        get_sampler_status=lambda: (LAST_SAMPLE_TS, LAST_SAMPLE_ERR),
+        public_url=LEDGER_PUBLIC_URL,
+        stop_event=STOP_EVENT,
+    )
+    tg_thread = threading.Thread(target=tg_bot.run_forever, name="telegram-bot-poller", daemon=True)
+    tg_thread.start()
 
     httpd = ThreadingHTTPServer((BIND_HOST, BIND_PORT), LedgerHandler)
 

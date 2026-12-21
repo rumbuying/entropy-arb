@@ -7,6 +7,7 @@ import io
 import json
 import sqlite3
 import tempfile
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -388,6 +389,115 @@ class TestTelegramPrefs(unittest.TestCase):
                     srv.save_telegram_prefs({"daily_digest_time": "25:99"})
             finally:
                 srv.TG_PREFS_PATH = orig_path
+
+
+class TestTelegramQueryBot(unittest.TestCase):
+    def test_command_parsing_slash_and_chinese_aliases(self) -> None:
+        import tg_bot
+
+        self.assertEqual(tg_bot.parse_command("/today"), ("today", ""))
+        self.assertEqual(tg_bot.parse_command("/today@MyEntropyBot"), ("today", ""))
+        self.assertEqual(tg_bot.parse_command("今天赚了多少"), ("today", ""))
+        self.assertEqual(tg_bot.parse_command("今日盈利"), ("today", ""))
+        self.assertEqual(tg_bot.parse_command("/yesterday"), ("yesterday", ""))
+        self.assertEqual(tg_bot.parse_command("昨日复盘"), ("yesterday", ""))
+        self.assertEqual(tg_bot.parse_command("/day 2026-12-19"), ("day", "2026-12-19"))
+        self.assertEqual(tg_bot.parse_command("2026-12-19"), ("day", "2026-12-19"))
+        self.assertEqual(tg_bot.parse_command("总资产余额"), ("summary", ""))
+        self.assertEqual(tg_bot.parse_command("/pos"), ("pos", ""))
+        self.assertEqual(tg_bot.parse_command("持仓"), ("pos", ""))
+        self.assertEqual(tg_bot.parse_command("/health"), ("health", ""))
+        self.assertEqual(tg_bot.parse_command("系统状态"), ("health", ""))
+        self.assertEqual(tg_bot.parse_command("/help"), ("help", ""))
+        self.assertEqual(tg_bot.parse_command("/foobar"), ("unknown", "foobar"))
+        self.assertIsNone(tg_bot.parse_command("随便聊聊无关内容"))
+
+    def test_formatters_and_message_chunking(self) -> None:
+        import tg_bot
+
+        summary = {
+            "today_cst": "2026-12-21",
+            "this_month": "2026-12",
+            "this_year": "2026",
+            "portfolio_equity_usd": 5645.12,
+            "today": {"portfolio": {"pnl_usd": 12.34, "roi_pct": 0.22, "active_days": 1, "win_days": 1}},
+            "month": {
+                "portfolio": {"pnl_usd": 98.76, "roi_pct": 1.85, "active_days": 10, "win_days": 8},
+                "arb": {"pnl_usd": 80.0},
+                "vol": {"pnl_usd": -5.24},
+                "grid": {"pnl_usd": 24.0},
+            },
+            "year": {"portfolio": {"pnl_usd": 98.76, "roi_pct": 1.85, "active_days": 10, "win_days": 8}},
+            "all_time": {"portfolio": {"pnl_usd": 98.76, "roi_pct": 1.85, "active_days": 10, "win_days": 8}},
+            "venues": [{"venue": "hl-arb", "equity_usd": 1080.0, "share_pct": 19.1}],
+        }
+        s_txt = tg_bot.format_summary_reply(summary, "https://taoli.coinfetcher.xyz/ledger/")
+        self.assertIn("$5,645.12", s_txt)
+        self.assertIn("HL-套利", s_txt)
+        self.assertIn("套利 $+80.00", s_txt)
+
+        pos_txt = tg_bot.format_positions_reply(
+            {
+                "carry": {
+                    "portfolio_notional_usd": 3200.0,
+                    "weighted_live_apr_pct": 42.5,
+                    "est_daily_usd": 3.72,
+                    "total_est_accrued_usd": 11.4,
+                    "active_positions": [
+                        {
+                            "symbol": "AAVE",
+                            "short_venue": "arcus",
+                            "long_venue": "lighter-rh",
+                            "notional_usd": 300.0,
+                            "last_live_apr_pct": 35.0,
+                            "est_cum_funding_usd": 1.25,
+                            "min_liq_dist_pct": 210.0,
+                        }
+                    ],
+                }
+            },
+            {
+                "today_summary": {"target_volume_usd": 12000.0, "wear_bps": 2.1, "net_pnl_usd": -2.52},
+                "tasks": [
+                    {
+                        "status": "RUNNING",
+                        "config": {"id": "t1", "name": "PopDEX ↔ Lighter"},
+                        "today_target_vol_usd": 12000.0,
+                        "today_net_pnl_usd": -2.52,
+                        "rolling_wear_bps": 2.1,
+                    }
+                ],
+            },
+            {
+                "grids": [
+                    {
+                        "record": {"status": "RUNNING", "config": {"venue": "bulk", "symbol": "BTC-USD"}},
+                        "net_pnl_usd": 6.4,
+                        "unrealized_pnl_usd": -0.7,
+                    }
+                ]
+            },
+        )
+        self.assertIn("AAVE", pos_txt)
+        self.assertIn("PopDEX ↔ Lighter", pos_txt)
+        self.assertIn("BTC-USD", pos_txt)
+
+        health_txt = tg_bot.format_health_reply(
+            {"health": {"halted": False}, "carry": {"pool_balances": [{"venue": "arcus", "equity_usd": 688.0, "free_margin_ratio": 0.74}]}},
+            {"tasks": []},
+            {"venues": [{"venue": "hyperliquid", "account": {"equity_usd": 196.0, "free_margin_usd": 190.0}}]},
+            {"ok": True, "streams": {"a": True, "b": True}, "records_written": 12345},
+            time.time() - 5,
+            "",
+        )
+        self.assertIn("套利✅", health_txt)
+        self.assertIn("录波✅", health_txt)
+        self.assertIn("2/2 路在线", health_txt)
+
+        long_txt = "\n".join(f"line-{i}-" + ("x" * 100) for i in range(60))
+        chunks = tg_bot.split_telegram_message(long_txt, limit=1000)
+        self.assertGreater(len(chunks), 3)
+        self.assertTrue(all(len(c) <= 1000 for c in chunks))
 
 
 if __name__ == "__main__":
