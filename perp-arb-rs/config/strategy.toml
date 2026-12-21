@@ -33,15 +33,15 @@ symbol_cooldown_sec = 300
 [carry]
 enabled = true
 rebalance_interval_sec = 300
-# Crypto slots (12) + dedicated US-Equity slots (4, never crowded out by Crypto!)
-max_active_positions = 12
+# Crypto slots (15) + dedicated US-Equity slots (4, never crowded out by Crypto!)
+max_active_positions = 15
 max_equity_positions = 4
-# APR-tiered per-leg sizing ($4.6k 6-pool tier): >=60% (hist>=30%) -> $460, 30-60% -> $360, <30% -> $260
-position_notional_usd = 360.0
+# APR-tiered per-leg sizing ($5.0k 6-pool ~2.0x tier): >=60% (hist>=30%) -> $580, 30-60% -> $450, <30% -> $300
+position_notional_usd = 450.0
 high_apr_threshold_pct = 60.0
-high_apr_notional_usd = 460.0
+high_apr_notional_usd = 580.0
 low_apr_threshold_pct = 30.0
-low_apr_notional_usd = 260.0
+low_apr_notional_usd = 300.0
 # Boot-time cross-venue auto-discovery (strictly skips ignored_symbols!)
 auto_discover_candidates = true
 auto_discover_max_crypto = 55
