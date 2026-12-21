@@ -2035,6 +2035,10 @@ impl FundingCarryEngine {
                                         "[CARRY-DELTA-HEAL-DONE] {} {} filled={:.6}/{:.6} err={:?}",
                                         pos.symbol, trim_v, res.filled_qty, tq, res.err
                                     );
+                                    self.telemetry.notify_telegram(format!(
+                                        "⚠️ [套利 Delta 自动对齐] {} 检测到单腿失衡 ${:.2} (s={:.4} / l={:.4})，已自动裁齐 {} {:.4}/{:.4}",
+                                        pos.symbol, diff_usd, s_open, l_open, trim_v, res.filled_qty, tq
+                                    ));
                                     self.mismatch_streaks.lock().remove(&pos.symbol);
                                 }
                             }
@@ -4176,6 +4180,19 @@ impl FundingCarryEngine {
             net_entry_bps,
             q.live_apr_pct
         );
+        self.telemetry.notify_telegram(format!(
+            "🟢 [套利开仓] {} ${:.0}/腿 ({})\n空 {} @ {:.5} / 多 {} @ {:.5}\n入场基差 {:+.1}bp (净 {:+.1}bp) · 实时 APR {:+.1}%",
+            q.symbol,
+            notional,
+            if leg1_was_maker { "Maker+Hedge" } else { "Taker" },
+            q.short_venue,
+            short_px,
+            q.long_venue,
+            long_px,
+            actual_basis_bps,
+            net_entry_bps,
+            q.live_apr_pct
+        ));
         true
     }
 
@@ -4267,6 +4284,10 @@ impl FundingCarryEngine {
                     "[CARRY-CLOSE-ORPHAN-DONE] {} {} filled={:.6}/{:.6} err={:?}",
                     pos.symbol, ov, oout.filled_qty, oqty, oout.err
                 );
+                self.telemetry.notify_telegram(format!(
+                    "⚠️ [套利孤立单腿直平] {} 原因={} | 仅 {} 在仓，已直接平仓 {:.4}/{:.4}",
+                    pos.symbol, reason, ov, oout.filled_qty, oqty
+                ));
                 if oout.filled_qty >= oqty * 0.95 {
                     self.state
                         .lock()
@@ -4579,6 +4600,19 @@ impl FundingCarryEngine {
             net_rt_bps,
             pos.est_cum_funding_usd
         );
+        let pnl_icon = if realized_pnl_usd >= 0.0 { "✅" } else { "🔻" };
+        self.telemetry.notify_telegram(format!(
+            "{} [套利平仓] {} ${:.0}/腿 ({})\n原因: {} | 净盈亏 ${:+.2}\n明细: 资费 ${:+.2} · 基差&费 ${:+.2} ({:+.1}bp)",
+            pnl_icon,
+            pos.symbol,
+            closed_notional_usd,
+            if leg1_was_maker { "Maker+Hedge" } else { "Taker" },
+            reason,
+            realized_pnl_usd,
+            realized_funding_usd,
+            realized_basis_net_usd,
+            net_rt_bps
+        ));
     }
 
     fn refresh_kpis_and_persist(

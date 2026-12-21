@@ -263,6 +263,7 @@ pub struct VolEngine {
     cmd_rx: mpsc::Receiver<EngineCmd>,
     event_rx: Option<mpsc::Receiver<VenueEvent>>,
     event_tx: mpsc::Sender<VenueEvent>,
+    tg_client: Option<(reqwest::Client, String, String)>,
 }
 
 impl VolEngine {
@@ -300,6 +301,35 @@ impl VolEngine {
             updated_ts_ms: now_ms(),
         }));
 
+        let tg_client = if sim_mode {
+            None
+        } else {
+            let tok = std::env::var("VOL_TG_BOT_TOKEN")
+                .or_else(|_| std::env::var("TG_BOT_TOKEN"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let chat = std::env::var("VOL_TG_CHAT_ID")
+                .or_else(|_| std::env::var("TG_CHAT_ID"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            match (tok, chat) {
+                (Some(t), Some(c)) => {
+                    info!("[vol-engine] Telegram halt notifier enabled");
+                    Some((
+                        reqwest::Client::builder()
+                            .timeout(Duration::from_secs(8))
+                            .build()
+                            .unwrap_or_default(),
+                        t,
+                        c,
+                    ))
+                }
+                _ => None,
+            }
+        };
+
         let mut engine = Self {
             venues,
             binance_leader,
@@ -326,6 +356,7 @@ impl VolEngine {
             cmd_rx,
             event_rx: Some(event_rx),
             event_tx,
+            tg_client,
         };
         engine.restore_from_store()?;
 
@@ -339,6 +370,28 @@ impl VolEngine {
 
     pub fn event_sender(&self) -> mpsc::Sender<VenueEvent> {
         self.event_tx.clone()
+    }
+
+    fn notify_telegram(&self, text: String) {
+        if self.sim_mode {
+            return;
+        }
+        if let Some((client, tok, chat)) = &self.tg_client {
+            let client = client.clone();
+            let url = format!("https://api.telegram.org/bot{tok}/sendMessage");
+            let chat = chat.clone();
+            tokio::spawn(async move {
+                let _ = client
+                    .post(&url)
+                    .json(&serde_json::json!({
+                        "chat_id": chat,
+                        "text": text,
+                        "disable_web_page_preview": true
+                    }))
+                    .send()
+                    .await;
+            });
+        }
     }
 
     fn restore_from_store(&mut self) -> Result<()> {
@@ -683,13 +736,14 @@ impl VolEngine {
             self.store.log_event("ERROR", Some(&tid), &msg);
             if let Some(tr) = self.tasks.get_mut(&tid) {
                 tr.stored.status = TaskStatus::HaltedRisk;
-                tr.stored.status_reason = Some(msg);
+                tr.stored.status_reason = Some(msg.clone());
                 let _ = self.store.upsert_task(&tr.stored);
                 if let Some(ref mut ac) = tr.active_cycle {
                     ac.cycle.phase = CyclePhase::Escaping;
                     ac.cycle.close_reason = Some("emergency_free_margin".into());
                 }
             }
+            self.notify_telegram(format!("🚨 [刷量风控停机] 任务 {} 已触发 HALTED_RISK\n{}", tid, msg));
         }
 
         // Record periodic wear snapshot every 60s
@@ -1771,9 +1825,13 @@ impl VolEngine {
             self.store.log_event("ERROR", Some(&owner.task_id), &err_msg);
             if let Some(tr) = self.tasks.get_mut(&owner.task_id) {
                 tr.stored.status = TaskStatus::HaltedRisk;
-                tr.stored.status_reason = Some(err_msg);
+                tr.stored.status_reason = Some(err_msg.clone());
                 let _ = self.store.upsert_task(&tr.stored);
             }
+            self.notify_telegram(format!(
+                "🚨 [刷量孤儿单停机] 任务 {} 已触发 HALTED_RISK\n{}",
+                owner.task_id, err_msg
+            ));
         }
     }
 
@@ -2545,9 +2603,11 @@ impl VolEngine {
                     let _ = self.store.upsert_cycle(&ac.cycle);
                     let _ = self.store.compute_and_write_venue_ledger();
                     tr.stored.status = TaskStatus::HaltedRisk;
-                    tr.stored.status_reason = Some(msg);
+                    tr.stored.status_reason = Some(msg.clone());
                     tr.stored.updated_ts_ms = now;
                     let _ = self.store.upsert_task(&tr.stored);
+                    let alert = format!("🚨 [刷量连续对冲失败停机] 任务 {} 已触发 HALTED_RISK\n{}", task_id, msg);
+                    self.notify_telegram(alert);
                 }
             }
         }
@@ -3580,6 +3640,15 @@ impl VolEngine {
                         tr.stored.status_reason = Some(msg.clone());
                         let _ = self.store.upsert_task(&tr.stored);
                         self.store.log_event("WARN", Some(&tid), &msg);
+                        let alert = format!(
+                            "🛑 [刷量磨损熔断停机] {} ({})\n{}\n今日有效量 ${:.0} · 今日净损益 ${:+.2}",
+                            tr.stored.config.name,
+                            tid,
+                            msg,
+                            tr.today_target_vol_usd,
+                            tr.today_net_pnl_usd
+                        );
+                        self.notify_telegram(alert);
                     } else if wear_bps >= tr.stored.config.rolling_wear_warn_bps {
                         tr.wear_widen_bps = 0.8;
                     } else {

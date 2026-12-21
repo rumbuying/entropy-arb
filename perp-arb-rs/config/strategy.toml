@@ -265,7 +265,7 @@ dust_flush_ms = 3000
 [telemetry]
 log_dir = "logs"
 metrics_bind = "127.0.0.1:9100"
-telegram_enabled = false
+telegram_enabled = true
 
 # 5 Tightest/Deepest Overlapping US Equities: Arcus 0.00bp Maker (USDC) -> Entropy hl:io 0.90bp Taker
 # PAUSED (reduce_only = true): measured hl:io taker latency ~860-1400ms produced -15bp 5s markouts;
