@@ -192,15 +192,45 @@ fn has_valid_venue_pair(venues: &[VenueId]) -> bool {
 /// Crypto & US-Equity overlaps up to `max_crypto` / `max_equity`.
 pub fn merge_discovered_candidates(
     existing: &[CarryCandidateConfig],
-    mut discovered_crypto: Vec<(String, Vec<VenueId>, f64)>,
-    mut discovered_equity: Vec<(String, Vec<VenueId>, f64)>,
+    discovered_crypto: Vec<(String, Vec<VenueId>, f64)>,
+    discovered_equity: Vec<(String, Vec<VenueId>, f64)>,
     excluded: &HashSet<String>,
     max_crypto: usize,
     max_equity: usize,
 ) -> Vec<CarryCandidateConfig> {
+    merge_discovered_candidates_scoped(
+        existing,
+        discovered_crypto,
+        discovered_equity,
+        excluded,
+        &HashMap::new(),
+        max_crypto,
+        max_equity,
+    )
+}
+
+/// Pure candidate merger with per-venue symbol exclusions (isolates shared vol venues without
+/// blocking dedicated Carry pools like `Bulk-Arb <-> HL-Arb`).
+pub fn merge_discovered_candidates_scoped(
+    existing: &[CarryCandidateConfig],
+    mut discovered_crypto: Vec<(String, Vec<VenueId>, f64)>,
+    mut discovered_equity: Vec<(String, Vec<VenueId>, f64)>,
+    excluded: &HashSet<String>,
+    excluded_venues: &HashMap<VenueId, HashSet<String>>,
+    max_crypto: usize,
+    max_equity: usize,
+) -> Vec<CarryCandidateConfig> {
+    let venue_ok = |v: VenueId, sym_upper: &str| -> bool {
+        !excluded_venues
+            .get(&v)
+            .map(|set| set.contains(sym_upper))
+            .unwrap_or(false)
+    };
     let mut disc_venues: HashMap<String, Vec<VenueId>> = HashMap::new();
     for (s, vs, _) in discovered_crypto.iter().chain(discovered_equity.iter()) {
-        disc_venues.insert(s.to_uppercase(), vs.clone());
+        let su = s.to_uppercase();
+        let filtered: Vec<VenueId> = vs.iter().copied().filter(|&v| venue_ok(v, &su)).collect();
+        disc_venues.insert(su, filtered);
     }
 
     let mut out: Vec<CarryCandidateConfig> = Vec::new();
@@ -215,12 +245,16 @@ pub fn merge_discovered_candidates(
         }
         let mut c = orig.clone();
         c.symbol = su.clone();
+        c.venues.retain(|&v| venue_ok(v, &su));
         if let Some(extra_vs) = disc_venues.get(&su) {
             for &v in extra_vs {
-                if !c.venues.contains(&v) {
+                if venue_ok(v, &su) && !c.venues.contains(&v) {
                     c.venues.push(v);
                 }
             }
+        }
+        if !has_valid_venue_pair(&c.venues) {
+            continue;
         }
         match c.asset_class {
             AssetClass::Crypto => crypto_cnt += 1,
@@ -243,12 +277,13 @@ pub fn merge_discovered_candidates(
             break;
         }
         let su = sym.to_uppercase();
-        if excluded.contains(&su) || !has_valid_venue_pair(&venues) || !seen.insert(su.clone()) {
+        let filtered: Vec<VenueId> = venues.into_iter().filter(|&v| venue_ok(v, &su)).collect();
+        if excluded.contains(&su) || !has_valid_venue_pair(&filtered) || !seen.insert(su.clone()) {
             continue;
         }
         out.push(CarryCandidateConfig {
             symbol: su,
-            venues,
+            venues: filtered,
             asset_class: AssetClass::Crypto,
             lighter_symbol: None,
             lighter_main_symbol: None,
@@ -265,12 +300,13 @@ pub fn merge_discovered_candidates(
             break;
         }
         let su = sym.to_uppercase();
-        if excluded.contains(&su) || !has_valid_venue_pair(&venues) || !seen.insert(su.clone()) {
+        let filtered: Vec<VenueId> = venues.into_iter().filter(|&v| venue_ok(v, &su)).collect();
+        if excluded.contains(&su) || !has_valid_venue_pair(&filtered) || !seen.insert(su.clone()) {
             continue;
         }
         out.push(CarryCandidateConfig {
             symbol: su,
-            venues,
+            venues: filtered,
             asset_class: AssetClass::UsEquity,
             lighter_symbol: None,
             lighter_main_symbol: None,
@@ -286,10 +322,11 @@ pub fn merge_discovered_candidates(
 }
 
 /// Boot-time multi-venue market auto-discovery across HL Main, EntropyIo, Lighter-Main, Lighter-RH,
-/// Arcus, PopDEX, and Bulk (strictly skipping `excluded`). Gracefully falls back to `cfg.candidates` on any REST error.
+/// Arcus, PopDEX, and Bulk (strictly skipping `excluded` & per-venue `excluded_venues`).
 pub async fn discover_carry_candidates(
     cfg: &CarryStrategyConfig,
     excluded: &HashSet<String>,
+    excluded_venues: &HashMap<VenueId, HashSet<String>>,
     popdex_enabled: bool,
     lighter_main_enabled: bool,
     bulk_enabled: bool,
@@ -573,6 +610,13 @@ pub async fn discover_carry_candidates(
             venues.push(VenueId::Bulk);
         }
 
+        venues.retain(|v| {
+            !excluded_venues
+                .get(v)
+                .map(|set| set.contains(&sym))
+                .unwrap_or(false)
+        });
+
         if !has_valid_venue_pair(&venues) {
             continue;
         }
@@ -601,11 +645,12 @@ pub async fn discover_carry_candidates(
         }
     }
 
-    let merged = merge_discovered_candidates(
+    let merged = merge_discovered_candidates_scoped(
         &cfg.candidates,
         disc_crypto,
         disc_equity,
         excluded,
+        excluded_venues,
         cfg.auto_discover_max_crypto,
         cfg.auto_discover_max_equity,
     );
@@ -1474,6 +1519,143 @@ pub fn evaluate_carry_exit(
     ExitDecision::Hold
 }
 
+/// Basis / anti-snipe guard mode for `execute_maker_leg` (protects BOTH opens and soft-exit closes!).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MakerBasisGuard {
+    /// Opening Carry: enforce `basis >= -(max_entry_adverse_basis_bps + extra_buf)` AND `< 4.0bp` drift vs anchor.
+    Open,
+    /// Soft-exit Close (`apr_decay`, `apr_decay_live`, `smart_rotation`, `basis_take_profit`):
+    /// enforce `close_basis >= min_close_basis_bps - extra_buf` AND `< 4.0bp` drift vs anchor.
+    SoftClose { min_close_basis_bps: f64 },
+    /// Emergency / Flip exit: no basis floor.
+    Unrestricted,
+}
+
+/// Pure basis + 4bp anti-snipe check shared by Carry opens and soft-exit closes.
+pub fn maker_basis_guard_ok(
+    guard: MakerBasisGuard,
+    cfg: &CarryStrategyConfig,
+    basis_bps: f64,
+    extra_buf_bps: f64,
+    anchor_basis: Option<f64>,
+) -> bool {
+    if !basis_bps.is_finite() {
+        return false;
+    }
+    match guard {
+        MakerBasisGuard::Unrestricted => true,
+        MakerBasisGuard::Open => {
+            if basis_bps < -(cfg.max_entry_adverse_basis_bps + extra_buf_bps) {
+                return false;
+            }
+            if let Some(anc) = anchor_basis {
+                if anc - basis_bps >= 4.0 {
+                    return false;
+                }
+            }
+            true
+        }
+        MakerBasisGuard::SoftClose { min_close_basis_bps } => {
+            if basis_bps < min_close_basis_bps - extra_buf_bps {
+                return false;
+            }
+            if let Some(anc) = anchor_basis {
+                if anc - basis_bps >= 4.0 {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Minimum acceptable close basis (bps) during a 55s soft-exit Maker close so resting orders
+/// never get sniped into a net loss or violate `basis_take_profit`.
+pub fn soft_close_min_basis_bps(
+    cfg: &CarryStrategyConfig,
+    pos: &CarryPosition,
+    reason: &str,
+    held_hours: f64,
+    est_cum_funding_bps: f64,
+) -> f64 {
+    if reason == "basis_take_profit" {
+        return (cfg.take_profit_basis_bps - 3.0) + pos.roundtrip_fee_bps - pos.entry_basis_bps;
+    }
+    if reason == "smart_rotation" {
+        let breakeven_basis = pos.roundtrip_fee_bps - pos.entry_basis_bps - est_cum_funding_bps;
+        return breakeven_basis.max(SMART_ROT_MIN_EXIT_BASIS_BPS - 1.0);
+    }
+    // apr_decay / apr_decay_live: keep net exit >= -2bp and exit basis >= -6bp while non-inverted & < 72h
+    if pos.last_live_apr_pct >= -5.0 && held_hours < 72.0 {
+        let net_floor_basis = -2.0 + pos.roundtrip_fee_bps - pos.entry_basis_bps - est_cum_funding_bps;
+        net_floor_basis.max(-6.0)
+    } else {
+        // Stale >= 72h or inverted: allow wider floor while still keeping 4bp anchor anti-snipe active!
+        -25.0
+    }
+}
+
+/// Realistic exit basis (bps) when closing with passive Maker on one leg + L2-VWAP Taker hedge on the other.
+/// Caps Maker spread-capture credit at 12.5bp vs mid so ultra-wide illiquid quotes never fabricate phantom TP.
+#[allow(clippy::too_many_arguments)]
+pub fn calc_maker_assisted_exit_basis_bps(
+    short_venue: VenueId,
+    long_venue: VenueId,
+    s_book: &OrderBook,
+    l_book: &OrderBook,
+    spec_s: Option<&InstrumentSpec>,
+    spec_l: Option<&InstrumentSpec>,
+    notional_usd: f64,
+    maker_choice: Option<bool>,
+    usdt_usd_rate: f64,
+) -> Option<f64> {
+    let sbbo = s_book.bbo()?;
+    let lbbo = l_book.bbo()?;
+    if sbbo.ask_px <= 0.0 || lbbo.bid_px <= 0.0 {
+        return None;
+    }
+    let max_maker_improve = 12.5 / 1e4;
+    let (s_raw, l_raw) = match (maker_choice, spec_s, spec_l) {
+        (Some(true), Some(ss), _) => {
+            // Buy back short passively on short_venue, sell long via Taker L2-VWAP on long_venue
+            let m_px = calc_passive_maker_px(Side::Buy, &sbbo, ss)
+                .max(sbbo.mid * (1.0 - max_maker_improve));
+            let t_px = l_book
+                .estimate_taker_vwap(Side::Sell, notional_usd)
+                .map(|(v, _)| v)
+                .unwrap_or(lbbo.bid_px);
+            (m_px, t_px)
+        }
+        (Some(false), _, Some(ls)) => {
+            // Sell long passively on long_venue, buy back short via Taker L2-VWAP on short_venue
+            let m_px = calc_passive_maker_px(Side::Sell, &lbbo, ls)
+                .min(lbbo.mid * (1.0 + max_maker_improve));
+            let t_px = s_book
+                .estimate_taker_vwap(Side::Buy, notional_usd)
+                .map(|(v, _)| v)
+                .unwrap_or(sbbo.ask_px);
+            (t_px, m_px)
+        }
+        _ => {
+            let s_t = s_book
+                .estimate_taker_vwap(Side::Buy, notional_usd)
+                .map(|(v, _)| v)
+                .unwrap_or(sbbo.ask_px);
+            let l_t = l_book
+                .estimate_taker_vwap(Side::Sell, notional_usd)
+                .map(|(v, _)| v)
+                .unwrap_or(lbbo.bid_px);
+            (s_t, l_t)
+        }
+    };
+    let s_usd = venue_price_to_usd(short_venue, s_raw, usdt_usd_rate);
+    let l_usd = venue_price_to_usd(long_venue, l_raw, usdt_usd_rate);
+    if s_usd <= 0.0 || l_usd <= 0.0 {
+        return None;
+    }
+    Some((l_usd / s_usd - 1.0) * 1e4)
+}
+
 /// Choose leg execution order for Carry opens & closes:
 /// 1. Execute `EntropyIo` (`hl:io`, ~800ms HIP-3 taker) FIRST so we never sit unhedged waiting on it;
 /// 2. Otherwise execute the non-Lighter leg FIRST (deterministic 6-90ms fill before 0bp Lighter leg).
@@ -1548,6 +1730,7 @@ pub struct FundingCarryEngine {
     candidate_symbols: HashSet<String>,
     equity_symbols: HashSet<String>,
     excluded_symbols: HashSet<String>,
+    excluded_venue_symbols: HashMap<VenueId, HashSet<String>>,
     http: Client,
     books: SharedBooks,
     specs: SharedSpecs,
@@ -1571,6 +1754,7 @@ impl FundingCarryEngine {
         shadow_mode: bool,
         log_dir: &str,
         excluded_symbols: HashSet<String>,
+        excluded_venue_symbols: HashMap<VenueId, HashSet<String>>,
         books: SharedBooks,
         specs: SharedSpecs,
         adapters: HashMap<VenueId, Arc<dyn ExchangeAdapter>>,
@@ -1625,6 +1809,7 @@ impl FundingCarryEngine {
             candidate_symbols,
             equity_symbols,
             excluded_symbols,
+            excluded_venue_symbols,
             http,
             books,
             specs,
@@ -1639,6 +1824,17 @@ impl FundingCarryEngine {
             mismatch_streaks: Mutex::new(HashMap::new()),
             shutdown_rx: Mutex::new(None),
         })
+    }
+
+    fn is_venue_symbol_excluded(&self, venue: VenueId, symbol: &str) -> bool {
+        let su = symbol.to_uppercase();
+        if self.excluded_symbols.contains(&su) {
+            return true;
+        }
+        self.excluded_venue_symbols
+            .get(&venue)
+            .map(|set| set.contains(&su))
+            .unwrap_or(false)
     }
 
     fn load_state(
@@ -2218,6 +2414,9 @@ impl FundingCarryEngine {
             // Fetch history if ANY pair on this candidate has live spread >= hist_pre_apr
             let mut rates = Vec::new();
             for &v in &c.venues {
+                if self.is_venue_symbol_excluded(v, &c.symbol) {
+                    continue;
+                }
                 if let Some(d) = live_map.get(&(v, c.symbol.clone())) {
                     rates.push((v, d.live_apr_pct));
                 }
@@ -2284,7 +2483,7 @@ impl FundingCarryEngine {
         self.reconcile_and_process_exits(&enriched, &all_quotes, now, usdt_fx)
             .await;
 
-        // 2. Open new top-ranked eligible Carry positions up to Crypto & dedicated US-Equity slot caps
+        // 2. Open new top-ranked eligible Carry positions (or top up partial-fill stubs like OP $24 -> $450!)
         if !self.shadow_mode && !self.risk.lock().global_halted {
             let mut opened_this_cycle = 0usize;
             for q in &all_quotes {
@@ -2293,53 +2492,78 @@ impl FundingCarryEngine {
                 }
                 let is_eq =
                     q.asset_class == AssetClass::UsEquity || self.is_equity_symbol(&q.symbol);
-                let (crypto_cnt, equity_cnt, already_held) = {
+                let (crypto_cnt, equity_cnt, existing_same_pair, held_other_pair) = {
                     let st = self.state.lock();
-                    let held = st.active_positions.iter().any(|p| p.symbol == q.symbol);
+                    let found = st
+                        .active_positions
+                        .iter()
+                        .find(|p| p.symbol == q.symbol)
+                        .cloned();
+                    let (same, other) = match found {
+                        Some(p) if p.short_venue == q.short_venue && p.long_venue == q.long_venue => {
+                            (Some(p), false)
+                        }
+                        Some(_) => (None, true),
+                        None => (None, false),
+                    };
                     let (cr, eq) = self.slot_counts(&st.active_positions);
-                    (cr, eq, held)
+                    (cr, eq, same, other)
                 };
-                if self.cfg.max_equity_positions > 0 {
-                    if crypto_cnt >= self.cfg.max_active_positions
-                        && equity_cnt >= self.cfg.max_equity_positions
-                    {
-                        break;
-                    }
-                    if is_eq && equity_cnt >= self.cfg.max_equity_positions {
-                        continue;
-                    }
-                    if !is_eq && crypto_cnt >= self.cfg.max_active_positions {
-                        continue;
-                    }
-                } else if crypto_cnt + equity_cnt >= self.cfg.max_active_positions {
-                    break;
-                }
-                if already_held {
+                if held_other_pair {
                     continue;
                 }
-                // Never collide with a live Mode B (or manual) inventory lot that has not finished unwinding
-                let ref_px = {
-                    let books = self.books.read();
-                    books
-                        .get(&(q.short_venue, q.symbol.clone()))
-                        .and_then(|b| b.bbo())
-                        .map(|b| b.mid)
-                        .or_else(|| {
-                            books
-                                .get(&(q.long_venue, q.symbol.clone()))
-                                .and_then(|b| b.bbo())
-                                .map(|b| b.mid)
-                        })
-                        .unwrap_or(0.0)
+                let full_target = target_notional_for_quote(&self.cfg, q);
+                let is_topup = existing_same_pair.is_some();
+                let mut target_notional = if let Some(ref cur) = existing_same_pair {
+                    let min_topup = self.cfg.min_scaled_notional_usd.max(60.0);
+                    let deficit = full_target - cur.notional_usd;
+                    if cur.notional_usd >= full_target * 0.65 || deficit < min_topup {
+                        continue;
+                    }
+                    deficit
+                } else {
+                    if self.cfg.max_equity_positions > 0 {
+                        if crypto_cnt >= self.cfg.max_active_positions
+                            && equity_cnt >= self.cfg.max_equity_positions
+                        {
+                            continue;
+                        }
+                        if is_eq && equity_cnt >= self.cfg.max_equity_positions {
+                            continue;
+                        }
+                        if !is_eq && crypto_cnt >= self.cfg.max_active_positions {
+                            continue;
+                        }
+                    } else if crypto_cnt + equity_cnt >= self.cfg.max_active_positions {
+                        continue;
+                    }
+                    full_target
                 };
-                if self.risk.lock().has_any_open_position(&q.symbol, ref_px, 5.0) {
-                    debug!(
-                        "[CARRY] skip open {} — existing non-carry inventory still open (waiting for unwind)",
-                        q.symbol
-                    );
-                    continue;
+
+                // For brand-new entries only: never collide with a live Mode B (or manual) inventory lot
+                if !is_topup {
+                    let ref_px = {
+                        let books = self.books.read();
+                        books
+                            .get(&(q.short_venue, q.symbol.clone()))
+                            .and_then(|b| b.bbo())
+                            .map(|b| b.mid)
+                            .or_else(|| {
+                                books
+                                    .get(&(q.long_venue, q.symbol.clone()))
+                                    .and_then(|b| b.bbo())
+                                    .map(|b| b.mid)
+                            })
+                            .unwrap_or(0.0)
+                    };
+                    if self.risk.lock().has_any_open_position(&q.symbol, ref_px, 5.0) {
+                        debug!(
+                            "[CARRY] skip open {} — existing non-carry inventory still open (waiting for unwind)",
+                            q.symbol
+                        );
+                        continue;
+                    }
                 }
-                let mut target_notional = target_notional_for_quote(&self.cfg, q);
                 // Check risk gate (unified HL + Lighter RH/Main RPM + free margin ratio + post-open safety buffer)
                 let lighter_rpm_ok = [q.short_venue, q.long_venue]
                     .into_iter()
@@ -2986,6 +3210,11 @@ impl FundingCarryEngine {
             for j in (i + 1)..cand.venues.len() {
                 let v1 = cand.venues[i];
                 let v2 = cand.venues[j];
+                if self.is_venue_symbol_excluded(v1, &cand.symbol)
+                    || self.is_venue_symbol_excluded(v2, &cand.symbol)
+                {
+                    continue;
+                }
                 // Disallow same-family Lighter Mainnet <-> Lighter-RH pairs: funding rates track
                 // closely and fleeting 1h divergences quickly collapse to 0% APR.
                 if matches!(
@@ -3228,20 +3457,60 @@ impl FundingCarryEngine {
                 }
             }
 
-            // Current exit basis if closed right now: BUY short_venue @ ask, SELL long_venue @ bid (USD-normalized)
+            // Current exit basis: when passive Maker close is enabled, evaluate realistic
+            // Maker-assisted exit basis (passive Maker leg capped at <=12.5bp vs mid + L2-VWAP Taker hedge)
+            // so wide-spread books don't lock 0% APR zombies behind a phantom dual-Taker crossing cost!
             let exit_basis_bps = {
                 let books = self.books.read();
-                let sb = books
-                    .get(&(pos.short_venue, pos.symbol.clone()))
-                    .and_then(|b| b.bbo());
-                let lb = books
-                    .get(&(pos.long_venue, pos.symbol.clone()))
-                    .and_then(|b| b.bbo());
-                match (sb, lb) {
-                    (Some(s), Some(l)) if s.ask_px > 0.0 => {
-                        let s_ask_usd = venue_price_to_usd(pos.short_venue, s.ask_px, usdt_usd_rate);
-                        let l_bid_usd = venue_price_to_usd(pos.long_venue, l.bid_px, usdt_usd_rate);
-                        (l_bid_usd / s_ask_usd - 1.0) * 1e4
+                let specs = self.specs.read();
+                let sb_opt = books.get(&(pos.short_venue, pos.symbol.clone()));
+                let lb_opt = books.get(&(pos.long_venue, pos.symbol.clone()));
+                let ss_opt = specs.get(&(pos.short_venue, pos.symbol.clone()));
+                let ls_opt = specs.get(&(pos.long_venue, pos.symbol.clone()));
+                match (sb_opt, lb_opt) {
+                    (Some(sb), Some(lb)) => {
+                        let maker_choice = match (self.cfg.maker_exec_enabled, ss_opt, ls_opt, sb.bbo(), lb.bbo()) {
+                            (true, Some(ss), Some(ls), Some(bs), Some(bl)) => {
+                                let est_ntl = pos.notional_usd.max(50.0);
+                                let si = sb
+                                    .estimate_taker_vwap(Side::Buy, est_ntl)
+                                    .map(|(_, imp)| imp)
+                                    .unwrap_or(25.0);
+                                let li = lb
+                                    .estimate_taker_vwap(Side::Sell, est_ntl)
+                                    .map(|(_, imp)| imp)
+                                    .unwrap_or(25.0);
+                                choose_maker_leg_with_impact(
+                                    pos.short_venue,
+                                    pos.long_venue,
+                                    ss.maker_fee_bps,
+                                    ss.taker_fee_bps,
+                                    ls.maker_fee_bps,
+                                    ls.taker_fee_bps,
+                                    bs.spread_bps,
+                                    bl.spread_bps,
+                                    si,
+                                    li,
+                                )
+                                .filter(|&is_short| {
+                                    let mv = if is_short { pos.short_venue } else { pos.long_venue };
+                                    self.adapters.get(&mv).map(|a| a.supports_maker()).unwrap_or(false)
+                                })
+                            }
+                            _ => None,
+                        };
+                        calc_maker_assisted_exit_basis_bps(
+                            pos.short_venue,
+                            pos.long_venue,
+                            sb,
+                            lb,
+                            ss_opt,
+                            ls_opt,
+                            pos.notional_usd.max(50.0),
+                            maker_choice,
+                            usdt_usd_rate,
+                        )
+                        .unwrap_or(-pos.entry_basis_bps)
                     }
                     _ => -pos.entry_basis_bps,
                 }
@@ -3351,7 +3620,7 @@ impl FundingCarryEngine {
         side2: Side,
         qty: f64,
         reduce_only: bool,
-        is_open: bool,
+        basis_guard: MakerBasisGuard,
         usdt_fx: f64,
     ) -> Option<(f64, f64, i64)> {
         let wait_secs = self.cfg.maker_wait_secs.clamp(5, 90);
@@ -3410,22 +3679,13 @@ impl FundingCarryEngine {
 
         let check_basis_ok =
             |quote_px: f64, b2_book: &OrderBook, extra_buf_bps: f64, anchor_basis: Option<f64>| -> bool {
-                if !is_open {
+                if matches!(basis_guard, MakerBasisGuard::Unrestricted) {
                     return true;
                 }
                 let Some(basis_bps) = calc_live_basis_bps(quote_px, b2_book) else {
                     return false;
                 };
-                if basis_bps < -(self.cfg.max_entry_adverse_basis_bps + extra_buf_bps) {
-                    return false;
-                }
-                // Toxic-flow anti-snipe abort: if hedge leg's L2 VWAP deteriorated >= 4.0bp vs placement anchor, cancel immediately!
-                if let Some(anc) = anchor_basis {
-                    if anc - basis_bps >= 4.0 {
-                        return false;
-                    }
-                }
-                true
+                maker_basis_guard_ok(basis_guard, &self.cfg, basis_bps, extra_buf_bps, anchor_basis)
             };
 
         let max_attempts = (wait_secs / requote_secs).max(1) + 2;
@@ -3782,7 +4042,17 @@ impl FundingCarryEngine {
         let (filled1, px1, fill_ts1, leg1_was_maker) = if use_maker {
             match self
                 .execute_maker_leg(
-                    &q.symbol, v1, side1, &adp1, &spec1, v2, side2, qty, false, true, usdt_fx,
+                    &q.symbol,
+                    v1,
+                    side1,
+                    &adp1,
+                    &spec1,
+                    v2,
+                    side2,
+                    qty,
+                    false,
+                    MakerBasisGuard::Open,
+                    usdt_fx,
                 )
                 .await
             {
@@ -4145,35 +4415,65 @@ impl FundingCarryEngine {
             realized_basis_net_usd: None,
         });
 
-        let pos = CarryPosition {
-            symbol: q.symbol.clone(),
-            short_venue: q.short_venue,
-            long_venue: q.long_venue,
-            qty: matched_qty,
-            notional_usd: notional,
-            short_entry_px: short_px,
-            long_entry_px: long_px,
-            entry_basis_bps: actual_basis_bps,
-            roundtrip_fee_bps: q.roundtrip_fee_bps,
-            opened_ts_us: now,
-            last_update_ts_us: now,
-            last_live_apr_pct: q.live_apr_pct,
-            last_hist24_apr_pct: q.hist24_apr_pct,
-            last_hist72_apr_pct: q.hist72_apr_pct,
-            last_exit_basis_bps: -actual_basis_bps,
-            est_cum_funding_usd: 0.0,
-            short_move_pct: 0.0,
-            min_liq_dist_pct: None,
-            min_venue_free_ratio: None,
-            stale_live_streak: 0,
-        };
-        {
+        let is_topup = {
             let mut st = self.state.lock();
-            st.active_positions.retain(|p| p.symbol != q.symbol);
-            st.active_positions.push(pos);
-        }
+            if let Some(old) = st.active_positions.iter_mut().find(|p| {
+                p.symbol == q.symbol
+                    && p.short_venue == q.short_venue
+                    && p.long_venue == q.long_venue
+            }) {
+                let new_qty = old.qty + matched_qty;
+                if new_qty > 1e-12 {
+                    old.short_entry_px =
+                        (old.qty * old.short_entry_px + matched_qty * short_px) / new_qty;
+                    old.long_entry_px =
+                        (old.qty * old.long_entry_px + matched_qty * long_px) / new_qty;
+                    old.qty = new_qty;
+                    old.notional_usd += notional;
+                    let s_u = venue_price_to_usd(old.short_venue, old.short_entry_px, usdt_fx_now);
+                    let l_u = venue_price_to_usd(old.long_venue, old.long_entry_px, usdt_fx_now);
+                    if l_u > 0.0 {
+                        old.entry_basis_bps = (s_u / l_u - 1.0) * 1e4;
+                    }
+                    old.last_update_ts_us = now;
+                    old.last_live_apr_pct = q.live_apr_pct;
+                    old.last_hist24_apr_pct = q.hist24_apr_pct;
+                    old.last_hist72_apr_pct = q.hist72_apr_pct;
+                }
+                true
+            } else {
+                let pos = CarryPosition {
+                    symbol: q.symbol.clone(),
+                    short_venue: q.short_venue,
+                    long_venue: q.long_venue,
+                    qty: matched_qty,
+                    notional_usd: notional,
+                    short_entry_px: short_px,
+                    long_entry_px: long_px,
+                    entry_basis_bps: actual_basis_bps,
+                    roundtrip_fee_bps: q.roundtrip_fee_bps,
+                    opened_ts_us: now,
+                    last_update_ts_us: now,
+                    last_live_apr_pct: q.live_apr_pct,
+                    last_hist24_apr_pct: q.hist24_apr_pct,
+                    last_hist72_apr_pct: q.hist72_apr_pct,
+                    last_exit_basis_bps: -actual_basis_bps,
+                    est_cum_funding_usd: 0.0,
+                    short_move_pct: 0.0,
+                    min_liq_dist_pct: None,
+                    min_venue_free_ratio: None,
+                    stale_live_streak: 0,
+                };
+                st.active_positions.retain(|p| p.symbol != q.symbol);
+                st.active_positions.push(pos);
+                false
+            }
+        };
+        let action_tag = if is_topup { "[CARRY-TOPUP-OK]" } else { "[CARRY-OPEN-OK]" };
+        let tg_title = if is_topup { "🟢 [套利加仓补齐]" } else { "🟢 [套利开仓]" };
         info!(
-            "[CARRY-OPEN-OK] {} mode={} qty={:.6} (${:.1}/leg) | SHORT {} @ {:.5} / LONG {} @ {:.5} | entry_basis={:+.2}bp net_entry={:+.2}bp | live_apr={:+.1}%",
+            "{} {} mode={} qty={:.6} (${:.1}/leg) | SHORT {} @ {:.5} / LONG {} @ {:.5} | entry_basis={:+.2}bp net_entry={:+.2}bp | live_apr={:+.1}%",
+            action_tag,
             q.symbol,
             if leg1_was_maker { "MAKER+HEDGE" } else { "TAKER" },
             matched_qty,
@@ -4189,7 +4489,8 @@ impl FundingCarryEngine {
         self.telemetry.notify_telegram_key(
             "arb.carry_open",
             format!(
-                "🟢 [套利开仓] {} ${:.0}/腿 ({})\n空 {} @ {:.5} / 多 {} @ {:.5}\n入场基差 {:+.1}bp (净 {:+.1}bp) · 实时 APR {:+.1}%",
+                "{} {} ${:.0}/腿 ({})\n空 {} @ {:.5} / 多 {} @ {:.5}\n入场基差 {:+.1}bp (净 {:+.1}bp) · 实时 APR {:+.1}%",
+                tg_title,
                 q.symbol,
                 notional,
                 if leg1_was_maker { "Maker+Hedge" } else { "Taker" },
@@ -4389,6 +4690,21 @@ impl FundingCarryEngine {
         let slip = (self.cfg.slippage_bps * 1.5) / 1e4;
         let usdt_fx_start = *self.usdt_usd_rate.lock();
 
+        let close_basis_guard = if allow_taker_fallback_on_close(reason, self.cfg.maker_fallback_to_taker_on_close) {
+            MakerBasisGuard::Unrestricted
+        } else {
+            let held_hours = ((now_us() - pos.opened_ts_us).max(0) as f64) / 3_600_000_000.0;
+            let est_fund_bps = if pos.notional_usd > 1e-6 {
+                pos.est_cum_funding_usd / pos.notional_usd * 1e4
+            } else {
+                0.0
+            };
+            let min_close = soft_close_min_basis_bps(&self.cfg, pos, reason, held_hours, est_fund_bps);
+            MakerBasisGuard::SoftClose {
+                min_close_basis_bps: min_close,
+            }
+        };
+
         let maker_res = if maker_choice.is_some() {
             self.execute_maker_leg(
                 &pos.symbol,
@@ -4400,7 +4716,7 @@ impl FundingCarryEngine {
                 side2,
                 qty,
                 true,
-                false,
+                close_basis_guard,
                 usdt_fx_start,
             )
             .await
@@ -5852,5 +6168,116 @@ mod tests {
             evaluate_carry_exit(&cfg, &pos, t_55, -15.0, -5.0, 0.0, None, false),
             ExitDecision::Exit("funding_flip")
         );
+    }
+
+    #[test]
+    fn test_p0_soft_close_maker_basis_guard_blocks_snipe_and_loss() {
+        let cfg = toml::from_str::<CarryStrategyConfig>("").unwrap();
+        let pos = CarryPosition {
+            symbol: "ZRO".into(),
+            short_venue: VenueId::HlMain,
+            long_venue: VenueId::PopDex,
+            qty: 300.0,
+            notional_usd: 220.0,
+            short_entry_px: 0.72,
+            long_entry_px: 0.7195,
+            entry_basis_bps: 7.0,
+            roundtrip_fee_bps: 7.6,
+            opened_ts_us: 0,
+            last_update_ts_us: 0,
+            last_live_apr_pct: 0.5,
+            last_hist24_apr_pct: 1.5,
+            last_hist72_apr_pct: 2.0,
+            last_exit_basis_bps: 0.0,
+            est_cum_funding_usd: 0.0,
+            short_move_pct: 0.0,
+            min_liq_dist_pct: None,
+            min_venue_free_ratio: None,
+            stale_live_streak: 6,
+        };
+        // apr_decay while non-inverted & < 72h -> net_floor = -2.0 + 7.6 - 7.0 = -1.4bp
+        let min_b = soft_close_min_basis_bps(&cfg, &pos, "apr_decay", 24.0, 0.0);
+        assert!((min_b - (-1.4)).abs() < 1e-6);
+        let guard = MakerBasisGuard::SoftClose {
+            min_close_basis_bps: min_b,
+        };
+        // Healthy anchor +2.0bp passes
+        assert!(maker_basis_guard_ok(guard, &cfg, 2.0, 0.5, None));
+        // Sudden 5bp toxic snipe (anchor +2.0bp -> -3.0bp) MUST abort immediately!
+        assert!(!maker_basis_guard_ok(guard, &cfg, -3.0, 1.5, Some(2.0)));
+        // Even if above floor (anchor +10.0bp -> +5.5bp = 4.5bp drop), 4bp anti-snipe cancels!
+        assert!(!maker_basis_guard_ok(guard, &cfg, 5.5, 1.5, Some(10.0)));
+        // Benign 1.5bp wiggle stays alive
+        assert!(maker_basis_guard_ok(guard, &cfg, 0.5, 1.5, Some(2.0)));
+    }
+
+    #[test]
+    fn test_p1_maker_assisted_exit_basis_unlocks_wide_spread_zombies() {
+        let mut s_book = OrderBook::default();
+        s_book.apply_snapshot(vec![(1.0000, 5000.0)], vec![(1.0002, 5000.0)], 1);
+        // Wide-spread PopDEX book (20bp spread: bid 0.9990 / ask 1.0010, mid 1.0000)
+        let mut l_book = OrderBook::default();
+        l_book.apply_snapshot(vec![(0.9990, 5000.0)], vec![(1.0010, 5000.0)], 1);
+        let spec_l = InstrumentSpec {
+            venue: VenueId::PopDex,
+            symbol: "ZRO".into(),
+            venue_symbol: "ZRO".into(),
+            market_id: 1,
+            price_decimals: 4,
+            size_decimals: 1,
+            tick_size: 0.0001,
+            step_size: 0.1,
+            min_base: 1.0,
+            min_notional: 5.0,
+            maker_fee_bps: 1.0,
+            taker_fee_bps: 4.0,
+            max_leverage: 10.0,
+            use_hl_sigfig: false,
+        };
+        // Dual-Taker exit looks hostile: (0.9990 / 1.0002 - 1) = -12.0bp (traps zombie!)
+        let taker_exit = calc_maker_assisted_exit_basis_bps(
+            VenueId::HlMain,
+            VenueId::PopDex,
+            &s_book,
+            &l_book,
+            None,
+            Some(&spec_l),
+            200.0,
+            None,
+            1.0,
+        )
+        .unwrap();
+        assert!(taker_exit < -10.0);
+
+        // Passive Maker on PopDEX long leg (sell @ ask 1.0010, buy HL @ ask 1.0002) = +8.0bp!
+        let maker_exit = calc_maker_assisted_exit_basis_bps(
+            VenueId::HlMain,
+            VenueId::PopDex,
+            &s_book,
+            &l_book,
+            None,
+            Some(&spec_l),
+            200.0,
+            Some(false),
+            1.0,
+        )
+        .unwrap();
+        assert!(maker_exit > 6.0, "expected positive Maker-assisted exit basis, got {maker_exit}");
+    }
+
+    #[test]
+    fn test_p1_venue_scoped_exclusion_unlocks_bulk_hl_while_isolating_vol() {
+        let mut ex_v: HashMap<VenueId, HashSet<String>> = HashMap::new();
+        for v in [VenueId::PopDex, VenueId::LighterMain, VenueId::LighterRh, VenueId::Arcus] {
+            ex_v.insert(v, ["SOL".to_string()].into_iter().collect());
+        }
+        let disc_cr = vec![(
+            "SOL".into(),
+            vec![VenueId::HlMain, VenueId::PopDex, VenueId::LighterMain, VenueId::Arcus, VenueId::Bulk],
+            1e9,
+        )];
+        let merged = merge_discovered_candidates_scoped(&[], disc_cr, vec![], &HashSet::new(), &ex_v, 10, 5);
+        let sol = merged.iter().find(|c| c.symbol == "SOL").expect("SOL must be unlocked on HL+Bulk");
+        assert_eq!(sol.venues, vec![VenueId::HlMain, VenueId::Bulk]);
     }
 }

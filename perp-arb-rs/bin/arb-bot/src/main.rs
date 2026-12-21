@@ -288,6 +288,15 @@ async fn main() -> Result<()> {
         .iter()
         .map(|s| s.to_uppercase())
         .collect();
+    let ignored_venues = cfg.general.ignored_venue_sets();
+    let is_venue_ignored = |v: VenueId, sym: &str| -> bool {
+        let su = sym.to_uppercase();
+        ignored.contains(&su)
+            || ignored_venues
+                .get(&v)
+                .map(|set| set.contains(&su))
+                .unwrap_or(false)
+    };
     let push_uniq = |list: &mut Vec<(String, Option<String>)>, sym: &str, ov: Option<String>| {
         if !list.iter().any(|(s, _)| s == sym) {
             list.push((sym.to_string(), ov));
@@ -344,6 +353,7 @@ async fn main() -> Result<()> {
         let discovered = discover_carry_candidates(
             &cfg.carry,
             &disc_excluded,
+            &ignored_venues,
             popdex_signer.is_some() || cli.shadow,
             lighter_main_signer.is_some() || cli.shadow,
             bulk_signer.is_some() || cli.shadow,
@@ -361,6 +371,9 @@ async fn main() -> Result<()> {
                 continue;
             }
             for &v in &cc.venues {
+                if is_venue_ignored(v, &cc.symbol) {
+                    continue;
+                }
                 match v {
                     VenueId::Arcus => push_uniq(&mut arc_syms, &cc.symbol, cc.arcus_symbol.clone()),
                     VenueId::LighterRh => push_uniq(&mut lrh_syms, &cc.symbol, cc.lighter_symbol.clone()),

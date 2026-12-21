@@ -1080,6 +1080,7 @@ impl GridEngine {
 
     fn on_stream_down(&self, venue: VenueId, reason: &str) {
         let mut guard = self.grids.write();
+        let mut degraded_cnt = 0usize;
         for st in guard.values_mut() {
             if st.record.config.venue == venue && st.record.status == GridStatus::Running {
                 st.record.status = GridStatus::Degraded;
@@ -1089,10 +1090,15 @@ impl GridEngine {
                     st.degraded_since = Some(Instant::now());
                 }
                 let _ = self.store.upsert_grid(&st.record);
+                degraded_cnt += 1;
             }
         }
         // NOTE: NEVER cancel resting orders or close positions on stream down!
-        warn!("[{venue}] stream down ({reason}) -> active grids entered DEGRADED (resting orders preserved)");
+        if degraded_cnt > 0 {
+            warn!("[{venue}] stream down ({reason}) -> {degraded_cnt} active grid(s) entered DEGRADED (resting orders preserved)");
+        } else {
+            tracing::debug!("[{venue}] idle stream disconnected ({reason}) (no active grids on venue)");
+        }
     }
 
     /// Fast-path WS fill handler (<50ms refill placement).

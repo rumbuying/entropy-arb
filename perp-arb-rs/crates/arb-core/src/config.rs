@@ -1,5 +1,6 @@
 use crate::types::{AssetClass, VenueId};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotConfig {
@@ -212,12 +213,24 @@ pub struct GeneralConfig {
     pub funding_poll_sec: u64,
     #[serde(default = "default_book_stale_ms")]
     pub book_stale_ms: i64,
-    /// Optional symbol blacklist (e.g. symbols reserved for co-located perp-vol-rs / perp-grid-rs)
+    /// Optional global symbol blacklist across all venues
     #[serde(default)]
     pub ignored_symbols: Vec<String>,
+    /// Optional per-venue symbol blacklist (isolates shared vol/grid venues without blocking dedicated pools like Bulk-Arb / HL-Arb)
+    #[serde(default)]
+    pub ignored_venue_symbols: HashMap<VenueId, Vec<String>>,
     /// Optional path to co-located `perp-vol-rs` venue-ledger.json for exact shared-account PnL isolation
     #[serde(default)]
     pub vol_ledger_path: Option<String>,
+}
+
+impl GeneralConfig {
+    pub fn ignored_venue_sets(&self) -> HashMap<VenueId, HashSet<String>> {
+        self.ignored_venue_symbols
+            .iter()
+            .map(|(&v, syms)| (v, syms.iter().map(|s| s.to_uppercase()).collect()))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -264,7 +264,9 @@ impl ArbEngine {
         adapters: HashMap<VenueId, Arc<dyn ExchangeAdapter>>,
         telemetry: Arc<Telemetry>,
     ) -> Arc<Self> {
-        let risk = RiskManager::new(cfg.risk.clone(), cfg.general.ignored_symbols.clone());
+        let ignored_venue_sets = cfg.general.ignored_venue_sets();
+        let risk = RiskManager::new(cfg.risk.clone(), cfg.general.ignored_symbols.clone())
+            .with_ignored_venue_symbols(ignored_venue_sets.clone());
         let mut sym_map = HashMap::new();
         for s in &cfg.symbols {
             if s.enabled && !risk.is_ignored(&s.symbol) {
@@ -297,6 +299,7 @@ impl ArbEngine {
                 shadow_mode,
                 &cfg.telemetry.log_dir,
                 excluded,
+                ignored_venue_sets,
                 Arc::clone(&books),
                 Arc::clone(&specs),
                 adapters.clone(),
@@ -817,7 +820,7 @@ impl ArbEngine {
                 );
             }
             PrivateEvent::Fill(fill) => {
-                if self.risk.lock().is_ignored(&fill.symbol) {
+                if self.risk.lock().is_ignored_on_venue(fill.venue, &fill.symbol) {
                     return;
                 }
                 info!(

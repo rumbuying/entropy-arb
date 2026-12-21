@@ -1286,7 +1286,7 @@ function renderDailyReport(rep) {
   roiEl.className = 'pill ' + ((t.roi_pct || 0) >= 0 ? 'on' : 'bad');
   document.getElementById('dPnlSub').innerHTML =
     `<span>三服务合计 <b class="${pnlCls(t.strategy_sum_pnl_usd)}">${fmtSignUsd(t.strategy_sum_pnl_usd || 0, 2)}</b></span>` +
-    `<span>对账差 <b class="muted">${fmtSignUsd(t.reconcile_gap_usd || 0, 2)}</b></span>`;
+    `<span title="PopDEX USDT 汇率浮动与跨期资费/账本采样时差">汇率/跨期残差 <b class="muted">${fmtSignUsd(t.reconcile_gap_usd || 0, 2)}</b></span>`;
 
   document.getElementById('dTradesMeta').textContent = `${t.trades_count || 0} 笔`;
   document.getElementById('dVolTotal').textContent = fmtUsd(t.volume_usd || 0, 0);

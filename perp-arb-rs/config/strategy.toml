@@ -10,10 +10,17 @@ reconcile_grace_sec = 5
 funding_poll_sec = 30
 book_stale_ms = 20000
 # Software isolation with perp-vol-rs on shared Arcus/Lighter/Lighter-RH/PopDEX accounts:
-# 1) 100% disjoint symbols: ignore all perp-vol-rs symbols so their positions/uPnL never enter arb exposure or PnL
+# 1) Global ban ONLY for symbols unused by Bulk/HL Carry; shared-account vol symbols (BTC/ETH/SOL/XRP/BNB/HYPE)
+#    are isolated strictly per-venue on PopDEX/Lighter/Arcus so Bulk-Arb (dedicated wallet) <-> HL-Arb is UNLOCKED!
 # 2) vol_ledger_path: subtract perp-vol-rs cumulative per-venue realized cashflow so arb PnL & Level-4 daily_loss_limit stay 100% isolated
-ignored_symbols = ["ETH", "SOL", "XRP", "BTC", "XAU", "HYPE", "BNB", "SPY", "QQQ", "META", "TSLA", "AMZN", "MSFT"]
+ignored_symbols = ["XAU", "SPY", "QQQ", "META", "TSLA", "AMZN", "MSFT"]
 vol_ledger_path = "/root/code/entropy/perp-vol-rs/data/venue-ledger.json"
+
+[general.ignored_venue_symbols]
+popdex = ["BTC", "ETH", "SOL", "XRP", "BNB", "HYPE"]
+lighter-main = ["BTC", "ETH", "SOL", "XRP", "BNB", "HYPE"]
+lighter-rh = ["BTC", "ETH", "SOL", "XRP", "BNB", "HYPE"]
+arcus = ["BTC", "ETH", "SOL", "XRP", "BNB", "HYPE"]
 
 [risk]
 # 0.35 (with projected post-open floor 0.30) keeps >= 5% buffer above co-located perp-vol-rs (0.30)
@@ -191,6 +198,43 @@ venues = ["hl-main", "lighter-main", "arcus", "popdex"]
 symbol = "WLFI"
 venues = ["hl-main", "lighter-main", "arcus", "popdex"]
 
+# Dedicated Bulk-Arb (6azj3B...) <-> HL-Arb liquid majors (100% isolated from PopDEX/Lighter/Arcus vol tasks & Bulk-Grid wallet!)
+[[carry.candidates]]
+symbol = "BTC"
+venues = ["hl-main", "bulk"]
+
+[[carry.candidates]]
+symbol = "ETH"
+venues = ["hl-main", "bulk"]
+
+[[carry.candidates]]
+symbol = "SOL"
+venues = ["hl-main", "bulk"]
+
+[[carry.candidates]]
+symbol = "XRP"
+venues = ["hl-main", "bulk"]
+
+[[carry.candidates]]
+symbol = "BNB"
+venues = ["hl-main", "bulk"]
+
+[[carry.candidates]]
+symbol = "HYPE"
+venues = ["hl-main", "bulk"]
+
+[[carry.candidates]]
+symbol = "PAXG"
+venues = ["hl-main", "bulk", "lighter-main", "popdex"]
+
+[[carry.candidates]]
+symbol = "PUMP"
+venues = ["hl-main", "bulk", "lighter-main", "popdex"]
+
+[[carry.candidates]]
+symbol = "MON"
+venues = ["hl-main", "bulk", "lighter-main", "popdex"]
+
 [[carry.candidates]]
 symbol = "AVAX"
 venues = ["hl-main", "lighter-main", "arcus", "popdex"]
@@ -199,6 +243,21 @@ venues = ["hl-main", "lighter-main", "arcus", "popdex"]
 # Uses 1.80bp round-trip hl:io (0.90bp) + Lighter-RH (0.00bp) or Arcus/PopDEX; strictly avoids Mode B
 # until any legacy overnight lot unwinds to flat, and competes fairly for Mode A slots only when
 # live APR >= 20% & 24h/72h hist APR >= 15% with tight regular-hours books.
+[[carry.candidates]]
+symbol = "AAPL"
+asset_class = "us-equity"
+venues = ["entropy-io", "lighter-rh", "arcus", "popdex", "bulk"]
+
+[[carry.candidates]]
+symbol = "MSTR"
+asset_class = "us-equity"
+venues = ["entropy-io", "lighter-rh", "arcus", "popdex", "bulk"]
+
+[[carry.candidates]]
+symbol = "CRCL"
+asset_class = "us-equity"
+venues = ["entropy-io", "lighter-rh", "arcus", "popdex", "bulk"]
+
 [[carry.candidates]]
 symbol = "MU"
 asset_class = "us-equity"

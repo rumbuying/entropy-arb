@@ -335,6 +335,9 @@ def format_daily_digest(report: dict) -> str:
         f"• 网格: ${float(grid.get('pnl_usd') or 0.0):+.2f} "
         f"(已实现 ${float(grid.get('realized_delta_usd') or 0.0):+.2f} · 浮盈 ${float(grid.get('unrealized_delta_usd') or 0.0):+.2f})"
     )
+    gap = float(t.get("reconcile_gap_usd") or 0.0)
+    if abs(gap) >= 0.05:
+        lines.append(f"• 汇率与跨期残差: ${gap:+.2f} (USDT汇率浮动/资费结算时差)")
 
     drivers = [d for d in (report.get("top_drivers") or []) if abs(float(d.get("pnl_usd") or 0.0)) >= 0.01][:3]
     if drivers:

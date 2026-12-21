@@ -30,6 +30,7 @@ impl VenueAccountState {
 pub struct RiskManager {
     pub cfg: RiskConfig,
     pub ignored_symbols: HashSet<String>,
+    pub ignored_venue_symbols: HashMap<VenueId, HashSet<String>>,
     /// (venue, symbol) -> signed base position
     positions: HashMap<(VenueId, String), f64>,
     /// (venue, symbol) -> authoritative on-chain liquidation price (when reported > 0)
@@ -61,6 +62,7 @@ impl RiskManager {
         Self {
             cfg,
             ignored_symbols,
+            ignored_venue_symbols: HashMap::new(),
             positions: HashMap::new(),
             liq_prices: HashMap::new(),
             last_fill_us: HashMap::new(),
@@ -76,8 +78,30 @@ impl RiskManager {
         }
     }
 
+    pub fn with_ignored_venue_symbols(
+        mut self,
+        map: HashMap<VenueId, HashSet<String>>,
+    ) -> Self {
+        self.ignored_venue_symbols = map
+            .into_iter()
+            .map(|(v, syms)| (v, syms.into_iter().map(|s| s.to_uppercase()).collect()))
+            .collect();
+        self
+    }
+
     pub fn is_ignored(&self, symbol: &str) -> bool {
         self.ignored_symbols.contains(&symbol.to_uppercase())
+    }
+
+    pub fn is_ignored_on_venue(&self, venue: VenueId, symbol: &str) -> bool {
+        let su = symbol.to_uppercase();
+        if self.ignored_symbols.contains(&su) {
+            return true;
+        }
+        self.ignored_venue_symbols
+            .get(&venue)
+            .map(|set| set.contains(&su))
+            .unwrap_or(false)
     }
 
     pub fn position(&self, venue: VenueId, symbol: &str) -> f64 {
@@ -154,7 +178,7 @@ impl RiskManager {
         let foreign_upnl: f64 = snap
             .positions
             .iter()
-            .filter(|p| self.is_ignored(&p.symbol))
+            .filter(|p| self.is_ignored_on_venue(venue, &p.symbol))
             .filter_map(|p| p.unrealized_pnl)
             .filter(|v| v.is_finite())
             .sum();
@@ -187,7 +211,7 @@ impl RiskManager {
         let mut seen: HashMap<String, f64> = HashMap::new();
         let mut seen_liq: HashMap<String, f64> = HashMap::new();
         for p in &snap.positions {
-            if self.is_ignored(&p.symbol) {
+            if self.is_ignored_on_venue(venue, &p.symbol) {
                 continue;
             }
             seen.insert(p.symbol.clone(), p.size);
@@ -198,7 +222,7 @@ impl RiskManager {
             }
         }
         for sym in tracked_symbols {
-            if self.is_ignored(sym) {
+            if self.is_ignored_on_venue(venue, sym) {
                 continue;
             }
             if let Some(&lp) = seen_liq.get(sym) {
@@ -346,7 +370,9 @@ impl RiskManager {
         if self.global_halted {
             return Err("global_halted");
         }
-        if self.is_ignored(symbol) {
+        if self.is_ignored_on_venue(short_venue, symbol)
+            || self.is_ignored_on_venue(long_venue, symbol)
+        {
             return Err("ignored_symbol");
         }
         if self.is_symbol_paused(symbol) {
@@ -484,7 +510,9 @@ impl RiskManager {
         if self.global_halted {
             return Err("global_halted");
         }
-        if self.is_ignored(symbol) {
+        if self.is_ignored_on_venue(maker_venue, symbol)
+            || self.is_ignored_on_venue(hedge_venue, symbol)
+        {
             return Err("ignored_symbol");
         }
         if self.is_symbol_paused(symbol) {
@@ -749,5 +777,86 @@ mod tests {
         rm.adopt_snapshot(&snap2, 5, &tracked);
         assert!((rm.total_equity_usd() - 650.0).abs() < 1e-6);
         assert!(rm.total_pnl_delta_usd().abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_venue_scoped_ignored_symbols_unlock_bulk_hl_while_isolating_vol() {
+        use arb_core::VenuePosition;
+
+        let cfg = toml::from_str::<RiskConfig>("min_free_margin_ratio = 0.25").unwrap();
+        let mut scoped: HashMap<VenueId, HashSet<String>> = HashMap::new();
+        scoped.insert(VenueId::PopDex, ["SOL".to_string()].into_iter().collect());
+        scoped.insert(VenueId::Arcus, ["SOL".to_string()].into_iter().collect());
+        let mut rm = RiskManager::new(cfg, vec!["SPY".into()]).with_ignored_venue_symbols(scoped);
+
+        assert!(rm.is_ignored_on_venue(VenueId::PopDex, "SOL"));
+        assert!(rm.is_ignored_on_venue(VenueId::Arcus, "SOL"));
+        assert!(!rm.is_ignored_on_venue(VenueId::Bulk, "SOL"));
+        assert!(!rm.is_ignored_on_venue(VenueId::HlMain, "SOL"));
+        assert!(rm.is_ignored_on_venue(VenueId::Bulk, "SPY"));
+
+        rm.adopt_snapshot(
+            &AccountSnapshot {
+                venue: Some(VenueId::PopDex),
+                equity_usd: 800.0,
+                free_collateral_usd: 700.0,
+                margin_used_usd: 100.0,
+                positions: vec![VenuePosition {
+                    symbol: "SOL".into(),
+                    size: 5.0,
+                    entry_px: Some(60.0),
+                    unrealized_pnl: Some(-12.0),
+                    liq_px: None,
+                }],
+                ts_us: now_us(),
+            },
+            5,
+            &["SOL".into()],
+        );
+        rm.adopt_snapshot(
+            &AccountSnapshot {
+                venue: Some(VenueId::Bulk),
+                equity_usd: 850.0,
+                free_collateral_usd: 800.0,
+                margin_used_usd: 50.0,
+                positions: vec![VenuePosition {
+                    symbol: "SOL".into(),
+                    size: -3.0,
+                    entry_px: Some(60.0),
+                    unrealized_pnl: Some(1.0),
+                    liq_px: None,
+                }],
+                ts_us: now_us(),
+            },
+            5,
+            &["SOL".into()],
+        );
+        rm.adopt_snapshot(
+            &AccountSnapshot {
+                venue: Some(VenueId::HlMain),
+                equity_usd: 1000.0,
+                free_collateral_usd: 800.0,
+                margin_used_usd: 200.0,
+                positions: vec![VenuePosition {
+                    symbol: "SOL".into(),
+                    size: 3.0,
+                    entry_px: Some(60.0),
+                    unrealized_pnl: Some(-1.0),
+                    liq_px: None,
+                }],
+                ts_us: now_us(),
+            },
+            5,
+            &["SOL".into()],
+        );
+        assert_eq!(rm.position(VenueId::PopDex, "SOL"), 0.0);
+        assert_eq!(rm.position(VenueId::Bulk, "SOL"), -3.0);
+        assert_eq!(rm.position(VenueId::HlMain, "SOL"), 3.0);
+        assert!(rm.net_delta("SOL").abs() < 1e-9);
+        assert!(rm.can_open_carry(VenueId::Bulk, VenueId::HlMain, "SOL", 200.0, true).is_ok());
+        assert_eq!(
+            rm.can_open_carry(VenueId::PopDex, VenueId::HlMain, "SOL", 200.0, true),
+            Err("ignored_symbol")
+        );
     }
 }
