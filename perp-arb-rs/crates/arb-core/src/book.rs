@@ -1,4 +1,4 @@
-use crate::types::{now_us, PriceScaled, QtyScaled};
+use crate::types::{now_us, PriceScaled, QtyScaled, Side};
 use std::collections::BTreeMap;
 
 /// High-performance incremental L2 order book using integer-scaled BTreeMap keys.
@@ -153,6 +153,71 @@ impl OrderBook {
             .sum()
     }
 
+    /// Estimate the executable L2 VWAP price and adverse slippage (`impact_bps >= 0`)
+    /// when sweeping `notional_usd` via a Taker order (`Side::Buy` lifts asks, `Side::Sell` hits bids).
+    /// Returns `None` if the book is empty or lacks sufficient depth to fill `notional_usd`.
+    pub fn estimate_taker_vwap(&self, side: Side, notional_usd: f64) -> Option<(f64, f64)> {
+        if !(notional_usd > 0.0 && notional_usd.is_finite()) {
+            return None;
+        }
+        let mut rem_usd = notional_usd;
+        let mut total_qty = 0.0f64;
+        let mut best_px = 0.0f64;
+        match side {
+            Side::Sell => {
+                for (p, q) in self.bids.iter().rev() {
+                    let px = p.to_f64();
+                    let sz = q.to_f64();
+                    if px <= 0.0 || sz <= 0.0 {
+                        continue;
+                    }
+                    if best_px == 0.0 {
+                        best_px = px;
+                    }
+                    let lvl_usd = px * sz;
+                    if lvl_usd >= rem_usd {
+                        total_qty += rem_usd / px;
+                        rem_usd = 0.0;
+                        break;
+                    } else {
+                        total_qty += sz;
+                        rem_usd -= lvl_usd;
+                    }
+                }
+            }
+            Side::Buy => {
+                for (p, q) in self.asks.iter() {
+                    let px = p.to_f64();
+                    let sz = q.to_f64();
+                    if px <= 0.0 || sz <= 0.0 {
+                        continue;
+                    }
+                    if best_px == 0.0 {
+                        best_px = px;
+                    }
+                    let lvl_usd = px * sz;
+                    if lvl_usd >= rem_usd {
+                        total_qty += rem_usd / px;
+                        rem_usd = 0.0;
+                        break;
+                    } else {
+                        total_qty += sz;
+                        rem_usd -= lvl_usd;
+                    }
+                }
+            }
+        }
+        if rem_usd > 1e-6 || total_qty <= 1e-12 || best_px <= 0.0 {
+            return None;
+        }
+        let vwap = notional_usd / total_qty;
+        let impact_bps = match side {
+            Side::Sell => ((best_px - vwap) / best_px * 1e4).max(0.0),
+            Side::Buy => ((vwap - best_px) / best_px * 1e4).max(0.0),
+        };
+        Some((vwap, impact_bps))
+    }
+
     #[inline]
     pub fn is_crossed(&self) -> bool {
         match (self.best_bid_cache, self.best_ask_cache) {
@@ -289,6 +354,13 @@ mod tests {
         assert!((filled - 3.0).abs() < 1e-9);
         assert_eq!(worst, 101.0);
         assert!((vwap - 302.5 / 3.0).abs() < 1e-6);
+
+        // Estimate taker VWAP on thin sell side ($400 notional: $200 @ 100.0 + $200 @ 99.5 => 2 + 2.01005 = 4.01005 qty)
+        let (sell_vwap, sell_imp) = ob.estimate_taker_vwap(Side::Sell, 400.0).unwrap();
+        assert!((sell_vwap - 99.74937).abs() < 1e-3, "sell_vwap={sell_vwap}");
+        assert!(sell_imp > 24.0 && sell_imp < 26.0, "sell_imp={sell_imp}");
+        // Insufficient depth ($2000 > $697.5 total bid depth) returns None
+        assert!(ob.estimate_taker_vwap(Side::Sell, 2000.0).is_none());
 
         // Delta removes top ask and adds crossed bid -> detects crossed book
         ob.apply_delta(vec![(101.0, 1.0)], vec![(100.5, 0.0)], 2);
