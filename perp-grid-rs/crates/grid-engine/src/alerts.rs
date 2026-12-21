@@ -27,6 +27,52 @@ pub struct Alerter {
     last_sent: Mutex<HashMap<String, Instant>>,
 }
 
+const DEFAULT_TG_PREFS_PATH: &str =
+    "/root/code/entropy/entropy-ledger/data/telegram_prefs.json";
+
+/// Map grid alert dedup keys (`stopped:g1`, `drift:g2`, ...) to shared Telegram preference rule keys.
+pub fn grid_alert_rule_key(alert_key: &str) -> &'static str {
+    let prefix = alert_key.split(':').next().unwrap_or(alert_key);
+    match prefix {
+        "stopped" => "grid.stopped",
+        "degraded" => "grid.degraded",
+        "portfolio" => "grid.portfolio_risk",
+        "drift" => "grid.position_drift",
+        "hold" => "grid.holding_only",
+        "healed" => "grid.self_healed",
+        "trail" => "grid.trailing_shift",
+        "unstuck" => "grid.unstuck_trim",
+        _ => "grid.other",
+    }
+}
+
+/// Live-read shared Telegram notification preferences JSON (hot-reloaded, fail-open).
+pub fn is_telegram_rule_enabled(rule_key: &str) -> bool {
+    let path = std::env::var("ENTROPY_TG_PREFS_PATH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_TG_PREFS_PATH.to_string());
+    is_telegram_rule_enabled_at(std::path::Path::new(&path), rule_key)
+}
+
+pub fn is_telegram_rule_enabled_at(path: &std::path::Path, rule_key: &str) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return true;
+    };
+    if val.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+        return false;
+    }
+    if let Some(rules) = val.get("rules").and_then(|v| v.as_object()) {
+        if let Some(flag) = rules.get(rule_key).and_then(|v| v.as_bool()) {
+            return flag;
+        }
+    }
+    true
+}
+
 impl Alerter {
     pub fn new(cfg: AlertConfig) -> Self {
         let http = Client::builder()
@@ -92,6 +138,14 @@ impl Alerter {
 
     /// Fire-and-forget async alert with per-key rate-limiting so flapping APIs never spam.
     pub fn notify(&self, key: &str, severity: &str, title: &str, body: &str) {
+        let rule_key = grid_alert_rule_key(key);
+        let tg_allowed = is_telegram_rule_enabled(rule_key);
+        let has_webhook = self.cfg.webhook_url.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+        if !tg_allowed && !has_webhook {
+            info!("(alert muted by prefs key={rule_key}) [{severity}] {title}");
+            return;
+        }
+
         let cooldown = Duration::from_secs(self.cfg.dedup_cooldown_secs.max(10));
         {
             let mut map = self.last_sent.lock();
@@ -111,8 +165,8 @@ impl Alerter {
         }
 
         let http = self.http.clone();
-        let tg_token = self.cfg.telegram_bot_token.clone();
-        let tg_chat = self.cfg.telegram_chat_id.clone();
+        let tg_token = if tg_allowed { self.cfg.telegram_bot_token.clone() } else { None };
+        let tg_chat = if tg_allowed { self.cfg.telegram_chat_id.clone() } else { None };
         let webhook = self.cfg.webhook_url.clone();
 
         tokio::spawn(async move {
@@ -147,5 +201,37 @@ impl Alerter {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_grid_alert_key_mapping_and_prefs() {
+        assert_eq!(grid_alert_rule_key("stopped:g1"), "grid.stopped");
+        assert_eq!(grid_alert_rule_key("degraded:g1"), "grid.degraded");
+        assert_eq!(grid_alert_rule_key("portfolio:hl:g1"), "grid.portfolio_risk");
+        assert_eq!(grid_alert_rule_key("drift:g1"), "grid.position_drift");
+        assert_eq!(grid_alert_rule_key("hold:g1"), "grid.holding_only");
+        assert_eq!(grid_alert_rule_key("healed:g1"), "grid.self_healed");
+        assert_eq!(grid_alert_rule_key("trail:g1"), "grid.trailing_shift");
+        assert_eq!(grid_alert_rule_key("unstuck:g1"), "grid.unstuck_trim");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "entropy_grid_tg_prefs_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &tmp,
+            r#"{"enabled":true,"rules":{"grid.trailing_shift":false,"grid.stopped":true}}"#,
+        )
+        .unwrap();
+        assert!(!is_telegram_rule_enabled_at(&tmp, "grid.trailing_shift"));
+        assert!(is_telegram_rule_enabled_at(&tmp, "grid.stopped"));
+        std::fs::write(&tmp, r#"{"enabled":false,"rules":{"grid.stopped":true}}"#).unwrap();
+        assert!(!is_telegram_rule_enabled_at(&tmp, "grid.stopped"));
+        let _ = std::fs::remove_file(&tmp);
     }
 }

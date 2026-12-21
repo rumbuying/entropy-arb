@@ -1,0 +1,635 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>entropy · Telegram 通知设置</title>
+<script>
+(function () {
+  try {
+    var t = localStorage.getItem("entropy-theme")
+      || localStorage.getItem("grid-rs-theme")
+      || localStorage.getItem("arb-rs-theme")
+      || localStorage.getItem("vol-rs-theme");
+    if (t === "dark") document.documentElement.classList.add("dark");
+  } catch (e) {}
+})();
+</script>
+<style>
+  :root {
+    --bg: #f6f8fb;
+    --header-bg: rgba(255, 255, 255, 0.86);
+    --panel: #ffffff;
+    --panel-soft: #f8fafd;
+    --panel-hover: #f2f6fc;
+    --border: #e7ecf3;
+    --border-strong: #d5dde8;
+    --line: #eef2f7;
+    --shadow: 0 1px 2px rgba(15, 23, 42, 0.03), 0 8px 24px rgba(15, 23, 42, 0.035);
+    --text: #0f172a;
+    --dim: #526071;
+    --muted: #8b98a9;
+    --accent: #0d9488;
+    --accent-soft: rgba(13, 148, 136, 0.10);
+    --green: #059669;
+    --green-soft: rgba(5, 150, 105, 0.10);
+    --red: #dc2626;
+    --red-soft: rgba(220, 38, 38, 0.10);
+    --yellow: #b45309;
+    --yellow-soft: rgba(217, 119, 6, 0.12);
+    --blue: #2563eb;
+    --blue-soft: rgba(37, 99, 235, 0.10);
+    --purple: #7c3aed;
+    --purple-soft: rgba(124, 58, 237, 0.10);
+    --switch-off: #cbd5e1;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+    --radius: 12px;
+  }
+  html.dark {
+    --bg: #0b0e13;
+    --header-bg: rgba(15, 19, 27, 0.88);
+    --panel: #111620;
+    --panel-soft: #0d1119;
+    --panel-hover: #171d2a;
+    --border: #1e2533;
+    --border-strong: #2c3649;
+    --line: #181f2c;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.28), 0 8px 24px rgba(0, 0, 0, 0.22);
+    --text: #e6ebf2;
+    --dim: #94a3b8;
+    --muted: #64748b;
+    --accent: #2dd4bf;
+    --accent-soft: rgba(45, 212, 191, 0.13);
+    --green: #34d399;
+    --green-soft: rgba(52, 211, 153, 0.13);
+    --red: #f87171;
+    --red-soft: rgba(248, 113, 113, 0.13);
+    --yellow: #fbbf24;
+    --yellow-soft: rgba(251, 191, 36, 0.13);
+    --blue: #60a5fa;
+    --blue-soft: rgba(96, 165, 250, 0.13);
+    --purple: #a78bfa;
+    --purple-soft: rgba(167, 139, 250, 0.13);
+    --switch-off: #334155;
+  }
+
+  * { box-sizing: border-box; }
+  html { background: var(--bg); color-scheme: light; }
+  html.dark { color-scheme: dark; }
+  body {
+    margin: 0; min-height: 100vh;
+    background: var(--bg); color: var(--text);
+    font: 13.5px/1.55 var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: inherit; text-decoration: none; }
+
+  header {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    min-height: 56px; padding: 8px 24px;
+    border-bottom: 1px solid var(--border);
+    background: var(--header-bg);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    position: sticky; top: 0; z-index: 30;
+  }
+  .brand { display: inline-flex; align-items: center; gap: 8px; margin-right: 4px; }
+  .mark {
+    width: 11px; height: 11px; border-radius: 3px;
+    background: linear-gradient(135deg, var(--accent), var(--blue));
+  }
+  header b { font-size: 15px; font-weight: 600; letter-spacing: -.2px; }
+  header .sub { color: var(--muted); font-size: 12px; }
+  .spacer { flex: 1; }
+
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
+    background: var(--panel-soft); border: 1px solid var(--border);
+    font-family: var(--mono); font-variant-numeric: tabular-nums;
+    white-space: nowrap; transition: all .15s ease;
+  }
+  .pill:hover { border-color: var(--border-strong); color: var(--text); }
+  .pill.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .pill.on { background: var(--green-soft); border-color: transparent; color: var(--green); }
+  .pill.bad { background: var(--red-soft); border-color: transparent; color: var(--red); }
+  .pill.info { background: var(--blue-soft); border-color: transparent; color: var(--blue); }
+  .pill.warn { background: var(--yellow-soft); border-color: transparent; color: var(--yellow); }
+  .pill .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+
+  .clock { font-family: var(--mono); font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .btn {
+    background: var(--panel); color: var(--dim); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 12px; font-size: 12px; cursor: pointer;
+    font-family: var(--sans); font-weight: 500; transition: all .15s ease;
+    display: inline-flex; align-items: center; gap: 5px;
+  }
+  .btn:hover:not(:disabled) { color: var(--text); border-color: var(--border-strong); background: var(--panel-soft); }
+  .btn:disabled { opacity: .55; cursor: not-allowed; }
+  .btn.primary { background: var(--accent); color: #fff; border-color: transparent; }
+  .btn.primary:hover:not(:disabled) { filter: brightness(0.95); background: var(--accent); color: #fff; }
+  .btn.sm { padding: 3px 8px; font-size: 11.5px; border-radius: 6px; }
+
+  main { max-width: 1180px; margin: 0 auto; padding: 20px 24px 56px; }
+  @media (max-width: 640px) {
+    header { padding: 8px 14px; }
+    main { padding: 14px 14px 48px; }
+  }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 18px 20px; box-shadow: var(--shadow);
+  }
+
+  /* Hero Control Bar */
+  .hero {
+    display: flex; flex-direction: column; gap: 14px; margin-bottom: 18px;
+  }
+  .hero-top {
+    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+  }
+  .hero-title-wrap { display: flex; flex-direction: column; gap: 5px; }
+  .hero-title { font-size: 17px; font-weight: 700; letter-spacing: -.3px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .hero-meta { font-size: 12px; color: var(--dim); display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .master-box {
+    display: flex; align-items: center; gap: 12px;
+    padding: 9px 14px; border-radius: 10px;
+    background: var(--panel-soft); border: 1px solid var(--border);
+  }
+  .master-box .m-label { font-size: 13px; font-weight: 600; }
+  .master-box .m-sub { font-size: 11px; color: var(--muted); }
+
+  .toolbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding-top: 12px; border-top: 1px solid var(--line);
+  }
+  .toolbar-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .toolbar-label { font-size: 11.5px; color: var(--muted); font-weight: 500; margin-right: 2px; }
+
+  .mute-banner {
+    display: none; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 10px 14px; margin-bottom: 16px; border-radius: 10px;
+    background: var(--yellow-soft); color: var(--yellow);
+    border: 1px solid rgba(217, 119, 6, 0.25); font-size: 12.5px; font-weight: 500;
+  }
+  .mute-banner.show { display: flex; }
+
+  /* Group Grid */
+  .groups-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px;
+    transition: opacity .2s ease;
+  }
+  .groups-grid.muted-all { opacity: .62; }
+  @media (max-width: 960px) {
+    .groups-grid { grid-template-columns: 1fr; }
+  }
+
+  .group-card { display: flex; flex-direction: column; padding: 0; overflow: hidden; }
+  .group-head {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+    padding: 15px 18px 13px; border-bottom: 1px solid var(--line);
+    background: var(--panel-soft);
+  }
+  .group-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .group-title { font-size: 14.5px; font-weight: 700; letter-spacing: -.15px; }
+  .group-sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
+  .group-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+
+  .svc-badge {
+    font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+    padding: 2px 7px; border-radius: 5px; letter-spacing: .3px;
+  }
+  .svc-badge.arb { background: var(--blue-soft); color: var(--blue); }
+  .svc-badge.vol { background: var(--accent-soft); color: var(--accent); }
+  .svc-badge.grid { background: var(--purple-soft); color: var(--purple); }
+  .svc-badge.ledger { background: var(--green-soft); color: var(--green); }
+
+  .items-list { display: flex; flex-direction: column; }
+  .rule-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
+    padding: 12px 18px; border-bottom: 1px solid var(--line);
+    cursor: pointer; transition: background .12s ease;
+    user-select: none;
+  }
+  .rule-row:last-child { border-bottom: 0; }
+  .rule-row:hover { background: var(--panel-hover); }
+  .rule-info { min-width: 0; flex: 1; }
+  .rule-top { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .rule-name { font-size: 13.5px; font-weight: 600; color: var(--text); }
+  .rule-desc { font-size: 12px; color: var(--dim); margin-top: 3px; line-height: 1.45; }
+  .rule-row.is-off .rule-name { color: var(--dim); }
+  .rule-row.is-off .rule-desc { color: var(--muted); }
+
+  .sev-tag {
+    font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 4px;
+  }
+  .sev-tag.risk { background: var(--red-soft); color: var(--red); }
+  .sev-tag.trade { background: var(--blue-soft); color: var(--blue); }
+  .sev-tag.info { background: var(--accent-soft); color: var(--accent); }
+
+  .sample-tag {
+    font-family: var(--mono); font-size: 10.5px; color: var(--muted);
+    background: var(--panel-soft); border: 1px solid var(--border);
+    padding: 1px 6px; border-radius: 4px;
+  }
+
+  /* Toggle Switch */
+  .switch {
+    position: relative; display: inline-block; width: 42px; height: 24px; flex: 0 0 auto;
+  }
+  .switch input { opacity: 0; width: 0; height: 0; position: absolute; }
+  .slider {
+    position: absolute; inset: 0; border-radius: 999px;
+    background: var(--switch-off); transition: background .18s ease;
+    cursor: pointer;
+  }
+  .slider::before {
+    content: ""; position: absolute; left: 3px; top: 3px;
+    width: 18px; height: 18px; border-radius: 50%;
+    background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+    transition: transform .18s ease;
+  }
+  .switch input:checked + .slider { background: var(--accent); }
+  .switch input:checked + .slider::before { transform: translateX(18px); }
+  .switch input:focus-visible + .slider { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* Schedule Extra Box (Ledger Card) */
+  .schedule-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 12px 18px; border-top: 1px dashed var(--border);
+    background: var(--panel-soft); font-size: 12.5px;
+  }
+  .schedule-bar label { display: inline-flex; align-items: center; gap: 8px; color: var(--dim); font-weight: 500; }
+  .schedule-bar input[type="time"] {
+    background: var(--panel); color: var(--text); border: 1px solid var(--border-strong);
+    border-radius: 7px; padding: 4px 8px; font-family: var(--mono); font-size: 12.5px;
+  }
+
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  footer {
+    margin-top: 20px; color: var(--muted); font-size: 11.5px;
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  }
+
+  /* Toast */
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; z-index: 60;
+    background: var(--text); color: var(--bg);
+    padding: 10px 16px; border-radius: 10px; font-size: 12.5px; font-weight: 500;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+    opacity: 0; transform: translateY(10px); pointer-events: none;
+    transition: opacity .2s ease, transform .2s ease;
+    max-width: 380px;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+  .toast.ok { background: var(--green); color: #fff; }
+  .toast.err { background: var(--red); color: #fff; }
+</style>
+</head>
+<body>
+<header>
+  <a href="/" class="brand">
+    <span class="mark"></span>
+    <b>entropy</b>
+    <span class="sub">Telegram 通知设置</span>
+  </a>
+  <a href="/" class="pill">门户</a>
+  <a href="/ledger/" class="pill">总账本</a>
+  <a href="/arb/" class="pill">套利</a>
+  <a href="/grid/" class="pill">网格</a>
+  <a href="/vol/" class="pill">刷量</a>
+  <a href="/ledger/notifications" class="pill active"><span class="dot"></span>通知设置</a>
+  <span class="spacer"></span>
+  <span class="clock" id="clock">--:--:--</span>
+  <button class="btn" id="themeBtn" onclick="toggleTheme()">切换深色</button>
+</header>
+
+<main>
+  <section class="card hero">
+    <div class="hero-top">
+      <div class="hero-title-wrap">
+        <div class="hero-title">
+          <span>Telegram 推送通知开关</span>
+          <span id="botStatusPill" class="pill"><span class="dot"></span>检测中…</span>
+          <span id="countPill" class="pill info">-- / -- 项已开启</span>
+        </div>
+        <div class="hero-meta">
+          <span>所有勾选修改<b>自动保存并实时生效</b>，套利 / 刷量 / 网格 / 账本 4 套服务无需重启。</span>
+          <span id="updatedAtText" class="mono"></span>
+        </div>
+      </div>
+
+      <label class="master-box" title="关闭后四套服务全部静音（不影响手动测试）">
+        <div>
+          <div class="m-label">全局通知总开关</div>
+          <div class="m-sub" id="masterSub">当前允许推送</div>
+        </div>
+        <span class="switch">
+          <input type="checkbox" id="masterToggle" onchange="onMasterToggle(this.checked)">
+          <span class="slider"></span>
+        </span>
+      </label>
+    </div>
+
+    <div class="toolbar">
+      <div class="toolbar-group">
+        <span class="toolbar-label">快捷方案:</span>
+        <button class="btn sm" onclick="applyPreset('all')">全部开启</button>
+        <button class="btn sm" onclick="applyPreset('risk_digest')">仅风控告警 + 每日复盘</button>
+        <button class="btn sm" onclick="applyPreset('risk_only')">仅紧急风控告警</button>
+        <button class="btn sm" onclick="applyPreset('none')">全部取消勾选</button>
+      </div>
+      <div class="toolbar-group">
+        <span class="toolbar-label">测试推送:</span>
+        <button class="btn sm primary" id="btnTestPing" onclick="sendTest('ping')">发送连通测试</button>
+        <button class="btn sm" id="btnTestYday" onclick="sendTest('yesterday')">试发昨日复盘</button>
+        <button class="btn sm" id="btnTestToday" onclick="sendTest('today')">试发今日播报</button>
+      </div>
+    </div>
+  </section>
+
+  <div id="muteBanner" class="mute-banner">
+    <span>当前已开启「全局静音」：套利、刷量、网格、账本均不会自动发送 Telegram 消息，下方细项勾选配置仍会保留。</span>
+    <button class="btn sm primary" onclick="onMasterToggle(true)">立即恢复通知</button>
+  </div>
+
+  <section id="groupsGrid" class="groups-grid">
+    <div class="card" style="grid-column: 1 / -1; text-align:center; color:var(--muted); padding:32px;">
+      正在加载通知配置…
+    </div>
+  </section>
+
+  <footer>
+    <span>配置文件：<code>entropy-ledger/data/telegram_prefs.json</code>（热加载，修改即生效）</span>
+    <span><a href="/ledger/" style="color:var(--accent);">← 返回总账本</a> · <a href="/" style="color:var(--accent);">返回总控门户</a></span>
+  </footer>
+</main>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const API_BASE = location.pathname.replace(/\/(notifications|settings)(\.html)?\/?$/, "/");
+
+let state = {
+  bot_configured: false,
+  chat_id_masked: "",
+  prefs: null,
+  catalog: [],
+  stats: { enabled_count: 0, total_count: 0, effective_enabled_count: 0 },
+  last_digest_date: null,
+};
+
+let toastTimer = null;
+function showToast(msg, kind = "") {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.className = "toast show" + (kind ? " " + kind : "");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.className = "toast"; }, 2600);
+}
+
+function updateClock() {
+  const now = new Date();
+  document.getElementById("clock").textContent = now.toLocaleTimeString("zh-CN", {
+    hour12: false,
+    timeZone: "Asia/Shanghai",
+  }) + " CST";
+}
+setInterval(updateClock, 1000);
+updateClock();
+
+function syncThemeBtn() {
+  const isDark = document.documentElement.classList.contains("dark");
+  document.getElementById("themeBtn").textContent = isDark ? "切换浅色" : "切换深色";
+}
+function toggleTheme() {
+  const isDark = document.documentElement.classList.toggle("dark");
+  try { localStorage.setItem("entropy-theme", isDark ? "dark" : "light"); } catch (e) {}
+  syncThemeBtn();
+}
+syncThemeBtn();
+
+function esc(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function sevLabel(sev) {
+  if (sev === "risk") return '<span class="sev-tag risk">风控红线</span>';
+  if (sev === "trade") return '<span class="sev-tag trade">交易动态</span>';
+  return '<span class="sev-tag info">状态复盘</span>';
+}
+
+function render() {
+  const prefs = state.prefs;
+  if (!prefs) return;
+
+  // Bot status
+  const botPill = document.getElementById("botStatusPill");
+  if (state.bot_configured) {
+    botPill.className = "pill on";
+    botPill.innerHTML = `<span class="dot"></span>Bot 已连接 (${esc(state.chat_id_masked)})`;
+  } else {
+    botPill.className = "pill bad";
+    botPill.innerHTML = `<span class="dot"></span>未配置 Bot Token`;
+  }
+
+  // Count pill
+  const st = state.stats || { enabled_count: 0, total_count: 0 };
+  const cntPill = document.getElementById("countPill");
+  if (!prefs.enabled) {
+    cntPill.className = "pill warn";
+    cntPill.textContent = `已全局静音（勾选 ${st.enabled_count}/${st.total_count}）`;
+  } else {
+    cntPill.className = "pill info";
+    cntPill.textContent = `${st.enabled_count} / ${st.total_count} 项已开启`;
+  }
+
+  // Updated at
+  const updEl = document.getElementById("updatedAtText");
+  updEl.textContent = prefs.updated_at_cst ? `上次保存：${prefs.updated_at_cst} CST` : "当前使用默认全开配置";
+
+  // Master toggle
+  const masterEl = document.getElementById("masterToggle");
+  masterEl.checked = !!prefs.enabled;
+  document.getElementById("masterSub").textContent = prefs.enabled ? "当前允许推送" : "当前全局静音";
+  document.getElementById("muteBanner").classList.toggle("show", !prefs.enabled);
+
+  // Groups
+  const grid = document.getElementById("groupsGrid");
+  grid.classList.toggle("muted-all", !prefs.enabled);
+
+  grid.innerHTML = state.catalog.map(group => {
+    const items = group.items || [];
+    const onCount = items.filter(it => !!prefs.rules[it.key]).length;
+    const rowsHtml = items.map(it => {
+      const checked = !!prefs.rules[it.key];
+      const safeId = "rule_" + it.key.replace(/[^a-zA-Z0-9_]/g, "_");
+      return `
+        <label class="rule-row ${checked ? "" : "is-off"}" for="${safeId}">
+          <div class="rule-info">
+            <div class="rule-top">
+              <span class="rule-name">${esc(it.label)}</span>
+              ${sevLabel(it.severity)}
+              <span class="sample-tag">${esc(it.sample_tag)}</span>
+            </div>
+            <div class="rule-desc">${esc(it.desc)}</div>
+          </div>
+          <span class="switch">
+            <input type="checkbox" id="${safeId}" ${checked ? "checked" : ""}
+              onchange="onRuleToggle('${esc(it.key)}', this.checked)">
+            <span class="slider"></span>
+          </span>
+        </label>
+      `;
+    }).join("");
+
+    let extraHtml = "";
+    if (group.id === "ledger") {
+      const lastSent = state.last_digest_date ? `最近自动推送：${esc(state.last_digest_date)}` : "尚未触发今日自动推送";
+      extraHtml = `
+        <div class="schedule-bar">
+          <label>
+            <span>每日自动推送时间 (CST)</span>
+            <input type="time" id="digestTimeInput" value="${esc(prefs.daily_digest_time || "08:05")}"
+              onchange="onDigestTimeChange(this.value)">
+          </label>
+          <span class="mono" style="color:var(--muted); font-size:11.5px;">${lastSent}</span>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="card group-card">
+        <div class="group-head">
+          <div>
+            <div class="group-title-row">
+              <span class="svc-badge ${esc(group.id)}">${esc(group.badge)}</span>
+              <span class="group-title">${esc(group.title)}</span>
+              <span class="pill ${onCount > 0 ? "on" : ""}" style="font-size:11px; padding:1px 7px;">${onCount}/${items.length}</span>
+            </div>
+            <div class="group-sub">${esc(group.subtitle)}</div>
+          </div>
+          <div class="group-actions">
+            <button class="btn sm" onclick="toggleGroup('${esc(group.id)}', true)">全选</button>
+            <button class="btn sm" onclick="toggleGroup('${esc(group.id)}', false)">全关</button>
+          </div>
+        </div>
+        <div class="items-list">${rowsHtml}</div>
+        ${extraHtml}
+      </div>
+    `;
+  }).join("");
+}
+
+async function loadPrefs() {
+  try {
+    const resp = await fetch(API_BASE + "api/telegram/prefs", { cache: "no-store" });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || ("HTTP " + resp.status));
+    state = data;
+    render();
+  } catch (err) {
+    showToast("加载配置失败: " + err.message, "err");
+  }
+}
+
+async function savePatch(patch, toastMsg = "已保存并实时生效（无需重启服务）") {
+  try {
+    const resp = await fetch(API_BASE + "api/telegram/prefs", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || ("HTTP " + resp.status));
+    state = data;
+    render();
+    showToast("✓ " + toastMsg, "ok");
+  } catch (err) {
+    showToast("保存失败: " + err.message, "err");
+    loadPrefs();
+  }
+}
+
+function onMasterToggle(enabled) {
+  savePatch({ enabled: !!enabled }, enabled ? "已恢复全局通知推送" : "已开启全局静音");
+}
+
+function onRuleToggle(key, enabled) {
+  savePatch({ rules: { [key]: !!enabled } });
+}
+
+function onDigestTimeChange(val) {
+  if (!/^\d{2}:\d{2}$/.test(val || "")) {
+    showToast("请输入有效时间 (HH:MM)", "err");
+    return;
+  }
+  savePatch({ daily_digest_time: val }, `每日复盘推送时间已改为 ${val} CST`);
+}
+
+function toggleGroup(groupId, enabled) {
+  const group = (state.catalog || []).find(g => g.id === groupId);
+  if (!group) return;
+  const rules = {};
+  for (const it of group.items || []) rules[it.key] = !!enabled;
+  savePatch({ rules }, `${group.title} 已${enabled ? "全部开启" : "全部关闭"}`);
+}
+
+function applyPreset(preset) {
+  const rules = {};
+  for (const g of state.catalog || []) {
+    for (const it of g.items || []) {
+      if (preset === "all") {
+        rules[it.key] = true;
+      } else if (preset === "none") {
+        rules[it.key] = false;
+      } else if (preset === "risk_only") {
+        rules[it.key] = it.severity === "risk";
+      } else if (preset === "risk_digest") {
+        rules[it.key] = it.severity === "risk" || it.key === "ledger.daily_digest";
+      }
+    }
+  }
+  const labels = {
+    all: "已切换为「全部开启」",
+    none: "已取消全部通知勾选",
+    risk_only: "已切换为「仅紧急风控告警」",
+    risk_digest: "已切换为「仅风控告警 + 每日复盘」",
+  };
+  savePatch({ enabled: true, rules }, labels[preset] || "配置已更新");
+}
+
+async function sendTest(kind) {
+  const btns = ["btnTestPing", "btnTestYday", "btnTestToday"].map(id => document.getElementById(id));
+  btns.forEach(b => b && (b.disabled = true));
+  try {
+    const payload = kind === "ping"
+      ? { mode: "ping" }
+      : { mode: "digest", date: kind === "today" ? "today" : "yesterday" };
+    const resp = await fetch(API_BASE + "api/telegram/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || ("HTTP " + resp.status));
+    const label = kind === "ping" ? "连通测试消息" : (kind === "today" ? "今日复盘播报" : "昨日复盘日报");
+    showToast(`✓ ${label}已推送到 Telegram`, "ok");
+  } catch (err) {
+    showToast("测试发送失败: " + err.message, "err");
+  } finally {
+    btns.forEach(b => b && (b.disabled = false));
+  }
+}
+
+loadPrefs();
+</script>
+</body>
+</html>

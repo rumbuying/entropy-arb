@@ -450,6 +450,14 @@ impl Telemetry {
     }
 
     pub fn notify_telegram(&self, text: String) {
+        self.notify_telegram_key("arb.general", text);
+    }
+
+    pub fn notify_telegram_key(&self, rule_key: &str, text: String) {
+        if !is_telegram_rule_enabled(rule_key) {
+            info!("[telemetry] TG muted by prefs for key={rule_key}");
+            return;
+        }
         if let Some((client, tok, chat)) = &self.tg_client {
             let client = client.clone();
             let url = format!("https://api.telegram.org/bot{tok}/sendMessage");
@@ -457,7 +465,7 @@ impl Telemetry {
             tokio::spawn(async move {
                 let _ = client
                     .post(url)
-                    .json(&serde_json::json!({"chat_id": chat, "text": text}))
+                    .json(&serde_json::json!({"chat_id": chat, "text": text, "disable_web_page_preview": true}))
                     .send()
                     .await;
             });
@@ -507,9 +515,66 @@ impl Telemetry {
     }
 }
 
+pub const DEFAULT_TG_PREFS_PATH: &str =
+    "/root/code/entropy/entropy-ledger/data/telegram_prefs.json";
+
+/// Live-read shared Telegram notification preferences JSON (hot-reloaded, fail-open).
+pub fn is_telegram_rule_enabled(rule_key: &str) -> bool {
+    let path = std::env::var("ENTROPY_TG_PREFS_PATH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_TG_PREFS_PATH.to_string());
+    is_telegram_rule_enabled_at(std::path::Path::new(&path), rule_key)
+}
+
+pub fn is_telegram_rule_enabled_at(path: &std::path::Path, rule_key: &str) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return true;
+    };
+    if val.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+        return false;
+    }
+    if let Some(rules) = val.get("rules").and_then(|v| v.as_object()) {
+        if let Some(flag) = rules.get(rule_key).and_then(|v| v.as_bool()) {
+            return flag;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_telegram_prefs_filtering() {
+        let missing = std::path::Path::new("/tmp/entropy_tg_prefs_nonexistent_arb.json");
+        assert!(is_telegram_rule_enabled_at(missing, "arb.carry_open"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "entropy_arb_tg_prefs_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &tmp,
+            r#"{"enabled":true,"rules":{"arb.carry_open":false,"arb.carry_close":true}}"#,
+        )
+        .unwrap();
+        assert!(!is_telegram_rule_enabled_at(&tmp, "arb.carry_open"));
+        assert!(is_telegram_rule_enabled_at(&tmp, "arb.carry_close"));
+        assert!(is_telegram_rule_enabled_at(&tmp, "arb.unknown_key"));
+
+        std::fs::write(
+            &tmp,
+            r#"{"enabled":false,"rules":{"arb.carry_close":true}}"#,
+        )
+        .unwrap();
+        assert!(!is_telegram_rule_enabled_at(&tmp, "arb.carry_close"));
+        let _ = std::fs::remove_file(&tmp);
+    }
 
     #[test]
     fn test_per_side_markout_ewma_and_idle_decay() {

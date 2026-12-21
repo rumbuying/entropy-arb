@@ -266,6 +266,35 @@ pub struct VolEngine {
     tg_client: Option<(reqwest::Client, String, String)>,
 }
 
+const DEFAULT_TG_PREFS_PATH: &str =
+    "/root/code/entropy/entropy-ledger/data/telegram_prefs.json";
+
+fn is_telegram_rule_enabled(rule_key: &str) -> bool {
+    let path = std::env::var("ENTROPY_TG_PREFS_PATH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_TG_PREFS_PATH.to_string());
+    is_telegram_rule_enabled_at(std::path::Path::new(&path), rule_key)
+}
+
+fn is_telegram_rule_enabled_at(path: &std::path::Path, rule_key: &str) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return true;
+    };
+    if val.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+        return false;
+    }
+    if let Some(rules) = val.get("rules").and_then(|v| v.as_object()) {
+        if let Some(flag) = rules.get(rule_key).and_then(|v| v.as_bool()) {
+            return flag;
+        }
+    }
+    true
+}
+
 impl VolEngine {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -372,8 +401,12 @@ impl VolEngine {
         self.event_tx.clone()
     }
 
-    fn notify_telegram(&self, text: String) {
+    fn notify_telegram(&self, rule_key: &str, text: String) {
         if self.sim_mode {
+            return;
+        }
+        if !is_telegram_rule_enabled(rule_key) {
+            info!("[vol-engine] TG muted by prefs for key={rule_key}");
             return;
         }
         if let Some((client, tok, chat)) = &self.tg_client {
@@ -743,7 +776,7 @@ impl VolEngine {
                     ac.cycle.close_reason = Some("emergency_free_margin".into());
                 }
             }
-            self.notify_telegram(format!("🚨 [刷量风控停机] 任务 {} 已触发 HALTED_RISK\n{}", tid, msg));
+            self.notify_telegram("vol.halt_margin", format!("🚨 [刷量风控停机] 任务 {} 已触发 HALTED_RISK\n{}", tid, msg));
         }
 
         // Record periodic wear snapshot every 60s
@@ -1828,10 +1861,13 @@ impl VolEngine {
                 tr.stored.status_reason = Some(err_msg.clone());
                 let _ = self.store.upsert_task(&tr.stored);
             }
-            self.notify_telegram(format!(
-                "🚨 [刷量孤儿单停机] 任务 {} 已触发 HALTED_RISK\n{}",
-                owner.task_id, err_msg
-            ));
+            self.notify_telegram(
+                "vol.halt_orphan",
+                format!(
+                    "🚨 [刷量孤儿单停机] 任务 {} 已触发 HALTED_RISK\n{}",
+                    owner.task_id, err_msg
+                ),
+            );
         }
     }
 
@@ -2607,7 +2643,7 @@ impl VolEngine {
                     tr.stored.updated_ts_ms = now;
                     let _ = self.store.upsert_task(&tr.stored);
                     let alert = format!("🚨 [刷量连续对冲失败停机] 任务 {} 已触发 HALTED_RISK\n{}", task_id, msg);
-                    self.notify_telegram(alert);
+                    self.notify_telegram("vol.halt_hedge_errors", alert);
                 }
             }
         }
@@ -3648,7 +3684,7 @@ impl VolEngine {
                             tr.today_target_vol_usd,
                             tr.today_net_pnl_usd
                         );
-                        self.notify_telegram(alert);
+                        self.notify_telegram("vol.halt_wear", alert);
                     } else if wear_bps >= tr.stored.config.rolling_wear_warn_bps {
                         tr.wear_widen_bps = 0.8;
                     } else {
@@ -4564,5 +4600,24 @@ mod tests {
         let ac = engine.tasks.get("t-qto").unwrap().active_cycle.as_ref().unwrap();
         assert_eq!(ac.cycle.phase, CyclePhase::Escaping);
         assert_eq!(ac.cycle.close_reason.as_deref(), Some("quoting_exit_timeout"));
+    }
+
+    #[test]
+    fn telegram_prefs_filtering_respects_rules_and_master_switch() {
+        let tmp = std::env::temp_dir().join(format!(
+            "entropy_vol_tg_prefs_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &tmp,
+            r#"{"enabled":true,"rules":{"vol.halt_wear":false,"vol.halt_margin":true}}"#,
+        )
+        .unwrap();
+        assert!(!is_telegram_rule_enabled_at(&tmp, "vol.halt_wear"));
+        assert!(is_telegram_rule_enabled_at(&tmp, "vol.halt_margin"));
+        assert!(is_telegram_rule_enabled_at(&tmp, "vol.halt_orphan"));
+        std::fs::write(&tmp, r#"{"enabled":false,"rules":{"vol.halt_margin":true}}"#).unwrap();
+        assert!(!is_telegram_rule_enabled_at(&tmp, "vol.halt_margin"));
+        let _ = std::fs::remove_file(&tmp);
     }
 }

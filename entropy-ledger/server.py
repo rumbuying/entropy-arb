@@ -26,13 +26,218 @@ HERE = Path(__file__).resolve().parent
 ENTROPY_ENV_PATH = Path(os.environ.get("ENTROPY_ENV_PATH", "/root/code/entropy/.env"))
 DB_PATH = Path(os.environ.get("LEDGER_DB_PATH", str(HERE / "data" / "ledger.sqlite3")))
 TG_STATE_PATH = Path(os.environ.get("LEDGER_TG_STATE_PATH", str(HERE / "data" / "tg_digest_state.json")))
+TG_PREFS_PATH = Path(os.environ.get("ENTROPY_TG_PREFS_PATH", str(HERE / "data" / "telegram_prefs.json")))
 HTML_PATH = HERE / "index.html"
+NOTIFICATIONS_HTML_PATH = HERE / "notifications.html"
 BIND_HOST = os.environ.get("LEDGER_HOST", "127.0.0.1")
 BIND_PORT = int(os.environ.get("LEDGER_PORT", "9102"))
 SAMPLE_INTERVAL_SEC = int(os.environ.get("LEDGER_SAMPLE_SEC", "60"))
 DIGEST_HOUR_CST = int(os.environ.get("LEDGER_TG_DIGEST_HOUR", "8"))
 DIGEST_MIN_CST = int(os.environ.get("LEDGER_TG_DIGEST_MIN", "5"))
 LEDGER_PUBLIC_URL = os.environ.get("LEDGER_PUBLIC_URL", "https://taoli.coinfetcher.xyz/ledger/")
+
+TG_PREFS_LOCK = threading.Lock()
+
+TG_NOTIFICATION_CATALOG: list[dict] = [
+    {
+        "id": "arb",
+        "title": "套利引擎 (perp-arb-rs)",
+        "subtitle": "资金费率 Carry 交易、单腿对冲安全与全局风控",
+        "badge": "ARB",
+        "items": [
+            {
+                "key": "arb.carry_open",
+                "label": "Carry 开仓通知",
+                "desc": "每次双腿资金费率套利开仓成交后推送（名义、基差、实时 APR）",
+                "severity": "trade",
+                "sample_tag": "🟢 [套利开仓]",
+                "default": True,
+            },
+            {
+                "key": "arb.carry_close",
+                "label": "Carry 平仓盈亏通知",
+                "desc": "每次套利平仓后推送最终净盈亏、累计资费、基差与手续费及退出原因",
+                "severity": "trade",
+                "sample_tag": "✅ [套利平仓]",
+                "default": True,
+            },
+            {
+                "key": "arb.carry_safety_exit",
+                "label": "Carry 紧急安全强平",
+                "desc": "空腿暴涨、强平距离逼近红线或保证金告警触发强制平仓时推送",
+                "severity": "risk",
+                "sample_tag": "[CARRY-SAFETY-EXIT]",
+                "default": True,
+            },
+            {
+                "key": "arb.carry_delta_heal",
+                "label": "Delta 自动对齐修复",
+                "desc": "检测到双腿净敞口失衡（>$15）并自动执行单腿裁齐时推送",
+                "severity": "risk",
+                "sample_tag": "⚠️ [套利 Delta 自动对齐]",
+                "default": True,
+            },
+            {
+                "key": "arb.carry_orphan_close",
+                "label": "孤立单腿直平告警",
+                "desc": "关仓发现仅剩单边孤腿并执行直接市价平仓时推送",
+                "severity": "risk",
+                "sample_tag": "⚠️ [套利孤立单腿直平]",
+                "default": True,
+            },
+            {
+                "key": "arb.risk_breaker",
+                "label": "风控暂停与全局熔断",
+                "desc": "连续对冲失败触发单币冷却（Level-2）或全局日亏/敞口熔断（Level-4）",
+                "severity": "risk",
+                "sample_tag": "[LEVEL-2 PAUSE] / 熔断",
+                "default": True,
+            },
+            {
+                "key": "arb.startup",
+                "label": "引擎重启上线通知",
+                "desc": "perp-arb-rs 重启并恢复账户快照后发送启动摘要",
+                "severity": "info",
+                "sample_tag": "[perp-arb-rs] started",
+                "default": True,
+            },
+        ],
+    },
+    {
+        "id": "vol",
+        "title": "刷量引擎 (perp-vol-rs)",
+        "subtitle": "磨损超标与保证金/对冲异常熔断停机告警",
+        "badge": "VOL",
+        "items": [
+            {
+                "key": "vol.halt_wear",
+                "label": "磨损超标熔断停机",
+                "desc": "滚动窗口磨损超过阈值（HALTED_WEAR）自动暂停任务时推送",
+                "severity": "risk",
+                "sample_tag": "🛑 [刷量磨损熔断停机]",
+                "default": True,
+            },
+            {
+                "key": "vol.halt_margin",
+                "label": "保证金告警风控停机",
+                "desc": "可用保证金跌破紧急红线（emergency_free_margin）触发停机逃生",
+                "severity": "risk",
+                "sample_tag": "🚨 [刷量风控停机]",
+                "default": True,
+            },
+            {
+                "key": "vol.halt_orphan",
+                "label": "孤儿单无法平仓停机",
+                "desc": "发现无主成交且紧急平仓失败触发 HALTED_RISK 时推送",
+                "severity": "risk",
+                "sample_tag": "🚨 [刷量孤儿单停机]",
+                "default": True,
+            },
+            {
+                "key": "vol.halt_hedge_errors",
+                "label": "连续对冲失败停机",
+                "desc": "连续 5 次对冲下单失败触发逃生停机时推送",
+                "severity": "risk",
+                "sample_tag": "🚨 [刷量连续对冲失败停机]",
+                "default": True,
+            },
+        ],
+    },
+    {
+        "id": "grid",
+        "title": "网格引擎 (perp-grid-rs)",
+        "subtitle": "多交易所永续合约网格风控、状态变更与自动调仓告警",
+        "badge": "GRID",
+        "items": [
+            {
+                "key": "grid.stopped",
+                "label": "网格停止通知",
+                "desc": "任一网格因手动停止、止损或超区间平仓而进入 STOPPED 时推送",
+                "severity": "risk",
+                "sample_tag": "Grid STOPPED",
+                "default": True,
+            },
+            {
+                "key": "grid.degraded",
+                "label": "接口降级持续异常",
+                "desc": "交易所接口连续异常超过 300 秒进入 DEGRADED 状态时推送",
+                "severity": "risk",
+                "sample_tag": "DEGRADED > 300s",
+                "default": True,
+            },
+            {
+                "key": "grid.portfolio_risk",
+                "label": "组合风控拦截",
+                "desc": "触发交易所级组合保证金或回撤风控保护时推送",
+                "severity": "risk",
+                "sample_tag": "Portfolio Risk Guard",
+                "default": True,
+            },
+            {
+                "key": "grid.position_drift",
+                "label": "仓位漂移告警",
+                "desc": "检测到链上真实持仓与本地网格账本出现偏差时推送",
+                "severity": "risk",
+                "sample_tag": "Position Drift",
+                "default": True,
+            },
+            {
+                "key": "grid.holding_only",
+                "label": "进入只平不开 (HOLDING_ONLY)",
+                "desc": "价格超出区间或可用保证金偏低，暂停新开仓仅保留平仓单",
+                "severity": "info",
+                "sample_tag": "HOLDING_ONLY",
+                "default": True,
+            },
+            {
+                "key": "grid.self_healed",
+                "label": "降级自愈恢复运行",
+                "desc": "DEGRADED 异常解除后自动恢复 RUNNING 状态时推送",
+                "severity": "info",
+                "sample_tag": "self-healed",
+                "default": True,
+            },
+            {
+                "key": "grid.trailing_shift",
+                "label": "移动网格区间平移",
+                "desc": "价格突破边界触发移动网格自动上移/下移区间时推送",
+                "severity": "trade",
+                "sample_tag": "Trailing Shift",
+                "default": True,
+            },
+            {
+                "key": "grid.unstuck_trim",
+                "label": "自动解套微调减仓",
+                "desc": "浮亏单边滞留触发 Auto-Unstuck 自动微调减仓时推送",
+                "severity": "trade",
+                "sample_tag": "Auto-Unstuck Trim",
+                "default": True,
+            },
+        ],
+    },
+    {
+        "id": "ledger",
+        "title": "统一账本 (entropy-ledger)",
+        "subtitle": "全账户每日复盘汇总与定时推送",
+        "badge": "LEDGER",
+        "items": [
+            {
+                "key": "ledger.daily_digest",
+                "label": "每日复盘日报",
+                "desc": "每日按设定时间自动汇总昨日真实净收益、三大服务明细、Top 3 盈亏与 8 池资金变动",
+                "severity": "info",
+                "sample_tag": "📈 Entropy 每日复盘日报",
+                "default": True,
+            },
+        ],
+    },
+]
+
+TG_ALL_RULE_DEFAULTS: dict[str, bool] = {
+    item["key"]: bool(item.get("default", True))
+    for group in TG_NOTIFICATION_CATALOG
+    for item in group["items"]
+}
 
 STORE: LedgerStore | None = None
 STOP_EVENT = threading.Event()
@@ -184,13 +389,122 @@ def _write_last_digest_date(date_cst: str) -> None:
         pass
 
 
+def _default_digest_time() -> str:
+    return f"{DIGEST_HOUR_CST:02d}:{DIGEST_MIN_CST:02d}"
+
+
+def _parse_digest_time(raw: str | None) -> tuple[int, int]:
+    s = str(raw or "").strip()
+    if len(s) == 5 and s[2] == ":":
+        try:
+            hh, mm = int(s[:2]), int(s[3:])
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
+                return hh, mm
+        except ValueError:
+            pass
+    return DIGEST_HOUR_CST, DIGEST_MIN_CST
+
+
+def _normalize_prefs(raw: dict | None) -> dict:
+    data = raw if isinstance(raw, dict) else {}
+    rules_in = data.get("rules") if isinstance(data.get("rules"), dict) else {}
+    rules = {k: bool(rules_in.get(k, default_v)) for k, default_v in TG_ALL_RULE_DEFAULTS.items()}
+    hh, mm = _parse_digest_time(data.get("daily_digest_time"))
+    return {
+        "version": 1,
+        "enabled": bool(data.get("enabled", True)),
+        "daily_digest_time": f"{hh:02d}:{mm:02d}",
+        "updated_at_cst": str(data.get("updated_at_cst") or ""),
+        "rules": rules,
+    }
+
+
+def load_telegram_prefs() -> dict:
+    with TG_PREFS_LOCK:
+        try:
+            if TG_PREFS_PATH.exists():
+                raw = json.loads(TG_PREFS_PATH.read_text(encoding="utf-8"))
+                return _normalize_prefs(raw)
+        except Exception:
+            pass
+        return _normalize_prefs(None)
+
+
+def save_telegram_prefs(patch: dict) -> dict:
+    if not isinstance(patch, dict):
+        raise ValueError("invalid JSON body")
+    with TG_PREFS_LOCK:
+        cur: dict = {}
+        try:
+            if TG_PREFS_PATH.exists():
+                cur = json.loads(TG_PREFS_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            cur = {}
+        merged = _normalize_prefs(cur)
+        if "enabled" in patch:
+            merged["enabled"] = bool(patch["enabled"])
+        if "daily_digest_time" in patch:
+            raw_t = str(patch["daily_digest_time"] or "").strip()
+            hh, mm = _parse_digest_time(raw_t)
+            if raw_t != f"{hh:02d}:{mm:02d}":
+                raise ValueError("daily_digest_time must be HH:MM (00:00 - 23:59)")
+            merged["daily_digest_time"] = f"{hh:02d}:{mm:02d}"
+        if isinstance(patch.get("rules"), dict):
+            for k, v in patch["rules"].items():
+                if k in TG_ALL_RULE_DEFAULTS:
+                    merged["rules"][k] = bool(v)
+        merged["updated_at_cst"] = datetime.now(CST_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        TG_PREFS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = TG_PREFS_PATH.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_path, TG_PREFS_PATH)
+        return merged
+
+
+def is_telegram_rule_enabled(rule_key: str) -> bool:
+    prefs = load_telegram_prefs()
+    if not prefs.get("enabled", True):
+        return False
+    return bool(prefs.get("rules", {}).get(rule_key, True))
+
+
+def build_telegram_prefs_response() -> dict:
+    prefs = load_telegram_prefs()
+    creds = load_telegram_credentials()
+    chat_masked = ""
+    if creds:
+        chat = creds[1]
+        chat_masked = ("*" * max(0, len(chat) - 4)) + chat[-4:] if len(chat) > 4 else "****"
+    rules = prefs["rules"]
+    enabled_count = sum(1 for v in rules.values() if v)
+    return {
+        "ok": True,
+        "bot_configured": creds is not None,
+        "chat_id_masked": chat_masked,
+        "prefs": prefs,
+        "catalog": TG_NOTIFICATION_CATALOG,
+        "stats": {
+            "enabled_count": enabled_count,
+            "total_count": len(rules),
+            "effective_enabled_count": enabled_count if prefs["enabled"] else 0,
+        },
+        "last_digest_date": _read_last_digest_date() or None,
+    }
+
+
 def maybe_send_morning_digest() -> None:
-    """Send yesterday's daily review digest once per day between 08:05 and 08:59 CST."""
+    """Send yesterday's daily review digest once per day within 60m after configured CST time."""
     assert STORE is not None
     if not load_telegram_credentials():
         return
+    prefs = load_telegram_prefs()
+    if not prefs.get("enabled", True) or not prefs.get("rules", {}).get("ledger.daily_digest", True):
+        return
+    hh, mm = _parse_digest_time(prefs.get("daily_digest_time"))
     now_cst = datetime.now(CST_TZ)
-    if now_cst.hour != DIGEST_HOUR_CST or now_cst.minute < DIGEST_MIN_CST:
+    now_mins = now_cst.hour * 60 + now_cst.minute
+    target_mins = hh * 60 + mm
+    if now_mins < target_mins or now_mins >= target_mins + 60:
         return
     yday = (now_cst - timedelta(days=1)).strftime("%Y-%m-%d")
     if _read_last_digest_date() == yday:
@@ -270,6 +584,17 @@ class LedgerHandler(BaseHTTPRequestHandler):
                 self._send_bytes(404, b"index.html not found", "text/plain; charset=utf-8")
             return
 
+        if path in ("/notifications", "/notifications/", "/settings", "/settings/", "/notifications.html"):
+            if NOTIFICATIONS_HTML_PATH.exists():
+                self._send_bytes(200, NOTIFICATIONS_HTML_PATH.read_bytes(), "text/html; charset=utf-8")
+            else:
+                self._send_bytes(404, b"notifications.html not found", "text/plain; charset=utf-8")
+            return
+
+        if path == "/api/telegram/prefs":
+            self._send_json(200, build_telegram_prefs_response())
+            return
+
         if path == "/health":
             self._send_json(
                 200,
@@ -333,14 +658,38 @@ class LedgerHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "summary": STORE.get_summary()})
             return
 
+        if path == "/api/telegram/prefs":
+            try:
+                body = self._read_json_body()
+                save_telegram_prefs(body)
+                self._send_json(200, build_telegram_prefs_response())
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
         if path == "/api/telegram/test":
             try:
                 body = self._read_json_body()
-                dt = str(body.get("date") or "yesterday")
-                rep = STORE.get_daily_report(date_cst=dt)
-                msg = format_daily_digest(rep)
-                ok, err = send_telegram_message(msg)
-                self._send_json(200 if ok else 400, {"ok": ok, "error": None if ok else err, "date_cst": rep.get("date_cst"), "preview": msg})
+                mode = str(body.get("mode") or "digest").lower()
+                if mode == "ping":
+                    info = build_telegram_prefs_response()
+                    prefs = info["prefs"]
+                    st = info["stats"]
+                    status_lbl = "开启" if prefs["enabled"] else "全局静音"
+                    msg = (
+                        f"🔔 Entropy Telegram 通知链路测试成功\n"
+                        f"总开关: {status_lbl} | 已勾选 {st['enabled_count']}/{st['total_count']} 项\n"
+                        f"每日复盘时间: {prefs['daily_digest_time']} CST\n"
+                        f"设置页面: {LEDGER_PUBLIC_URL}notifications"
+                    )
+                    ok, err = send_telegram_message(msg)
+                    self._send_json(200 if ok else 400, {"ok": ok, "error": None if ok else err, "mode": "ping", "preview": msg})
+                else:
+                    dt = str(body.get("date") or "yesterday")
+                    rep = STORE.get_daily_report(date_cst=dt)
+                    msg = format_daily_digest(rep)
+                    ok, err = send_telegram_message(msg)
+                    self._send_json(200 if ok else 400, {"ok": ok, "error": None if ok else err, "mode": "digest", "date_cst": rep.get("date_cst"), "preview": msg})
             except Exception as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
             return
@@ -362,6 +711,18 @@ class LedgerHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "error": str(exc)})
             return
 
+        self._send_json(404, {"error": "not_found"})
+
+    def do_PUT(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/telegram/prefs":
+            try:
+                body = self._read_json_body()
+                save_telegram_prefs(body)
+                self._send_json(200, build_telegram_prefs_response())
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
         self._send_json(404, {"error": "not_found"})
 
     def do_DELETE(self) -> None:

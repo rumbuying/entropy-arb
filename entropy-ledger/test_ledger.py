@@ -353,5 +353,42 @@ class TestLedgerAccounting(unittest.TestCase):
         self.assertAlmostEqual(by_d["2026-05-02"]["portfolio"]["close_equity_usd"], 420.0, places=4)
 
 
+class TestTelegramPrefs(unittest.TestCase):
+    def test_prefs_load_save_and_rule_evaluation(self) -> None:
+        import server as srv
+
+        with tempfile.TemporaryDirectory() as td:
+            orig_path = srv.TG_PREFS_PATH
+            try:
+                srv.TG_PREFS_PATH = Path(td) / "telegram_prefs.json"
+                # Default: all rules enabled
+                p0 = srv.load_telegram_prefs()
+                self.assertTrue(p0["enabled"])
+                self.assertEqual(p0["daily_digest_time"], "08:05")
+                self.assertEqual(len(p0["rules"]), 20)
+                self.assertTrue(srv.is_telegram_rule_enabled("arb.carry_open"))
+
+                # Disable a specific rule & change time
+                p1 = srv.save_telegram_prefs({
+                    "daily_digest_time": "09:15",
+                    "rules": {"arb.carry_open": False, "unknown.ignored": False},
+                })
+                self.assertEqual(p1["daily_digest_time"], "09:15")
+                self.assertFalse(srv.is_telegram_rule_enabled("arb.carry_open"))
+                self.assertTrue(srv.is_telegram_rule_enabled("arb.carry_close"))
+                self.assertNotIn("unknown.ignored", p1["rules"])
+
+                # Global master switch off mutes everything while preserving per-rule flags
+                srv.save_telegram_prefs({"enabled": False})
+                self.assertFalse(srv.is_telegram_rule_enabled("arb.carry_close"))
+                self.assertTrue(srv.load_telegram_prefs()["rules"]["arb.carry_close"])
+
+                # Reject malformed digest time
+                with self.assertRaises(ValueError):
+                    srv.save_telegram_prefs({"daily_digest_time": "25:99"})
+            finally:
+                srv.TG_PREFS_PATH = orig_path
+
+
 if __name__ == "__main__":
     unittest.main()

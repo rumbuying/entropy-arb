@@ -462,12 +462,15 @@ impl ArbEngine {
             tot,
             delta
         );
-        self.telemetry.notify_telegram(format!(
-            "[perp-arb-rs] started ({}) symbols={:?} equity=${:.2}",
-            if self.shadow_mode { "SHADOW" } else { "LIVE" },
-            tracked,
-            tot
-        ));
+        self.telemetry.notify_telegram_key(
+            "arb.startup",
+            format!(
+                "[perp-arb-rs] started ({}) symbols={:?} equity=${:.2}",
+                if self.shadow_mode { "SHADOW" } else { "LIVE" },
+                tracked,
+                tot
+            ),
+        );
         Ok(())
     }
 
@@ -1082,10 +1085,13 @@ impl ArbEngine {
                     sc.symbol, self.cfg.risk.symbol_cooldown_sec
                 );
                 self.cancel_symbol_quotes(&sc).await;
-                self.telemetry.notify_telegram(format!(
-                    "[LEVEL-2 PAUSE] {} repeated hedge failures on {}: {:?}",
-                    sc.symbol, hedge_venue, outcome.err
-                ));
+                self.telemetry.notify_telegram_key(
+                    "arb.risk_breaker",
+                    format!(
+                        "[LEVEL-2 PAUSE] {} repeated hedge failures on {}: {:?}",
+                        sc.symbol, hedge_venue, outcome.err
+                    ),
+                );
             }
         }
 
@@ -1966,7 +1972,7 @@ impl ArbEngine {
                 if !self.shadow_mode {
                     self.emergency_cancel_all_makers("level4_halt").await;
                 }
-                self.telemetry.notify_telegram(reason);
+                self.telemetry.notify_telegram_key("arb.risk_breaker", reason);
             }
         }
 
