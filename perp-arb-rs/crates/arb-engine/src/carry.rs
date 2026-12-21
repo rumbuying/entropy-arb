@@ -1230,6 +1230,17 @@ pub fn score_carry_pair_with_exec_and_impact(
     } else {
         cfg.max_payback_hours
     };
+    let eff_max_hist_payback_h = eff_max_payback_h * 1.5;
+    let hist_hourly_bps = hist_apr.max(0.0) * 100.0 / HOURS_PER_YEAR;
+    let hist_payback_hours = if est_cost_bps <= 1e-6 {
+        0.0
+    } else if hist_hourly_bps > 1e-6 {
+        est_cost_bps / hist_hourly_bps
+    } else {
+        9999.0
+    };
+    let eff_max_adverse_basis_bps =
+        effective_max_entry_adverse_basis_bps(cfg, roundtrip_fee_bps, hist_apr);
 
     let min_vol_usd = match (short_f.vol_24h_usd, long_f.vol_24h_usd) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -1277,9 +1288,14 @@ pub fn score_carry_pair_with_exec_and_impact(
     } else if !basis_hybrid_ok && hist_apr < cfg.min_hist_apr_pct {
         eligible = false;
         reason = format!("hist_apr<{:.0}%", cfg.min_hist_apr_pct);
-    } else if entry_basis_bps < -cfg.max_entry_adverse_basis_bps {
+    } else if entry_basis_bps < -eff_max_adverse_basis_bps - 1e-6 {
         eligible = false;
-        reason = format!("basis<{:.0}bp", -cfg.max_entry_adverse_basis_bps);
+        let disp = if eff_max_adverse_basis_bps <= 1e-6 {
+            0.0
+        } else {
+            -eff_max_adverse_basis_bps
+        };
+        reason = format!("basis<{:.1}bp", disp);
     } else if !basis_hybrid_ok
         && roundtrip_fee_bps > MAX_DEFAULT_RT_FEE_BPS
         && entry_basis_bps < HIGH_FEE_MIN_ENTRY_BASIS_BPS
@@ -1290,6 +1306,9 @@ pub fn score_carry_pair_with_exec_and_impact(
     } else if payback_hours > eff_max_payback_h {
         eligible = false;
         reason = format!("payback>{:.0}h", eff_max_payback_h);
+    } else if !basis_hybrid_ok && hist_payback_hours > eff_max_hist_payback_h {
+        eligible = false;
+        reason = format!("hist_pb>{:.0}h", eff_max_hist_payback_h);
     } else if short_spread_bps > short_max_spread || long_spread_bps > long_max_spread {
         eligible = false;
         reason = format!("spread>{:.0}bp", cfg.max_leg_spread_bps);
@@ -1519,22 +1538,45 @@ pub fn evaluate_carry_exit(
     ExitDecision::Hold
 }
 
+/// Dynamic adverse entry-basis ceiling (bps): defaults to `cfg.max_entry_adverse_basis_bps` (0.0bp in Plan 1),
+/// with a small `-1.5bp` carve-out exclusively for ultra-low-fee (`<= 5.0bp` RT) + durable high-APR (`>= 50%` hist)
+/// pairs like `ANT (Arcus/Bulk)` that pay back in ~6h.
+pub fn effective_max_entry_adverse_basis_bps(
+    cfg: &CarryStrategyConfig,
+    roundtrip_fee_bps: f64,
+    hist_apr_pct: f64,
+) -> f64 {
+    let base = cfg.max_entry_adverse_basis_bps.max(0.0);
+    if roundtrip_fee_bps <= 5.0 && hist_apr_pct >= 50.0 {
+        base.max(1.5)
+    } else {
+        base
+    }
+}
+
+/// Toxic-flow hedge-jump anti-snipe abort threshold (bps vs placement anchor).
+pub const ANTI_SNIPE_DRIFT_BPS: f64 = 2.5;
+
 /// Basis / anti-snipe guard mode for `execute_maker_leg` (protects BOTH opens and soft-exit closes!).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MakerBasisGuard {
-    /// Opening Carry: enforce `basis >= -(max_entry_adverse_basis_bps + extra_buf)` AND `< 4.0bp` drift vs anchor.
-    Open,
+    /// Opening Carry: enforce `basis >= min_entry_basis_bps - extra_buf` AND `< 2.5bp` drift vs anchor,
+    /// and aim passive Maker quotes at `target_entry_basis_bps` (never worse than `min_entry_basis_bps`).
+    Open {
+        min_entry_basis_bps: f64,
+        target_entry_basis_bps: f64,
+    },
     /// Soft-exit Close (`apr_decay`, `apr_decay_live`, `smart_rotation`, `basis_take_profit`):
-    /// enforce `close_basis >= min_close_basis_bps - extra_buf` AND `< 4.0bp` drift vs anchor.
+    /// enforce `close_basis >= min_close_basis_bps - extra_buf` AND `< 2.5bp` drift vs anchor.
     SoftClose { min_close_basis_bps: f64 },
     /// Emergency / Flip exit: no basis floor.
     Unrestricted,
 }
 
-/// Pure basis + 4bp anti-snipe check shared by Carry opens and soft-exit closes.
+/// Pure basis + 2.5bp anti-snipe check shared by Carry opens and soft-exit closes.
 pub fn maker_basis_guard_ok(
     guard: MakerBasisGuard,
-    cfg: &CarryStrategyConfig,
+    _cfg: &CarryStrategyConfig,
     basis_bps: f64,
     extra_buf_bps: f64,
     anchor_basis: Option<f64>,
@@ -1544,12 +1586,15 @@ pub fn maker_basis_guard_ok(
     }
     match guard {
         MakerBasisGuard::Unrestricted => true,
-        MakerBasisGuard::Open => {
-            if basis_bps < -(cfg.max_entry_adverse_basis_bps + extra_buf_bps) {
+        MakerBasisGuard::Open {
+            min_entry_basis_bps,
+            ..
+        } => {
+            if basis_bps < min_entry_basis_bps - extra_buf_bps {
                 return false;
             }
             if let Some(anc) = anchor_basis {
-                if anc - basis_bps >= 4.0 {
+                if anc - basis_bps >= ANTI_SNIPE_DRIFT_BPS {
                     return false;
                 }
             }
@@ -1560,13 +1605,95 @@ pub fn maker_basis_guard_ok(
                 return false;
             }
             if let Some(anc) = anchor_basis {
-                if anc - basis_bps >= 4.0 {
+                if anc - basis_bps >= ANTI_SNIPE_DRIFT_BPS {
                     return false;
                 }
             }
             true
         }
     }
+}
+
+/// Basis-targeted passive Maker quote price: starts from passive BBO (`calc_passive_maker_px`, which never crosses)
+/// and steps deeper passively whenever needed to lock in at least `target_entry_basis_bps` (falling back to
+/// `min_entry_basis_bps` if the +1bp target would sit > 3.5bp behind BBO). Returns `None` if even the minimum
+/// basis would sit > 6.0bp behind BBO (avoiding a hopeless 55s wait).
+#[allow(clippy::too_many_arguments)]
+pub fn calc_basis_targeted_maker_px(
+    v1: VenueId,
+    side1: Side,
+    bbo1: &BboSnapshot,
+    spec1: &InstrumentSpec,
+    v2: VenueId,
+    side2: Side,
+    b2_book: &OrderBook,
+    qty: f64,
+    guard: MakerBasisGuard,
+    usdt_fx: f64,
+) -> Option<f64> {
+    let passive_px = calc_passive_maker_px(side1, bbo1, spec1);
+    if passive_px <= 0.0 || !passive_px.is_finite() {
+        return None;
+    }
+    let MakerBasisGuard::Open {
+        min_entry_basis_bps,
+        target_entry_basis_bps,
+    } = guard
+    else {
+        return Some(passive_px);
+    };
+    let bbo2 = b2_book.bbo()?;
+    let est_ntl = qty * passive_px;
+    let hedge_px_raw = b2_book
+        .estimate_taker_vwap(side2, est_ntl)
+        .map(|(vwap, _)| vwap)
+        .unwrap_or_else(|| match side2 {
+            Side::Buy => bbo2.ask_px,
+            Side::Sell => bbo2.bid_px,
+        });
+    let hedge_usd = venue_price_to_usd(v2, hedge_px_raw, usdt_fx);
+    if hedge_usd <= 0.0 || !hedge_usd.is_finite() {
+        return Some(passive_px);
+    }
+
+    let usd_to_v1 = |px_usd: f64| -> f64 {
+        if v1 == VenueId::PopDex && usdt_fx.is_finite() && (0.90..=1.10).contains(&usdt_fx) {
+            px_usd / usdt_fx
+        } else {
+            px_usd
+        }
+    };
+    let price_for_basis = |desired_bps: f64| -> f64 {
+        match side1 {
+            // Sell Maker on short leg: s_usd >= l_usd * (1 + bps/1e4) -> round UP (more passive)
+            Side::Sell => {
+                let req_raw = usd_to_v1(hedge_usd * (1.0 + desired_bps / 1e4));
+                passive_px.max(spec1.round_price(req_raw, true))
+            }
+            // Buy Maker on long leg: l_usd <= s_usd / (1 + bps/1e4) -> round DOWN (more passive)
+            Side::Buy => {
+                let req_raw = usd_to_v1(hedge_usd / (1.0 + desired_bps / 1e4));
+                passive_px.min(spec1.round_price(req_raw, false))
+            }
+        }
+    };
+    let behind_bbo_bps = |px: f64| -> f64 {
+        match side1 {
+            Side::Sell => ((px / passive_px) - 1.0).max(0.0) * 1e4,
+            Side::Buy => (1.0 - (px / passive_px)).max(0.0) * 1e4,
+        }
+    };
+
+    // Aim for target (+1bp) if within 3.5bp behind BBO; else fall back to min floor (0bp / -1.5bp) if within 6.0bp.
+    let target_px = price_for_basis(target_entry_basis_bps.max(min_entry_basis_bps));
+    if behind_bbo_bps(target_px) <= 3.5 {
+        return Some(target_px);
+    }
+    let floor_px = price_for_basis(min_entry_basis_bps);
+    if behind_bbo_bps(floor_px) <= 6.0 {
+        return Some(floor_px);
+    }
+    None
 }
 
 /// Minimum acceptable close basis (bps) during a 55s soft-exit Maker close so resting orders
@@ -3762,8 +3889,25 @@ impl FundingCarryEngine {
                 let Some(bbo1) = b1_book.bbo() else {
                     break;
                 };
-                let qpx = calc_passive_maker_px(side1, &bbo1, spec1);
-                if qpx <= 0.0 || !check_basis_ok(qpx, b2_book, 0.5, None) {
+                let Some(qpx) = calc_basis_targeted_maker_px(
+                    v1,
+                    side1,
+                    &bbo1,
+                    spec1,
+                    v2,
+                    side2,
+                    b2_book,
+                    qty,
+                    basis_guard,
+                    usdt_fx,
+                ) else {
+                    debug!(
+                        "[CARRY-MAKER] {} {} {} skipped pre-place (target basis >6bp behind BBO)",
+                        symbol, v1, side1
+                    );
+                    break;
+                };
+                if qpx <= 0.0 || !check_basis_ok(qpx, b2_book, 0.3, None) {
                     debug!(
                         "[CARRY-MAKER] {} {} {} aborted pre-place (px={:.6} adverse L2 VWAP basis)",
                         symbol, v1, side1, qpx
@@ -3916,16 +4060,38 @@ impl FundingCarryEngine {
                         if !stop_now {
                             let books = self.books.read();
                             let b1 = books.get(&(v1, symbol.to_string())).and_then(|b| b.bbo());
+                            let live_buf = match basis_guard {
+                                MakerBasisGuard::Open { .. } => 0.8,
+                                _ => 1.2,
+                            };
                             if let Some(b2_book) = books.get(&(v2, symbol.to_string())) {
-                                if !check_basis_ok(quote_px, b2_book, 1.5, initial_basis_opt) {
+                                if !check_basis_ok(quote_px, b2_book, live_buf, initial_basis_opt) {
                                     adverse_abort = true;
                                 }
                             }
                             if !adverse_abort && placed_at.elapsed().as_secs() >= requote_secs {
-                                if let Some(ref bb1) = b1 {
-                                    let fresh_px = calc_passive_maker_px(side1, bb1, spec1);
-                                    if fresh_px > 0.0 && ((fresh_px / quote_px) - 1.0).abs() * 1e4 >= 2.0 {
-                                        drift_requote = true;
+                                if let (Some(ref bb1), Some(b2_book)) =
+                                    (b1, books.get(&(v2, symbol.to_string())))
+                                {
+                                    if let Some(fresh_px) = calc_basis_targeted_maker_px(
+                                        v1,
+                                        side1,
+                                        bb1,
+                                        spec1,
+                                        v2,
+                                        side2,
+                                        b2_book,
+                                        qty,
+                                        basis_guard,
+                                        usdt_fx,
+                                    ) {
+                                        if fresh_px > 0.0
+                                            && ((fresh_px / quote_px) - 1.0).abs() * 1e4 >= 2.0
+                                        {
+                                            drift_requote = true;
+                                        }
+                                    } else {
+                                        adverse_abort = true;
                                     }
                                 }
                             }
@@ -4091,6 +4257,9 @@ impl FundingCarryEngine {
             q.score_apr_pct
         );
 
+        let open_min_basis =
+            -effective_max_entry_adverse_basis_bps(&self.cfg, q.roundtrip_fee_bps, q.hist_apr_pct);
+        let open_target_basis = (open_min_basis + 1.0).min(1.0);
         let (filled1, px1, fill_ts1, leg1_was_maker) = if use_maker {
             match self
                 .execute_maker_leg(
@@ -4103,7 +4272,10 @@ impl FundingCarryEngine {
                     side2,
                     qty,
                     false,
-                    MakerBasisGuard::Open,
+                    MakerBasisGuard::Open {
+                        min_entry_basis_bps: open_min_basis,
+                        target_entry_basis_bps: open_target_basis,
+                    },
                     usdt_fx,
                 )
                 .await
@@ -6255,12 +6427,170 @@ mod tests {
         };
         // Healthy anchor +2.0bp passes
         assert!(maker_basis_guard_ok(guard, &cfg, 2.0, 0.5, None));
-        // Sudden 5bp toxic snipe (anchor +2.0bp -> -3.0bp) MUST abort immediately!
-        assert!(!maker_basis_guard_ok(guard, &cfg, -3.0, 1.5, Some(2.0)));
-        // Even if above floor (anchor +10.0bp -> +5.5bp = 4.5bp drop), 4bp anti-snipe cancels!
-        assert!(!maker_basis_guard_ok(guard, &cfg, 5.5, 1.5, Some(10.0)));
+        // Sudden 3bp toxic snipe (anchor +2.0bp -> -1.0bp) MUST abort immediately (>= 2.5bp drift)!
+        assert!(!maker_basis_guard_ok(guard, &cfg, -1.0, 1.2, Some(2.0)));
+        // Even if above floor (anchor +10.0bp -> +7.0bp = 3.0bp drop), 2.5bp anti-snipe cancels!
+        assert!(!maker_basis_guard_ok(guard, &cfg, 7.0, 1.2, Some(10.0)));
         // Benign 1.5bp wiggle stays alive
-        assert!(maker_basis_guard_ok(guard, &cfg, 0.5, 1.5, Some(2.0)));
+        assert!(maker_basis_guard_ok(guard, &cfg, 0.5, 1.2, Some(2.0)));
+    }
+
+    #[test]
+    fn test_plan1_basis_targeted_maker_and_hist_payback_and_carveout() {
+        let mut cfg = toml::from_str::<CarryStrategyConfig>(
+            "maker_exec_enabled = true\nmax_entry_adverse_basis_bps = 0.0\nmax_payback_hours = 24.0\n",
+        )
+        .unwrap();
+        // Normal 7.6bp RT pair requires >= 0.0bp; ultra-low-fee (4.5bp) + >=50% hist APR allows -1.5bp
+        assert_eq!(effective_max_entry_adverse_basis_bps(&cfg, 7.6, 40.0), 0.0);
+        assert_eq!(effective_max_entry_adverse_basis_bps(&cfg, 4.5, 65.0), 1.5);
+        assert_eq!(effective_max_entry_adverse_basis_bps(&cfg, 4.5, 30.0), 0.0);
+
+        // Pulse trap (OP-style: live +90%, hist +15%, entry -1bp, fee 7.6bp) -> rejected by basis<0bp AND hist_pb>36h
+        let sf = VenueFundingData {
+            live_apr_pct: 90.0,
+            avg24_apr_pct: 18.0,
+            avg72_apr_pct: 10.0,
+            has_hist: true,
+            vol_24h_usd: Some(500_000.0),
+        };
+        let lf = VenueFundingData {
+            live_apr_pct: 0.0,
+            avg24_apr_pct: 0.0,
+            avg72_apr_pct: 0.0,
+            has_hist: true,
+            vol_24h_usd: Some(500_000.0),
+        };
+        let q_pulse = score_carry_pair_with_exec_and_impact(
+            &cfg,
+            "OP",
+            AssetClass::Crypto,
+            VenueId::PopDex,
+            VenueId::LighterMain,
+            &sf,
+            &lf,
+            1.0001,
+            1.0003,
+            0.9999,
+            1.0001,
+            2.0,
+            2.0,
+            5000.0,
+            5000.0,
+            1.0,
+            3.5,
+            0.4,
+            2.8,
+            0.2,
+            0.2,
+        );
+        assert!(!q_pulse.eligible, "pulse low-hist pair should be blocked: {:?}", q_pulse.reason);
+        assert!(q_pulse.reason.starts_with("hist_pb>"), "expected hist_pb block, got {}", q_pulse.reason);
+
+        // Negative basis (-1bp) on normal pair MUST be blocked by basis<0.0bp
+        let q_neg = score_carry_pair_with_exec_and_impact(
+            &cfg,
+            "ONDO",
+            AssetClass::Crypto,
+            VenueId::PopDex,
+            VenueId::HlMain,
+            &VenueFundingData { live_apr_pct: 80.0, avg24_apr_pct: 60.0, avg72_apr_pct: 55.0, has_hist: true, vol_24h_usd: Some(500_000.0) },
+            &lf,
+            0.9998,
+            1.0000,
+            0.9999,
+            1.0000,
+            2.0,
+            1.0,
+            5000.0,
+            5000.0,
+            1.0,
+            3.5,
+            1.5,
+            4.5,
+            0.2,
+            0.2,
+        );
+        assert!(!q_neg.eligible);
+        assert_eq!(q_neg.reason, "basis<0.0bp");
+
+        // Basis-Targeted Maker pricing: hedge ask = 1.0000, Maker book = 0.9997 / 0.9998 (passive sell = -2bp!).
+        // With target +1.0bp, must step passively UP to 1.0001 (+1.0bp, 3.0bp behind BBO <= 3.5bp limit)!
+        let mut b2 = OrderBook::default();
+        b2.apply_snapshot(vec![(0.9999, 5000.0)], vec![(1.0000, 5000.0)], 1);
+        let bbo1 = BboSnapshot {
+            bid_px: 0.9997,
+            bid_sz: 1000.0,
+            ask_px: 0.9998,
+            ask_sz: 1000.0,
+            mid: 0.99975,
+            microprice: 0.99975,
+            spread_bps: 1.0,
+            ofi: 0.0,
+            last_update_us: now_us(),
+        };
+        let spec1 = InstrumentSpec {
+            venue: VenueId::PopDex,
+            symbol: "ONDO".into(),
+            venue_symbol: "ONDOUSDT".into(),
+            market_id: 1,
+            price_decimals: 4,
+            size_decimals: 1,
+            tick_size: 0.0001,
+            step_size: 1.0,
+            min_base: 1.0,
+            min_notional: 5.0,
+            maker_fee_bps: 1.0,
+            taker_fee_bps: 3.5,
+            max_leverage: 10.0,
+            use_hl_sigfig: false,
+        };
+        let guard = MakerBasisGuard::Open {
+            min_entry_basis_bps: 0.0,
+            target_entry_basis_bps: 1.0,
+        };
+        let qpx = calc_basis_targeted_maker_px(
+            VenueId::PopDex,
+            Side::Sell,
+            &bbo1,
+            &spec1,
+            VenueId::HlMain,
+            Side::Buy,
+            &b2,
+            200.0,
+            guard,
+            1.0,
+        )
+        .expect("should place passively at +1.0bp");
+        assert!((qpx - 1.0001).abs() < 1e-6, "expected 1.0001 (+1bp), got {qpx}");
+
+        // If Maker BBO is 10bp below hedge (0.9990), even 0bp floor sits 10bp behind BBO (>6bp) -> skip cleanly (None)!
+        let bbo_far = BboSnapshot {
+            bid_px: 0.9989,
+            bid_sz: 1000.0,
+            ask_px: 0.9990,
+            ask_sz: 1000.0,
+            mid: 0.99895,
+            microprice: 0.99895,
+            spread_bps: 1.0,
+            ofi: 0.0,
+            last_update_us: now_us(),
+        };
+        assert!(calc_basis_targeted_maker_px(
+            VenueId::PopDex,
+            Side::Sell,
+            &bbo_far,
+            &spec1,
+            VenueId::HlMain,
+            Side::Buy,
+            &b2,
+            200.0,
+            guard,
+            1.0,
+        )
+        .is_none());
+        cfg.max_entry_adverse_basis_bps = 0.0;
+        assert!(!maker_basis_guard_ok(guard, &cfg, -0.9, 0.8, Some(1.0)));
     }
 
     #[test]

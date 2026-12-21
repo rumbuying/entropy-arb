@@ -73,8 +73,9 @@ min_hist_apr_pct = 15.0
 exit_apr_pct = 6.0
 flip_exit_apr_pct = -10.0
 min_hold_hours = 16.0
-max_entry_adverse_basis_bps = 6.0
-max_payback_hours = 48.0
+# Plan 1: forbid negative entry basis by default (0.0bp; <=5bp low-fee + >=50% hist APR gems allow -1.5bp)
+max_entry_adverse_basis_bps = 0.0
+max_payback_hours = 24.0
 min_24h_vol_usd = 50000.0
 max_leg_spread_bps = 15.0
 slippage_bps = 35.0
