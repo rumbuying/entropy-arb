@@ -423,13 +423,25 @@ pub fn evaluate_overlay_step(
         );
     } else if cur_notional.abs() < 1e-6 {
         desired_phase = OverlayPhase::IdleDeadzone;
-        reason = format!(
-            "震荡死区静默 (库存 {:.0}% < {:.0}% · 跨所费率差 {:+.1}% APR · ER={:.2})",
-            inv_ratio * 100.0,
-            ov.deadzone_inv_ratio * 100.0,
-            favorable_funding_spread,
-            er
-        );
+        reason = if inv_ratio >= ov.deadzone_inv_ratio {
+            format!(
+                "高库存待命·趋势未确认破位 (库存 {:.0}% >= {:.0}% · 现价 {:.2} vs EMA7d {:.2} · 费率差 {:+.1}% APR · ER={:.2})",
+                inv_ratio * 100.0,
+                ov.deadzone_inv_ratio * 100.0,
+                px,
+                ema_s,
+                favorable_funding_spread,
+                er
+            )
+        } else {
+            format!(
+                "震荡死区静默 (库存 {:.0}% < {:.0}% · 跨所费率差 {:+.1}% APR · ER={:.2})",
+                inv_ratio * 100.0,
+                ov.deadzone_inv_ratio * 100.0,
+                favorable_funding_spread,
+                er
+            )
+        };
     }
 
     st.target_notional_usd = desired_notional;
