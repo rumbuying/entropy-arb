@@ -1197,6 +1197,27 @@ pub fn score_carry_pair_with_exec(
 }
 
 /// Pure exit decision evaluator (unit-testable).
+/// Returns `true` for emergency safety/inversion exit reasons that MUST execute immediately via Taker IOC.
+#[inline]
+pub fn is_emergency_exit_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "funding_flip"
+            | "short_squeeze_guard"
+            | "long_crash_guard"
+            | "liq_distance_guard"
+            | "low_venue_margin_guard"
+    )
+}
+
+/// Soft exits (`apr_decay`, `apr_decay_live`, `smart_rotation`, `basis_take_profit`) must NEVER
+/// fallback to dual-Taker IOC after a Maker timeout — dumping thin books at -20..-35bp destroys
+/// weeks of accrued carry! Only genuine emergency exits may fallback to dual-Taker IOC.
+#[inline]
+pub fn allow_taker_fallback_on_close(reason: &str, cfg_fallback: bool) -> bool {
+    is_emergency_exit_reason(reason) && cfg_fallback
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_carry_exit(
     cfg: &CarryStrategyConfig,
@@ -1229,17 +1250,17 @@ pub fn evaluate_carry_exit(
         return ExitDecision::Exit("basis_take_profit");
     }
 
-    // 3. Soft decay exit (respects minimum hold period so fees are amortized first,
-    //    and refuses to dump into a hostile exit basis while funding is still non-negative!)
+    // 3. Soft decay exit: respects minimum hold period AND refuses to lock in a net loss
+    //    (< -2bp total_exit_net_bps) or dump into a hostile exit basis (< -6bp) while funding is
+    //    NOT meaningfully inverted (>= -5% APR, capped at 72h so zombie capital is eventually freed).
     if held_hours >= cfg.min_hold_hours
         && live_spread_apr < cfg.exit_apr_pct
         && hist24_spread_apr < cfg.exit_apr_pct
     {
-        let hostile_non_neg_exit = live_spread_apr >= 0.0
-            && exit_basis_bps < -8.0
-            && total_exit_net_bps < -10.0
-            && held_hours < 48.0;
-        if !hostile_non_neg_exit {
+        let loss_guard_block = live_spread_apr >= -5.0
+            && (total_exit_net_bps < -2.0 || exit_basis_bps < -6.0)
+            && held_hours < 72.0;
+        if !loss_guard_block {
             return ExitDecision::Exit("apr_decay");
         }
     }
@@ -1247,7 +1268,7 @@ pub fn evaluate_carry_exit(
     // 3b. Stale zero-APR escape: ONLY after >= 24h hold, when 24h history has also cooled (< 12%),
     //     live spread has stayed collapsed (< 3% APR) for >= 6 consecutive scans (30 min),
     //     exit basis is clean (>= -4bp) or round-trip net basis is near breakeven (>= -2bp),
-    //     AND closing will NOT lock in a deep net loss (< -10bp total_exit_net_bps) while funding
+    //     AND closing will NOT lock in a net loss (< -2bp total_exit_net_bps) while funding
     //     is still non-inverted (>= -5% APR, capped at 72h so dead capital isn't trapped forever).
     let stale_live_hours = (cfg.min_hold_hours * 3.0).max(STALE_LIVE_MIN_HOURS);
     let stale_live_apr = (cfg.exit_apr_pct * 0.5).min(3.0);
@@ -1259,7 +1280,7 @@ pub fn evaluate_carry_exit(
             || net_basis_pnl_bps >= STALE_LIVE_MIN_NET_BASIS_BPS)
     {
         let deep_loss_block =
-            live_spread_apr >= -5.0 && total_exit_net_bps < -10.0 && held_hours < 72.0;
+            live_spread_apr >= -5.0 && total_exit_net_bps < -2.0 && held_hours < 72.0;
         if !deep_loss_block {
             return ExitDecision::Exit("apr_decay_live");
         }
@@ -3835,14 +3856,7 @@ impl FundingCarryEngine {
         }
 
         // Emergency safety/flip exits ALWAYS use immediate dual-Taker IOC (never wait on Maker!).
-        let is_emergency = matches!(
-            reason,
-            "funding_flip"
-                | "short_squeeze_guard"
-                | "long_crash_guard"
-                | "liq_distance_guard"
-                | "low_venue_margin_guard"
-        );
+        let is_emergency = is_emergency_exit_reason(reason);
         let maker_choice = if !is_emergency && self.cfg.maker_exec_enabled {
             choose_maker_leg(
                 pos.short_venue,
@@ -3921,9 +3935,11 @@ impl FundingCarryEngine {
         let (filled1, px1, fill_ts1, leg1_was_maker) = match maker_res {
             Some((fq, avg_px, fts)) => (fq, avg_px, fts, true),
             None => {
-                if maker_choice.is_some() && !self.cfg.maker_fallback_to_taker_on_close {
+                if maker_choice.is_some()
+                    && !allow_taker_fallback_on_close(reason, self.cfg.maker_fallback_to_taker_on_close)
+                {
                     info!(
-                        "[CARRY-MAKER-CLOSE-RETRY] {} reason={} leg1 {} unfilled on Maker — will retry next scan",
+                        "[CARRY-MAKER-CLOSE-RETRY] {} reason={} leg1 {} unfilled on Maker (soft exit never dumps dual-Taker) — will retry next scan",
                         pos.symbol, reason, v1
                     );
                     return;
@@ -4456,19 +4472,28 @@ mod tests {
             ExitDecision::Hold
         );
 
-        // 4. After 9 hours (>= min_hold 8h) soft decay below 6% exits cleanly
+        // 4. After 9 hours (>= min_hold 8h) soft decay below 6%:
+        //    - HOLD if net exit is still a loss (< -2bp) while funding >= -5% (ICP/PONS regression!)
+        //    - EXIT cleanly once accrued funding or basis brings total net >= -2bp and basis >= -6bp!
         let t_9h = opened + 9 * 3_600_000_000;
         assert_eq!(
             evaluate_carry_exit(&cfg, &pos, t_9h, 4.0, 4.5, -5.0, None, false),
+            ExitDecision::Hold
+        );
+        let mut funded_pos = pos.clone();
+        funded_pos.est_cum_funding_usd = 0.16; // +8.9bp funding => 5.5 - 5.0 - 9.0 + 8.9 = +0.4bp >= -2bp
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &funded_pos, t_9h, 4.0, 4.5, -5.0, None, false),
             ExitDecision::Exit("apr_decay")
         );
 
         // 4b. Stale zero-APR escape: MUST NOT whipsaw on single-scan dips, <24h hold, hist24 >= 12%,
-        //     or hostile exit basis (< -4bp).
+        //     hostile exit basis (< -4bp), or net loss (< -2bp) while funding >= -5%.
         let t_14h = opened + 14 * 3_600_000_000;
         let t_25h = opened + 25 * 3_600_000_000;
         let mut stale_pos = pos.clone();
         stale_pos.stale_live_streak = 6;
+        stale_pos.est_cum_funding_usd = 0.12; // +6.7bp funding => 5.5 - 3.5 - 9.0 + 6.7 = -0.3bp >= -2bp
         // Too early (< 24h) => HOLD even with streak=6 and cooled hist24
         assert_eq!(
             evaluate_carry_exit(&cfg, &stale_pos, t_14h, 0.0, 10.0, 0.2, None, true),
@@ -4480,13 +4505,13 @@ mod tests {
             ExitDecision::Hold
         );
         // Transient dip (streak < 6) => HOLD even after 25h & cooled hist24
-        let mut transient_pos = pos.clone();
+        let mut transient_pos = stale_pos.clone();
         transient_pos.stale_live_streak = 5;
         assert_eq!(
             evaluate_carry_exit(&cfg, &transient_pos, t_25h, 0.0, 10.0, 0.2, None, true),
             ExitDecision::Hold
         );
-        // Sustained collapse (>= 24h, streak >= 6, hist24 < 12%, clean exit basis >= -4bp) => EXIT
+        // Sustained collapse (>= 24h, streak >= 6, hist24 < 12%, clean exit basis >= -4bp, net >= -2bp) => EXIT
         assert_eq!(
             evaluate_carry_exit(&cfg, &stale_pos, t_25h, 0.0, 10.0, -3.5, None, true),
             ExitDecision::Exit("apr_decay_live")
@@ -4505,9 +4530,9 @@ mod tests {
             evaluate_carry_exit(&cfg, &windfall_entry_pos, t_25h, 0.0, 10.0, -5.0, None, true),
             ExitDecision::Exit("apr_decay_live")
         );
-        // 4c. Deep-loss guard (WLFI regression): even when exit_basis >= -4bp, refuse to realize a
-        //     deep >10bp round-trip net loss on `apr_decay_live` while funding is non-inverted (>= -5%)
-        //     and held < 72h; allow exit once funding turns sharply negative (< -5%) or >= 72h stale cap.
+        // 4c. Anti-loss guard (WLFI / ICP / PONS regression): refuse to realize a net loss (< -2bp)
+        //     on `apr_decay` or `apr_decay_live` while funding is non-inverted (>= -5%) and held < 72h;
+        //     allow exit once funding turns sharply negative (< -5%) or >= 72h stale cap.
         let mut wlfi_loss_pos = stale_pos.clone();
         wlfi_loss_pos.entry_basis_bps = -22.0; // -22 - 2 - 9 = -33bp net basis, +10bp funding => -23bp total
         wlfi_loss_pos.est_cum_funding_usd = 0.18;
@@ -4524,16 +4549,35 @@ mod tests {
             evaluate_carry_exit(&cfg, &wlfi_loss_pos, t_73h, 1.0, 8.0, -2.0, None, true),
             ExitDecision::Exit("apr_decay_live")
         );
-        // 4d. Soft `apr_decay` refuses to dump into a hostile exit basis (< -8bp) at deep net loss
-        //     while live funding is still non-negative, but exits immediately once basis normalizes.
+        // 4d. PONS (-0.4% live, $0 funding, -28bp net) and ICP (+1.3% live, -12bp net) MUST HOLD on `apr_decay`!
+        let mut pons_pos = pos.clone();
+        pons_pos.entry_basis_bps = 5.65;
+        pons_pos.roundtrip_fee_bps = 7.6;
+        pons_pos.est_cum_funding_usd = 0.0;
         assert_eq!(
-            evaluate_carry_exit(&cfg, &wlfi_loss_pos, t_9h, 2.0, 3.0, -12.0, None, false),
+            evaluate_carry_exit(&cfg, &pons_pos, t_9h, -0.4, 2.4, -26.0, None, false),
             ExitDecision::Hold
         );
+        let mut icp_pos = pos.clone();
+        icp_pos.entry_basis_bps = -1.96;
+        icp_pos.roundtrip_fee_bps = 3.0;
+        icp_pos.est_cum_funding_usd = 0.077; // +3.5bp funding, -11bp exit => -12.5bp net
         assert_eq!(
-            evaluate_carry_exit(&cfg, &wlfi_loss_pos, t_9h, 2.0, 3.0, -3.0, None, false),
+            evaluate_carry_exit(&cfg, &icp_pos, t_25h, 1.3, 5.0, -11.0, None, false),
+            ExitDecision::Hold
+        );
+        // Once ICP basis improves to +0.5bp (net = -1.96 + 0.5 - 3.0 + 3.5 = -0.96bp >= -2bp), exits cleanly!
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &icp_pos, t_25h, 1.3, 5.0, 0.5, None, false),
             ExitDecision::Exit("apr_decay")
         );
+        // Soft exits NEVER allow dual-Taker fallback; emergency exits DO!
+        assert!(!allow_taker_fallback_on_close("apr_decay", true));
+        assert!(!allow_taker_fallback_on_close("apr_decay_live", true));
+        assert!(!allow_taker_fallback_on_close("smart_rotation", true));
+        assert!(!allow_taker_fallback_on_close("basis_take_profit", true));
+        assert!(allow_taker_fallback_on_close("funding_flip", true));
+        assert!(allow_taker_fallback_on_close("liq_distance_guard", true));
 
         let good_alt = CarryCandidateQuote {
             symbol: "INJ".into(),

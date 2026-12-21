@@ -48,10 +48,10 @@ auto_discover_max_crypto = 55
 auto_discover_max_equity = 15
 auto_discover_min_24h_vol_usd = 100000.0
 # Basis-Carry Hybrid & Dynamic Capital Pool Balancing:
-# Unlock positive net-basis opportunities (>= +12bp net of RT fees) when funding is tailwind (>= +5% live / >= 0% hist)
+# Unlock positive net-basis opportunities (>= +12bp net of RT fees) ONLY with real funding tailwind (>= +15% live / >= +12% hist)
 basis_entry_min_net_bps = 12.0
-basis_entry_min_live_apr_pct = 5.0
-basis_entry_min_hist_apr_pct = 0.0
+basis_entry_min_live_apr_pct = 15.0
+basis_entry_min_hist_apr_pct = 12.0
 # Tilt ranking toward idle margin pools (e.g. Bulk / PopDEX / Arcus) & dynamically scale down size on tight pools
 capital_balance_bonus_apr = 8.0
 min_scaled_notional_usd = 100.0
@@ -59,13 +59,13 @@ min_scaled_notional_usd = 100.0
 maker_exec_enabled = true
 maker_wait_secs = 55
 maker_requote_interval_secs = 10
-maker_fallback_to_taker_on_close = true
+maker_fallback_to_taker_on_close = false
 maker_open_taker_fallback_buffer_bps = 3.0
 min_entry_apr_pct = 25.0
 min_hist_apr_pct = 15.0
 exit_apr_pct = 6.0
 flip_exit_apr_pct = -10.0
-min_hold_hours = 8.0
+min_hold_hours = 16.0
 max_entry_adverse_basis_bps = 6.0
 max_payback_hours = 48.0
 min_24h_vol_usd = 50000.0
