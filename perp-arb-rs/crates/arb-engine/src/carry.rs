@@ -2483,10 +2483,52 @@ impl FundingCarryEngine {
         self.reconcile_and_process_exits(&enriched, &all_quotes, now, usdt_fx)
             .await;
 
-        // 2. Open new top-ranked eligible Carry positions (or top up partial-fill stubs like OP $24 -> $450!)
+        // 2. Open new top-ranked eligible Carry positions (or top up partial-fill stubs like OP $24 / VVV $100!)
+        //    For any held position whose own `(short_venue, long_venue)` was shadowed in `all_quotes` by an
+        //    alternate venue pair (e.g. VVV held on Lighter/Arcus while HL/Arcus ranked +0.4% higher),
+        //    score its own held pair directly so eligible stubs can still top up cleanly!
         if !self.shadow_mode && !self.risk.lock().global_halted {
+            let mut action_quotes: Vec<CarryCandidateQuote> = all_quotes.clone();
+            let held_snapshot: Vec<CarryPosition> = self.state.lock().active_positions.clone();
+            for pos in &held_snapshot {
+                let already_in_quotes = action_quotes.iter().any(|q| {
+                    q.symbol == pos.symbol
+                        && q.short_venue == pos.short_venue
+                        && q.long_venue == pos.long_venue
+                });
+                if already_in_quotes {
+                    continue;
+                }
+                let ac = if self.is_equity_symbol(&pos.symbol) {
+                    AssetClass::UsEquity
+                } else {
+                    AssetClass::Crypto
+                };
+                if let Some(held_q) = self.score_specific_pair(
+                    &pos.symbol,
+                    ac,
+                    pos.short_venue,
+                    pos.long_venue,
+                    &enriched,
+                    usdt_fx,
+                ) {
+                    if held_q.eligible {
+                        action_quotes.push(held_q);
+                    }
+                }
+            }
+            action_quotes.sort_by(|a, b| {
+                b.eligible
+                    .cmp(&a.eligible)
+                    .then_with(|| {
+                        eff_rank_score(b)
+                            .partial_cmp(&eff_rank_score(a))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            });
+
             let mut opened_this_cycle = 0usize;
-            for q in &all_quotes {
+            for q in &action_quotes {
                 if !q.eligible || self.is_shutdown() {
                     continue;
                 }
@@ -3196,6 +3238,100 @@ impl FundingCarryEngine {
         Some((avg24, avg72))
     }
 
+    fn score_specific_pair(
+        &self,
+        symbol: &str,
+        asset_class: AssetClass,
+        sv: VenueId,
+        lv: VenueId,
+        funding: &HashMap<(VenueId, String), VenueFundingData>,
+        usdt_usd_rate: f64,
+    ) -> Option<CarryCandidateQuote> {
+        if sv == lv
+            || self.is_venue_symbol_excluded(sv, symbol)
+            || self.is_venue_symbol_excluded(lv, symbol)
+        {
+            return None;
+        }
+        if matches!(
+            (sv, lv),
+            (VenueId::LighterMain, VenueId::LighterRh) | (VenueId::LighterRh, VenueId::LighterMain)
+        ) {
+            return None;
+        }
+        if !self.adapters.contains_key(&sv) || !self.adapters.contains_key(&lv) {
+            return None;
+        }
+        let sf = funding.get(&(sv, symbol.to_string()))?;
+        let lf = funding.get(&(lv, symbol.to_string()))?;
+        let specs = self.specs.read();
+        let ss = specs.get(&(sv, symbol.to_string()))?;
+        let ls = specs.get(&(lv, symbol.to_string()))?;
+        let books = self.books.read();
+        let sb = books
+            .get(&(sv, symbol.to_string()))
+            .filter(|b| b.is_fresh(self.book_stale_ms))?;
+        let lb = books
+            .get(&(lv, symbol.to_string()))
+            .filter(|b| b.is_fresh(self.book_stale_ms))?;
+        let sbbo = sb.bbo()?;
+        let lbbo = lb.bbo()?;
+
+        // Top-3 L2 depth and real L2 VWAP Taker sweep impact on both legs (prevents thin-book Taker sweeps!)
+        let s_depth = sb.top_bid_depth_usd(3);
+        let l_depth = lb.top_ask_depth_usd(3);
+        let est_ntl = target_notional_for_apr(
+            &self.cfg,
+            0.5 * ((sf.live_apr_pct - lf.live_apr_pct)
+                + (0.65 * (sf.avg24_apr_pct - lf.avg24_apr_pct)
+                    + 0.35 * (sf.avg72_apr_pct - lf.avg72_apr_pct))),
+            0.65 * (sf.avg24_apr_pct - lf.avg24_apr_pct)
+                + 0.35 * (sf.avg72_apr_pct - lf.avg72_apr_pct),
+        );
+        let (s_vwap_raw, s_impact_bps) = sb
+            .estimate_taker_vwap(Side::Sell, est_ntl)
+            .unwrap_or((sbbo.bid_px, 25.0));
+        let (l_vwap_raw, l_impact_bps) = lb
+            .estimate_taker_vwap(Side::Buy, est_ntl)
+            .unwrap_or((lbbo.ask_px, 25.0));
+
+        let short_bid_usd = venue_price_to_usd(sv, s_vwap_raw, usdt_usd_rate);
+        let short_ask_usd = venue_price_to_usd(sv, sbbo.ask_px, usdt_usd_rate);
+        let long_bid_usd = venue_price_to_usd(lv, lbbo.bid_px, usdt_usd_rate);
+        let long_ask_usd = venue_price_to_usd(lv, l_vwap_raw, usdt_usd_rate);
+        let mut q = score_carry_pair_with_exec_and_impact(
+            &self.cfg,
+            symbol,
+            asset_class,
+            sv,
+            lv,
+            sf,
+            lf,
+            short_bid_usd,
+            short_ask_usd,
+            long_bid_usd,
+            long_ask_usd,
+            sbbo.spread_bps,
+            lbbo.spread_bps,
+            s_depth,
+            l_depth,
+            ss.maker_fee_bps,
+            ss.taker_fee_bps,
+            ls.maker_fee_bps,
+            ls.taker_fee_bps,
+            s_impact_bps,
+            l_impact_bps,
+        );
+        // US equity carry entries are strictly gated to US Regular session (09:30-15:50 ET)
+        if asset_class == AssetClass::UsEquity
+            && UsEquitySession::at(Utc::now()) != UsEquitySession::Regular
+        {
+            q.eligible = false;
+            q.reason = "equity_session_closed".to_string();
+        }
+        Some(q)
+    }
+
     fn best_pair_for_candidate(
         &self,
         cand: &CarryCandidateConfig,
@@ -3203,117 +3339,33 @@ impl FundingCarryEngine {
         usdt_usd_rate: f64,
     ) -> Option<CarryCandidateQuote> {
         let mut best: Option<CarryCandidateQuote> = None;
-        let books = self.books.read();
-        let specs = self.specs.read();
 
         for i in 0..cand.venues.len() {
             for j in (i + 1)..cand.venues.len() {
                 let v1 = cand.venues[i];
                 let v2 = cand.venues[j];
-                if self.is_venue_symbol_excluded(v1, &cand.symbol)
-                    || self.is_venue_symbol_excluded(v2, &cand.symbol)
-                {
-                    continue;
-                }
-                // Disallow same-family Lighter Mainnet <-> Lighter-RH pairs: funding rates track
-                // closely and fleeting 1h divergences quickly collapse to 0% APR.
-                if matches!(
-                    (v1, v2),
-                    (VenueId::LighterMain, VenueId::LighterRh)
-                        | (VenueId::LighterRh, VenueId::LighterMain)
-                ) {
-                    continue;
-                }
-                if !self.adapters.contains_key(&v1) || !self.adapters.contains_key(&v2) {
-                    continue;
-                }
                 let (Some(f1), Some(f2)) = (
                     funding.get(&(v1, cand.symbol.clone())),
                     funding.get(&(v2, cand.symbol.clone())),
                 ) else {
                     continue;
                 };
-                let (Some(s1), Some(s2)) = (
-                    specs.get(&(v1, cand.symbol.clone())),
-                    specs.get(&(v2, cand.symbol.clone())),
-                ) else {
-                    continue;
-                };
-                let (Some(b1), Some(b2)) = (
-                    books
-                        .get(&(v1, cand.symbol.clone()))
-                        .filter(|b| b.is_fresh(self.book_stale_ms)),
-                    books
-                        .get(&(v2, cand.symbol.clone()))
-                        .filter(|b| b.is_fresh(self.book_stale_ms)),
-                ) else {
-                    continue;
-                };
-                let (Some(bbo1), Some(bbo2)) = (b1.bbo(), b2.bbo()) else {
-                    continue;
-                };
-
                 // Pick higher live APR as short_venue (collects funding when positive; pays less when negative)
-                let (sv, lv, sf, lf, sb, lb, sbbo, lbbo, ss, ls) =
-                    if f1.live_apr_pct >= f2.live_apr_pct {
-                        (v1, v2, f1, f2, b1, b2, bbo1, bbo2, s1, s2)
-                    } else {
-                        (v2, v1, f2, f1, b2, b1, bbo2, bbo1, s2, s1)
-                    };
-
-                // Top-3 L2 depth and real L2 VWAP Taker sweep impact on both legs (prevents thin-book Taker sweeps!)
-                let s_depth = sb.top_bid_depth_usd(3);
-                let l_depth = lb.top_ask_depth_usd(3);
-                let est_ntl = target_notional_for_apr(
-                    &self.cfg,
-                    0.5 * ((sf.live_apr_pct - lf.live_apr_pct)
-                        + (0.65 * (sf.avg24_apr_pct - lf.avg24_apr_pct)
-                            + 0.35 * (sf.avg72_apr_pct - lf.avg72_apr_pct))),
-                    0.65 * (sf.avg24_apr_pct - lf.avg24_apr_pct)
-                        + 0.35 * (sf.avg72_apr_pct - lf.avg72_apr_pct),
-                );
-                let (s_vwap_raw, s_impact_bps) = sb
-                    .estimate_taker_vwap(Side::Sell, est_ntl)
-                    .unwrap_or((sbbo.bid_px, 25.0));
-                let (l_vwap_raw, l_impact_bps) = lb
-                    .estimate_taker_vwap(Side::Buy, est_ntl)
-                    .unwrap_or((lbbo.ask_px, 25.0));
-
-                let short_bid_usd = venue_price_to_usd(sv, s_vwap_raw, usdt_usd_rate);
-                let short_ask_usd = venue_price_to_usd(sv, sbbo.ask_px, usdt_usd_rate);
-                let long_bid_usd = venue_price_to_usd(lv, lbbo.bid_px, usdt_usd_rate);
-                let long_ask_usd = venue_price_to_usd(lv, l_vwap_raw, usdt_usd_rate);
-                let mut q = score_carry_pair_with_exec_and_impact(
-                    &self.cfg,
+                let (sv, lv) = if f1.live_apr_pct >= f2.live_apr_pct {
+                    (v1, v2)
+                } else {
+                    (v2, v1)
+                };
+                let Some(q) = self.score_specific_pair(
                     &cand.symbol,
                     cand.asset_class,
                     sv,
                     lv,
-                    sf,
-                    lf,
-                    short_bid_usd,
-                    short_ask_usd,
-                    long_bid_usd,
-                    long_ask_usd,
-                    sbbo.spread_bps,
-                    lbbo.spread_bps,
-                    s_depth,
-                    l_depth,
-                    ss.maker_fee_bps,
-                    ss.taker_fee_bps,
-                    ls.maker_fee_bps,
-                    ls.taker_fee_bps,
-                    s_impact_bps,
-                    l_impact_bps,
-                );
-                // US equity carry entries are strictly gated to US Regular session (09:30-15:50 ET)
-                // when equity perp orderbooks are tight and deep (never enter on thin after-hours spreads).
-                if cand.asset_class == AssetClass::UsEquity
-                    && UsEquitySession::at(Utc::now()) != UsEquitySession::Regular
-                {
-                    q.eligible = false;
-                    q.reason = "equity_session_closed".to_string();
-                }
+                    funding,
+                    usdt_usd_rate,
+                ) else {
+                    continue;
+                };
 
                 let better = match &best {
                     None => true,
