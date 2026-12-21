@@ -107,18 +107,44 @@ pub fn compute_regime_metrics(candles: &[Candle], bars_per_day: f64) -> RegimeMe
     let atr_pct = (sm_tr / last_px) * 100.0;
     let daily_atr_pct = atr_pct * bars_per_day.max(1.0).sqrt();
 
-    // Choppiness / Oscillation Ratio: total price path traveled / net displacement
-    // High ratio (> 6) = oscillates back & forth cleanly without drifting away (ideal for grid!)
-    let lookback_start = candles.len().saturating_sub(168); // up to 7d of 1h bars
+    // Choppiness / Oscillation Ratio & 7d Kaufman Efficiency Ratio
+    // High choppiness (> 6) / low ER (< 0.15) = oscillates cleanly without drifting away (ideal for grid!)
+    let w_fast = ((2.0 * bars_per_day.max(1.0)).round() as usize).clamp(4, 240);
+    let w_slow = ((7.0 * bars_per_day.max(1.0)).round() as usize).clamp(8, 720);
+    let w_don = ((10.0 * bars_per_day.max(1.0)).round() as usize).clamp(10, 960);
+
+    let lookback_start = candles.len().saturating_sub(w_slow);
     let slice = &candles[lookback_start..];
     let mut path = 0.0;
     for w in slice.windows(2) {
         path += (w[1].close - w[0].close).abs();
     }
-    let net_disp = (slice.last().unwrap().close - slice[0].close)
-        .abs()
-        .max(last_px * 0.005);
+    let raw_net_disp = (slice.last().unwrap().close - slice[0].close).abs();
+    let net_disp = raw_net_disp.max(last_px * 0.005);
     let choppiness_ratio = (path / net_disp).min(50.0);
+    let efficiency_ratio_7d = if path > 1e-12 {
+        (raw_net_disp / path).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // Strictly causal prior 10-day Close Donchian High/Low (excludes the latest candle!)
+    let prev_closes = if closes.len() > 1 {
+        let don_start = (closes.len() - 1).saturating_sub(w_don);
+        &closes[don_start..closes.len() - 1]
+    } else {
+        &closes[..]
+    };
+    let donchian_high_10d = prev_closes
+        .iter()
+        .copied()
+        .fold(0.0_f64, f64::max)
+        .max(last_px);
+    let donchian_low_10d = prev_closes
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min)
+        .min(last_px);
 
     let prev_close = candles[candles.len() - 2].close.max(1e-12);
     let last_bar_change_pct = ((last.close - prev_close) / prev_close) * 100.0;
@@ -147,6 +173,11 @@ pub fn compute_regime_metrics(candles: &[Candle], bars_per_day: f64) -> RegimeMe
         last_bar_change_pct,
         recent_3bar_drop_pct,
         recent_3bar_pump_pct,
+        ema_fast_2d: compute_ema(&closes, w_fast),
+        ema_slow_7d: compute_ema(&closes, w_slow),
+        efficiency_ratio_7d,
+        donchian_high_10d,
+        donchian_low_10d,
     }
 }
 

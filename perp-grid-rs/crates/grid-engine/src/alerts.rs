@@ -42,6 +42,7 @@ pub fn grid_alert_rule_key(alert_key: &str) -> &'static str {
         "healed" => "grid.self_healed",
         "trail" => "grid.trailing_shift",
         "unstuck" => "grid.unstuck_trim",
+        "overlay" => "grid.overlay_signal",
         _ => "grid.other",
     }
 }
@@ -218,6 +219,7 @@ mod tests {
         assert_eq!(grid_alert_rule_key("healed:g1"), "grid.self_healed");
         assert_eq!(grid_alert_rule_key("trail:g1"), "grid.trailing_shift");
         assert_eq!(grid_alert_rule_key("unstuck:g1"), "grid.unstuck_trim");
+        assert_eq!(grid_alert_rule_key("overlay:g1:protective"), "grid.overlay_signal");
 
         let tmp = std::env::temp_dir().join(format!(
             "entropy_grid_tg_prefs_{}.json",

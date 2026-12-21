@@ -215,6 +215,14 @@ TG_NOTIFICATION_CATALOG: list[dict] = [
                 "sample_tag": "Auto-Unstuck Trim",
                 "default": True,
             },
+            {
+                "key": "grid.overlay_signal",
+                "label": "方案一机动合约信号",
+                "desc": "网格联动机动合约腿（影子/实盘）触发保护对冲、突破跟单、费率底仓或跨引擎冲突拦截时推送",
+                "severity": "trade",
+                "sample_tag": "Overlay Signal",
+                "default": True,
+            },
         ],
     },
     {

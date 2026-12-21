@@ -292,6 +292,252 @@ pub struct GridConfig {
     /// #8 Optional trailing take-profit pullback % when price breaks favorably beyond upper/lower bound
     #[serde(default)]
     pub trailing_tp_pct: Option<f64>,
+    /// Scheme 1 cross-venue dynamic perp overlay configuration (Phase 1: Off / Shadow; Live reserved)
+    #[serde(default)]
+    pub overlay: OverlayConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayMode {
+    Off,
+    Shadow,
+    Live,
+}
+
+impl Default for OverlayMode {
+    fn default() -> Self {
+        OverlayMode::Off
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OverlayPhase {
+    Off,
+    IdleDeadzone,
+    CarryBase,
+    ProtectiveHedge,
+    BreakoutFollow,
+    ConflictBlocked,
+}
+
+impl Default for OverlayPhase {
+    fn default() -> Self {
+        OverlayPhase::Off
+    }
+}
+
+impl OverlayPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OverlayPhase::Off => "OFF",
+            OverlayPhase::IdleDeadzone => "IDLE_DEADZONE",
+            OverlayPhase::CarryBase => "CARRY_BASE",
+            OverlayPhase::ProtectiveHedge => "PROTECTIVE_HEDGE",
+            OverlayPhase::BreakoutFollow => "BREAKOUT_FOLLOW",
+            OverlayPhase::ConflictBlocked => "CONFLICT_BLOCKED",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            OverlayPhase::Off => "未开启",
+            OverlayPhase::IdleDeadzone => "震荡免对冲死区",
+            OverlayPhase::CarryBase => "跨所正费率底仓",
+            OverlayPhase::ProtectiveHedge => "重仓破位保护对冲",
+            OverlayPhase::BreakoutFollow => "利润补贴顺势突破",
+            OverlayPhase::ConflictBlocked => "跨引擎冲突拦截",
+        }
+    }
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+fn default_overlay_deadzone_inv() -> f64 {
+    0.42
+}
+fn default_overlay_max_hedge() -> f64 {
+    0.85
+}
+fn default_overlay_hysteresis() -> f64 {
+    0.18
+}
+fn default_overlay_carry_min_apr() -> f64 {
+    10.0
+}
+fn default_overlay_carry_ratio() -> f64 {
+    0.18
+}
+fn default_overlay_breakout_max_inv() -> f64 {
+    0.15
+}
+fn default_overlay_breakout_min_er() -> f64 {
+    0.22
+}
+fn default_overlay_breakout_base_pct() -> f64 {
+    0.45
+}
+fn default_overlay_breakout_profit_mult() -> f64 {
+    0.60
+}
+fn default_overlay_breakout_cap_pct() -> f64 {
+    0.85
+}
+fn default_overlay_breakout_trail_pct() -> f64 {
+    8.5
+}
+
+/// Scheme 1: Isolated cross-venue dynamic perp overlay with 3 independent toggles:
+/// 1) Heavy-inventory + slow-trend protective opposite perp (Synthetic Put)
+/// 2) Cross-venue positive funding spread carry base
+/// 3) Profit-funded favorable trend breakout follow perp
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlayConfig {
+    #[serde(default)]
+    pub mode: OverlayMode,
+    /// Target isolated venue for the overlay perp leg (e.g. Hyperliquid / Lighter / Arcus)
+    #[serde(default)]
+    pub venue: Option<VenueId>,
+    /// Optional explicit symbol on `venue` (auto-resolved by base asset when None)
+    #[serde(default)]
+    pub symbol: Option<String>,
+    /// Dedicated isolated margin budget for the overlay leg (0 = auto 15% of grid total_margin_usd)
+    #[serde(default)]
+    pub margin_budget_usd: f64,
+    /// Sub-toggle #1: Downside heavy-inventory + trend protective hedge
+    #[serde(default = "default_true_flag")]
+    pub protective_hedge_enabled: bool,
+    /// Inventory utilization below which protective hedge stays 0 (default 0.42 = 42%)
+    #[serde(default = "default_overlay_deadzone_inv")]
+    pub deadzone_inv_ratio: f64,
+    /// Max protective hedge as fraction of currently held grid notional (default 0.85)
+    #[serde(default = "default_overlay_max_hedge")]
+    pub max_hedge_ratio: f64,
+    /// Rebalance hysteresis band as fraction of max grid notional (default 0.18 = 18%)
+    #[serde(default = "default_overlay_hysteresis")]
+    pub hysteresis_pct: f64,
+    /// Sub-toggle #2: Cross-venue positive funding carry base
+    #[serde(default = "default_true_flag")]
+    pub carry_base_enabled: bool,
+    /// Minimum annualized funding spread (% APR) in favor of the opposite perp leg to hold carry base
+    #[serde(default = "default_overlay_carry_min_apr")]
+    pub carry_min_spread_apr: f64,
+    /// Carry base notional as fraction of max grid notional (default 0.18)
+    #[serde(default = "default_overlay_carry_ratio")]
+    pub carry_base_ratio: f64,
+    /// Sub-toggle #3: Profit-funded breakout follow leg
+    #[serde(default = "default_true_flag")]
+    pub breakout_follow_enabled: bool,
+    /// Max inventory ratio allowed to trigger favorable breakout follow (default 0.15 = grid mostly sold out)
+    #[serde(default = "default_overlay_breakout_max_inv")]
+    pub breakout_max_inv_ratio: f64,
+    /// Minimum 7d Kaufman Efficiency Ratio required for trend breakout (default 0.22)
+    #[serde(default = "default_overlay_breakout_min_er")]
+    pub breakout_min_er: f64,
+    /// Base breakout notional as fraction of total combined capital (default 0.45)
+    #[serde(default = "default_overlay_breakout_base_pct")]
+    pub breakout_base_notional_pct: f64,
+    /// Realized grid profit multiplier added to breakout notional (default 0.60)
+    #[serde(default = "default_overlay_breakout_profit_mult")]
+    pub breakout_profit_mult: f64,
+    /// Cap on breakout notional as fraction of total combined capital (default 0.85)
+    #[serde(default = "default_overlay_breakout_cap_pct")]
+    pub breakout_cap_notional_pct: f64,
+    /// Trailing stop pullback % from breakout peak/trough (default 8.5%)
+    #[serde(default = "default_overlay_breakout_trail_pct")]
+    pub breakout_trail_stop_pct: f64,
+}
+
+impl Default for OverlayConfig {
+    fn default() -> Self {
+        Self {
+            mode: OverlayMode::Off,
+            venue: None,
+            symbol: None,
+            margin_budget_usd: 0.0,
+            protective_hedge_enabled: true,
+            deadzone_inv_ratio: default_overlay_deadzone_inv(),
+            max_hedge_ratio: default_overlay_max_hedge(),
+            hysteresis_pct: default_overlay_hysteresis(),
+            carry_base_enabled: true,
+            carry_min_spread_apr: default_overlay_carry_min_apr(),
+            carry_base_ratio: default_overlay_carry_ratio(),
+            breakout_follow_enabled: true,
+            breakout_max_inv_ratio: default_overlay_breakout_max_inv(),
+            breakout_min_er: default_overlay_breakout_min_er(),
+            breakout_base_notional_pct: default_overlay_breakout_base_pct(),
+            breakout_profit_mult: default_overlay_breakout_profit_mult(),
+            breakout_cap_notional_pct: default_overlay_breakout_cap_pct(),
+            breakout_trail_stop_pct: default_overlay_breakout_trail_pct(),
+        }
+    }
+}
+
+impl OverlayConfig {
+    pub fn effective_margin_budget(&self, grid_margin_usd: f64) -> f64 {
+        if self.margin_budget_usd > 0.0 && self.margin_budget_usd.is_finite() {
+            self.margin_budget_usd
+        } else {
+            (grid_margin_usd * 0.15).max(10.0)
+        }
+    }
+}
+
+/// Persisted runtime state for the Scheme 1 overlay leg (shadow simulation & signal tracking).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OverlayRuntimeState {
+    #[serde(default)]
+    pub phase: OverlayPhase,
+    /// Signed base quantity (>0 long, <0 short) held in shadow simulation
+    #[serde(default)]
+    pub shadow_qty: f64,
+    #[serde(default)]
+    pub shadow_avg_entry: f64,
+    #[serde(default)]
+    pub shadow_notional_usd: f64,
+    #[serde(default)]
+    pub shadow_realized_pnl_usd: f64,
+    #[serde(default)]
+    pub shadow_unrealized_pnl_usd: f64,
+    #[serde(default)]
+    pub shadow_funding_usd: f64,
+    #[serde(default)]
+    pub shadow_fees_usd: f64,
+    #[serde(default)]
+    pub shadow_trades: u64,
+    #[serde(default)]
+    pub breakout_peak_px: f64,
+    #[serde(default)]
+    pub target_notional_usd: f64,
+    #[serde(default)]
+    pub inv_ratio: f64,
+    #[serde(default)]
+    pub last_reason: String,
+    #[serde(default)]
+    pub conflict_reason: Option<String>,
+    #[serde(default)]
+    pub overlay_venue_has_creds: bool,
+    #[serde(default)]
+    pub resolved_symbol: Option<String>,
+    #[serde(default)]
+    pub grid_funding_apr_pct: Option<f64>,
+    #[serde(default)]
+    pub overlay_funding_apr_pct: Option<f64>,
+    #[serde(default)]
+    pub funding_spread_apr_pct: Option<f64>,
+    #[serde(default)]
+    pub last_eval_ts: i64,
+    #[serde(default)]
+    pub last_funding_ts: i64,
+}
+
+impl OverlayRuntimeState {
+    pub fn shadow_net_pnl_usd(&self) -> f64 {
+        self.shadow_realized_pnl_usd + self.shadow_unrealized_pnl_usd + self.shadow_funding_usd
+            - self.shadow_fees_usd
+    }
 }
 
 impl Default for GridConfig {
@@ -333,6 +579,7 @@ impl Default for GridConfig {
             inventory_skew_enabled: false,
             inventory_skew_factor: default_inventory_skew_factor(),
             trailing_tp_pct: None,
+            overlay: OverlayConfig::default(),
         }
     }
 }
@@ -357,6 +604,9 @@ pub struct GridRecord {
     /// Cumulative realized loss spent on Auto-Unstuck trims
     #[serde(default)]
     pub unstuck_realized_loss_usd: f64,
+    /// Persisted Scheme 1 dynamic overlay runtime/shadow state
+    #[serde(default)]
+    pub overlay_state: OverlayRuntimeState,
     pub created_ts: i64,
     pub updated_ts: i64,
 }
@@ -558,6 +808,21 @@ pub struct RegimeMetrics {
     /// Worst drawdown across recent 3 bars (%)
     pub recent_3bar_drop_pct: f64,
     pub recent_3bar_pump_pct: f64,
+    /// 2-day fast EMA (48h) for Scheme 1 overlay regime filter
+    #[serde(default)]
+    pub ema_fast_2d: f64,
+    /// 7-day slow EMA (168h) for Scheme 1 overlay regime filter
+    #[serde(default)]
+    pub ema_slow_7d: f64,
+    /// 7-day Kaufman Efficiency Ratio (0..1; >0.22 = directional trend, <0.15 = chop)
+    #[serde(default)]
+    pub efficiency_ratio_7d: f64,
+    /// Strictly causal prior 10-day close high (excludes current bar)
+    #[serde(default)]
+    pub donchian_high_10d: f64,
+    /// Strictly causal prior 10-day close low (excludes current bar)
+    #[serde(default)]
+    pub donchian_low_10d: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -628,6 +893,39 @@ pub struct BacktestRequest {
     pub days: u32,
     #[serde(default = "default_backtest_interval")]
     pub interval: String,
+    /// When true, always compute Scheme 1 overlay comparison even if `config.overlay.mode == Off`
+    #[serde(default)]
+    pub compare_overlay: bool,
+    /// Optional explicit annualized funding APR (%) on the overlay venue (auto-fetched when None)
+    #[serde(default)]
+    pub overlay_funding_apr_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlayBacktestComparison {
+    pub overlay_margin_usd: f64,
+    pub combined_initial_capital_usd: f64,
+    pub combined_final_equity_usd: f64,
+    pub combined_net_pnl_usd: f64,
+    pub combined_roi_pct: f64,
+    pub combined_annualized_apr_pct: f64,
+    pub combined_max_drawdown_usd: f64,
+    pub combined_max_drawdown_pct: f64,
+    pub combined_calmar_ratio: f64,
+    pub overlay_net_pnl_usd: f64,
+    pub overlay_realized_pnl_usd: f64,
+    pub overlay_unrealized_pnl_usd: f64,
+    pub overlay_funding_usd: f64,
+    pub overlay_fees_usd: f64,
+    pub overlay_trades: u64,
+    pub protective_bars_pct: f64,
+    pub breakout_bars_pct: f64,
+    pub carry_bars_pct: f64,
+    pub grid_funding_apr_used: f64,
+    pub overlay_funding_apr_used: f64,
+    pub funding_spread_apr_used: f64,
+    /// Downsampled [ts_ms, combined_equity_usd] aligned with pure grid `equity_curve`
+    pub combined_equity_curve: Vec<(i64, f64)>,
 }
 
 fn default_backtest_days() -> u32 {
@@ -666,4 +964,7 @@ pub struct BacktestResult {
     pub trend_paused_pct: f64,
     /// Downsampled [ts_ms, equity_usd] points for SVG chart rendering
     pub equity_curve: Vec<(i64, f64)>,
+    /// Optional Scheme 1 dual-curve comparison (pure grid vs grid + Scheme 1 overlay)
+    #[serde(default)]
+    pub overlay: Option<OverlayBacktestComparison>,
 }

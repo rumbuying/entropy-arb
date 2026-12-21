@@ -571,6 +571,8 @@
     <div id="wb-reason" class="muted" style="font-size:12px;margin:-4px 0 12px;font-family:var(--mono)"></div>
 
     <div class="carry-kpis" id="wb-kpis"></div>
+    <div id="wb-overlay-box" class="preview-box" style="display:none;margin:10px 0 12px"></div>
+    <div id="wb-backtest-box" class="preview-box" style="display:none;margin:10px 0 12px"></div>
 
     <div class="wb-grid">
       <div>
@@ -796,6 +798,49 @@
         <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="f-unstuck"> 开启利润反哺解套 (Auto-Unstuck)</label>
       </div>
     </div>
+    <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
+      <div style="font-size:12px;font-weight:600;color:var(--text);margin-bottom:8px">方案一 · 独立分仓机动合约（一期影子监控 + Telegram 推送，不发实盘单）</div>
+      <div class="form-grid">
+        <div class="field">
+          <label>机动合约模式</label>
+          <select id="f-ov-mode">
+            <option value="off">关闭 (Off)</option>
+            <option value="shadow">影子模式 + TG 推送 (Shadow，安全零下单)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>独立合约交易所（必须与主网格不同）</label>
+          <select id="f-ov-venue">
+            <option value="hyperliquid">Hyperliquid</option>
+            <option value="lighter">Lighter (0bp)</option>
+            <option value="arcus">Arcus</option>
+            <option value="bulk">Bulk (0bp Maker)</option>
+            <option value="ondo">Ondo</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>合约独立保证金预算 (USD，留空自动按 15%)</label>
+          <input id="f-ov-margin" type="number" step="any" placeholder="留空自动 15%">
+        </div>
+        <div class="field">
+          <label>保护空单触发库存死区 (%)</label>
+          <input id="f-ov-deadzone" type="number" step="any" value="42">
+        </div>
+        <div class="field">
+          <label>吃息底仓最小跨所资金费差 (% APR)</label>
+          <input id="f-ov-carry-apr" type="number" step="any" value="10">
+        </div>
+        <div class="field">
+          <label>顺势突破移动止盈回撤 (%)</label>
+          <input id="f-ov-trail" type="number" step="any" value="8.5">
+        </div>
+      </div>
+      <div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:10px;font-size:12.5px">
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="f-ov-protect" checked> ① 重仓破位保护对冲</label>
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="f-ov-carry" checked> ② 跨所正资金费底仓吃息</label>
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="f-ov-breakout" checked> ③ 上破清仓用利润顺势跟单</label>
+      </div>
+    </div>
     <label style="display:flex;align-items:center;gap:8px;margin-top:12px;font-size:12.5px;cursor:pointer;color:var(--text)">
       <input type="checkbox" id="f-adopt" style="width:15px;height:15px">
       无缝接管交易所已有同币种持仓（不重复建仓，自动补齐止盈卖单）
@@ -805,7 +850,8 @@
     <div class="modal-ft">
       <button class="btn" type="button" onclick="runSmartRecommend()">ATR 智能推荐</button>
       <button class="btn" type="button" onclick="runPreview()">预览测算</button>
-      <button class="btn" type="button" onclick="runBacktest()">近 14 天回测</button>
+      <button class="btn" type="button" onclick="runBacktest(14)">14 天方案一对比回测</button>
+      <button class="btn" type="button" onclick="runBacktest(30)">30 天对比回测</button>
       <button class="btn primary" type="button" onclick="submitCreate()">确认创建并启动</button>
     </div>
   </div>
@@ -851,6 +897,49 @@
       <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="a-inv-skew"> 库存倾斜控仓</label>
       <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="a-unstuck"> 利润反哺解套</label>
     </div>
+    <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border)">
+      <div style="font-size:12px;font-weight:600;color:var(--text);margin-bottom:8px">方案一 · 机动合约腿（一期影子模式 + TG 推送，零实盘下单）</div>
+      <div class="form-grid">
+        <div class="field">
+          <label>机动合约模式</label>
+          <select id="a-ov-mode">
+            <option value="off">关闭 (Off)</option>
+            <option value="shadow">影子模式 + TG 推送 (Shadow)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>独立合约交易所</label>
+          <select id="a-ov-venue">
+            <option value="hyperliquid">Hyperliquid</option>
+            <option value="lighter">Lighter (0bp)</option>
+            <option value="arcus">Arcus</option>
+            <option value="bulk">Bulk (0bp Maker)</option>
+            <option value="ondo">Ondo</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>独立保证金预算 (USD，留空自动 15%)</label>
+          <input id="a-ov-margin" type="number" step="any" placeholder="留空自动 15%">
+        </div>
+        <div class="field">
+          <label>保护触发库存死区 (%)</label>
+          <input id="a-ov-deadzone" type="number" step="any" value="42">
+        </div>
+        <div class="field">
+          <label>吃息最小跨所费率差 (% APR)</label>
+          <input id="a-ov-carry-apr" type="number" step="any" value="10">
+        </div>
+        <div class="field">
+          <label>突破移动止盈回撤 (%)</label>
+          <input id="a-ov-trail" type="number" step="any" value="8.5">
+        </div>
+      </div>
+      <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:8px;font-size:12px">
+        <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="a-ov-protect" checked> ① 破位保护对冲</label>
+        <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="a-ov-carry" checked> ② 跨所费率底仓</label>
+        <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="a-ov-breakout" checked> ③ 上破利润跟单</label>
+      </div>
+    </div>
     <div class="modal-ft">
       <button class="btn" type="button" onclick="closeAdjustModal()">取消</button>
       <button class="btn primary" type="button" onclick="submitAdjust()">保存并立即重算对齐</button>
@@ -875,6 +964,16 @@ const state = {
   statusFilter: "ACTIVE",
   eqFilter: "all",
   adjustId: null,
+  wbBacktestGridId: null,
+};
+
+const OV_PHASE_LABEL = {
+  OFF: "未开启",
+  IDLE_DEADZONE: "死区静默",
+  CARRY_BASE: "吃息底仓",
+  PROTECTIVE_HEDGE: "保护对冲",
+  BREAKOUT_FOLLOW: "顺势突破",
+  CONFLICT_BLOCKED: "冲突拦截",
 };
 
 const pad = (n) => String(n).padStart(2, "0");
@@ -1325,6 +1424,11 @@ function renderGrids() {
     const posCls = g.position ? clsSign(g.position.qty) : "neu";
     const mark = g.bbo?.mark || g.bbo?.bid || 0;
     const trail = g.record.trailing_shifts_done ? ` <span class="badge purple">移${g.record.trailing_shifts_done}</span>` : "";
+    const ovMode = c.overlay?.mode || "off";
+    const ovSt = g.record.overlay_state || {};
+    const ovBadge = ovMode === "shadow"
+      ? ` <span class="badge ${ovSt.phase === "CONFLICT_BLOCKED" ? "bad" : (ovSt.phase === "PROTECTIVE_HEDGE" ? "warn" : (ovSt.phase === "BREAKOUT_FOLLOW" ? "ok" : "purple"))}">影子:${OV_PHASE_LABEL[ovSt.phase] || "待评估"}</span>`
+      : "";
     const dirCls = c.direction === "long" ? "ok" : (c.direction === "short" ? "bad" : "info");
     return `<tr class="${sel}" onclick="selectGrid('${esc(c.id)}')" style="cursor:pointer">
       <td>
@@ -1336,7 +1440,7 @@ function renderGrids() {
       </td>
       <td>
         <span class="badge ${dirCls}">${DIR_LABEL[c.direction] || c.direction} · ${c.leverage}x</span>
-        <span class="muted" style="font-size:11px;margin-left:4px">${c.grid_count}格</span>${trail}
+        <span class="muted" style="font-size:11px;margin-left:4px">${c.grid_count}格</span>${trail}${ovBadge}
         <div class="muted" style="font-size:11px;font-family:var(--sans);margin-top:2px">${STOP_LABEL[c.stop_mode] || c.stop_mode} · ${OOR_LABEL[c.out_of_range] || c.out_of_range}</div>
       </td>
       <td>${renderInlineRangeGauge(g)}</td>
@@ -1490,6 +1594,7 @@ async function renderWorkbench() {
     : `区间 [${fmtPx(c.lower_price)}, ${fmtPx(c.upper_price)}] · 每格 ${fmt(g.record.effective_qty_per_grid, 6)} · 预算 $${fmt(c.total_margin_usd)} · 最近对账: ${fmtCst(g.last_reconcile_ts)}`;
 
   $("wb-actions").innerHTML = `
+    <button class="btn sm" onclick="runGridOverlayBacktest('${esc(c.id)}', 30)">方案一 30天回测</button>
     ${g.record.status !== "STOPPED" ? `<button class="btn sm" onclick="openAdjustModal('${esc(c.id)}')">在线调参</button>` : ""}
     ${g.record.status === "PAUSED" ? `<button class="btn sm primary" onclick="gridAct('${esc(c.id)}','resume')">恢复运行</button>` : ""}
     ${g.record.status !== "PAUSED" && g.record.status !== "STOPPED" ? `<button class="btn sm" onclick="gridAct('${esc(c.id)}','pause')">暂停挂单</button>` : ""}
@@ -1497,6 +1602,50 @@ async function renderWorkbench() {
     ${g.record.status !== "STOPPED" ? `<button class="btn sm danger" onclick="stopGridPrompt('${esc(c.id)}', false)">停止(保留仓位)</button>` : ""}
     ${g.record.status !== "STOPPED" ? `<button class="btn sm danger" onclick="stopGridPrompt('${esc(c.id)}', true)">停止并平仓</button>` : ""}
   `;
+
+  // Render Scheme 1 Shadow Overlay live status card if enabled
+  const ovBox = $("wb-overlay-box");
+  if (c.overlay && c.overlay.mode && c.overlay.mode !== "off") {
+    const ov = g.record.overlay_state || {};
+    const ovNet = g.overlay_shadow_net_pnl_usd || 0;
+    const ovVenueLbl = VENUE_LABEL[c.overlay.venue] || c.overlay.venue || "--";
+    const phaseCls = ov.phase === "CONFLICT_BLOCKED" ? "bad" : (ov.phase === "PROTECTIVE_HEDGE" ? "warn" : (ov.phase === "BREAKOUT_FOLLOW" ? "ok" : "purple"));
+    const flags = [
+      c.overlay.protective_hedge_enabled ? "①保护对冲ON" : "①保护OFF",
+      c.overlay.carry_base_enabled ? "②吃息底仓ON" : "②吃息OFF",
+      c.overlay.breakout_follow_enabled ? "③突破跟单ON" : "③突破OFF",
+    ].join(" · ");
+    const credBadge = ov.overlay_venue_has_creds
+      ? '<span class="badge ok">独立账号已连接</span>'
+      : '<span class="badge warn">仅影子观察（未配实盘密钥）</span>';
+    const spreadTxt = ov.funding_spread_apr_pct != null
+      ? `${ov.funding_spread_apr_pct >= 0 ? "+" : ""}${ov.funding_spread_apr_pct.toFixed(1)}% APR`
+      : "--";
+    ovBox.style.display = "block";
+    ovBox.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">
+        <span><b>方案一 · 独立机动合约影子面板</b> <span class="badge ${phaseCls}">${OV_PHASE_LABEL[ov.phase] || ov.phase || "待评估"}</span> ${credBadge}</span>
+        <span class="muted" style="font-size:11.5px">目标腿: <b>${esc(ovVenueLbl)} ${esc(ov.resolved_symbol || c.symbol)}</b> · ${flags}</span>
+      </div>
+      <div style="margin-top:6px">
+        网格库存率: <b>${((ov.inv_ratio || 0) * 100).toFixed(1)}%</b> ·
+        跨所资金费差: <b>${spreadTxt}</b> ·
+        影子持仓: <b class="${clsSign(ov.shadow_notional_usd || 0)}">${fmtUsd(ov.shadow_notional_usd || 0, true)}</b>
+        ${ov.shadow_avg_entry > 0 ? `<span class="muted">(均价 ${fmtPx(ov.shadow_avg_entry)})</span>` : ""} ·
+        目标仓位: <b>${fmtUsd(ov.target_notional_usd || 0, true)}</b> ·
+        影子净盈亏: <b class="${clsSign(ovNet)}">${fmtUsd(ovNet, true)}</b>
+        <span class="muted">(已实现 ${fmtUsd(ov.shadow_realized_pnl_usd || 0, true)} · 浮盈 ${fmtUsd(ov.shadow_unrealized_pnl_usd || 0, true)} · 资金费 ${fmtUsd(ov.shadow_funding_usd || 0, true)} · 调仓 ${ov.shadow_trades || 0} 次)</span>
+      </div>
+      <div style="margin-top:4px;font-size:12px" class="${ov.conflict_reason ? "neg" : "muted"}">
+        ${ov.conflict_reason ? `🚫 冲突拦截: ${esc(ov.conflict_reason)}` : `最新信号说明: ${esc(ov.last_reason || "等待下轮对账评估…")}`}
+      </div>
+    `;
+  } else {
+    ovBox.style.display = "none";
+  }
+  if (state.wbBacktestGridId !== c.id) {
+    $("wb-backtest-box").style.display = "none";
+  }
 
   const mark = g.bbo?.mark || g.bbo?.bid || 0;
   const pos = g.position;
@@ -1767,6 +1916,18 @@ function collectFormConfig() {
     flash_drop_pause_pct: Number($("f-flash-pct").value) || 3.0,
     inventory_skew_enabled: $("f-inv-skew").checked,
     trailing_tp_pct: num("f-trailing-tp"),
+    overlay: {
+      mode: $("f-ov-mode").value,
+      venue: $("f-ov-mode").value === "off" ? null : $("f-ov-venue").value,
+      symbol: null,
+      margin_budget_usd: num("f-ov-margin") || 0,
+      protective_hedge_enabled: $("f-ov-protect").checked,
+      deadzone_inv_ratio: (Number($("f-ov-deadzone").value) || 42) / 100,
+      carry_base_enabled: $("f-ov-carry").checked,
+      carry_min_spread_apr: Number($("f-ov-carry-apr").value) || 10,
+      breakout_follow_enabled: $("f-ov-breakout").checked,
+      breakout_trail_stop_pct: Number($("f-ov-trail").value) || 8.5,
+    },
   };
 }
 
@@ -1793,47 +1954,101 @@ async function runSmartRecommend() {
   }
 }
 
-async function runBacktest() {
+function renderDualBacktestHtml(bt, days) {
+  const curve = bt.equity_curve || [];
+  const ov = bt.overlay;
+  const combCurve = ov?.combined_equity_curve || [];
+  let svg = "";
+  if (curve.length >= 2) {
+    const W = 640, H = 136, P = { l: 54, r: 12, t: 12, b: 20 };
+    const gridRoi = curve.map((p) => [p[0], bt.initial_margin_usd > 0 ? ((p[1] - bt.initial_margin_usd) / bt.initial_margin_usd) * 100 : 0]);
+    const combRoi = (ov && combCurve.length === curve.length && ov.combined_initial_capital_usd > 0)
+      ? combCurve.map((p) => [p[0], ((p[1] - ov.combined_initial_capital_usd) / ov.combined_initial_capital_usd) * 100])
+      : [];
+    const allVals = [...gridRoi.map((p) => p[1]), ...combRoi.map((p) => p[1]), 0];
+    let lo = Math.min(...allVals);
+    let hi = Math.max(...allVals);
+    if (hi - lo < 0.6) { lo -= 0.3; hi += 0.3; }
+    const x0 = gridRoi[0][0], x1 = Math.max(gridRoi[gridRoi.length - 1][0], x0 + 1);
+    const sx = (t) => P.l + ((t - x0) / (x1 - x0)) * (W - P.l - P.r);
+    const sy = (v) => P.t + ((hi - v) / (hi - lo)) * (H - P.t - P.b);
+    const ptsGrid = gridRoi.map((p) => `${sx(p[0]).toFixed(1)},${sy(p[1]).toFixed(1)}`).join(" ");
+    const ptsComb = combRoi.map((p) => `${sx(p[0]).toFixed(1)},${sy(p[1]).toFixed(1)}`).join(" ");
+    const zeroY = sy(0).toFixed(1);
+    svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:136px;margin-top:8px;display:block">
+      <line x1="${P.l}" y1="${zeroY}" x2="${W - P.r}" y2="${zeroY}" stroke="var(--border-strong)" stroke-dasharray="3 3" stroke-width="1"/>
+      <text x="${P.l - 6}" y="${P.t + 8}" text-anchor="end" fill="var(--muted)" font-size="9.5" font-family="var(--mono)">${hi >= 0 ? "+" : ""}${hi.toFixed(1)}%</text>
+      <text x="${P.l - 6}" y="${H - P.b}" text-anchor="end" fill="var(--muted)" font-size="9.5" font-family="var(--mono)">${lo >= 0 ? "+" : ""}${lo.toFixed(1)}%</text>
+      <polyline points="${ptsGrid}" fill="none" stroke="#64748b" stroke-dasharray="4 3" stroke-width="1.6" stroke-linejoin="round"/>
+      ${ptsComb ? `<polyline points="${ptsComb}" fill="none" stroke="${ov.combined_net_pnl_usd >= 0 ? "var(--green)" : "var(--blue)"}" stroke-width="2.1" stroke-linejoin="round"/>` : ""}
+    </svg>
+    <div class="muted" style="font-size:11px;display:flex;gap:14px;margin-top:2px">
+      <span><span style="color:#64748b">---</span> 纯网格收益率 (${bt.roi_pct >= 0 ? "+" : ""}${bt.roi_pct.toFixed(2)}%)</span>
+      ${ov ? `<span><span style="color:${ov.combined_net_pnl_usd >= 0 ? "var(--green)" : "var(--blue)"}">━━</span> 网格 + 方案一组合收益率 (${ov.combined_roi_pct >= 0 ? "+" : ""}${ov.combined_roi_pct.toFixed(2)}%)</span>` : ""}
+    </div>`;
+  }
+  const ovBlock = ov ? `
+    <div style="margin-top:6px;padding-top:6px;border-top:1px dashed var(--border)">
+      <b>方案一组合对比</b>（独立合约预算 $${ov.overlay_margin_usd.toFixed(1)} · 总资金 $${ov.combined_initial_capital_usd.toFixed(1)} · 资金费差 ${ov.funding_spread_apr_used >= 0 ? "+" : ""}${ov.funding_spread_apr_used.toFixed(1)}% APR）：
+      组合净盈亏 <b class="${clsSign(ov.combined_net_pnl_usd)}">${fmtUsd(ov.combined_net_pnl_usd, true)} (${ov.combined_roi_pct >= 0 ? "+" : ""}${ov.combined_roi_pct.toFixed(2)}%)</b> ·
+      组合最大回撤 <b class="${ov.combined_max_drawdown_pct <= bt.max_drawdown_pct ? "pos" : "neg"}">-${ov.combined_max_drawdown_pct.toFixed(2)}%</b>
+      <span class="muted">(纯网格 -${bt.max_drawdown_pct.toFixed(2)}%)</span> ·
+      Calmar <b>${ov.combined_calmar_ratio.toFixed(2)}</b>
+      <div class="muted" style="font-size:11.5px;margin-top:2px">
+        机动合约腿净贡献: <b class="${clsSign(ov.overlay_net_pnl_usd)}">${fmtUsd(ov.overlay_net_pnl_usd, true)}</b>
+        (已实现 ${fmtUsd(ov.overlay_realized_pnl_usd, true)} · 浮盈 ${fmtUsd(ov.overlay_unrealized_pnl_usd, true)} · 资金费 ${fmtUsd(ov.overlay_funding_usd, true)} · 费用 -$${ov.overlay_fees_usd.toFixed(3)} · 调仓 ${ov.overlay_trades} 次) ·
+        状态占比: 保护对冲 ${ov.protective_bars_pct.toFixed(0)}% / 顺势突破 ${ov.breakout_bars_pct.toFixed(0)}% / 吃息底仓 ${ov.carry_bars_pct.toFixed(0)}%
+      </div>
+    </div>` : "";
+  return `
+    <div><b>近 ${days} 天历史双曲线回测（${bt.candles_used} 根 1h K线 · ${fmtPx(bt.start_price)} → ${fmtPx(bt.end_price)}）</b>${bt.stopped_out ? ' <span class="badge bad">触发止损</span>' : ""}</div>
+    <div>纯网格净盈亏: <b class="${clsSign(bt.net_pnl_usd)}">${fmtUsd(bt.net_pnl_usd, true)} (${bt.roi_pct >= 0 ? "+" : ""}${bt.roi_pct.toFixed(2)}%)</b> · 年化 APR: <b class="${clsSign(bt.annualized_apr_pct)}">${bt.annualized_apr_pct.toFixed(1)}%</b> · 最大回撤: <span class="neg">-${bt.max_drawdown_pct.toFixed(2)}% ($${bt.max_drawdown_usd.toFixed(2)})</span></div>
+    <div class="muted" style="font-size:11.5px">已实现网格利: ${fmtUsd(bt.realized_grid_pnl_usd, true)} · 资金费: ${fmtUsd(bt.total_funding_usd, true)} · 配对/成交: ${bt.completed_cycles} 次 / ${bt.total_fills} 笔 · 破区间占比: ${bt.out_of_range_pct.toFixed(1)}% · 防飞刀暂停: ${bt.trend_paused_pct.toFixed(1)}%</div>
+    ${ovBlock}
+    ${svg}
+  `;
+}
+
+async function runBacktest(days = 14) {
   const box = $("backtest-box");
   box.style.display = "block";
-  box.innerHTML = '<span class="muted">正在用实盘同款 Rust 引擎回测近 14 天历史 K 线与资金费…</span>';
+  box.innerHTML = `<span class="muted">正在用实盘同款 Rust 引擎回测近 ${days} 天（纯网格 vs 方案一双曲线对比）…</span>`;
   try {
     const bt = await api("backtest", {
       method: "POST",
-      body: JSON.stringify({ config: collectFormConfig(), days: 14, interval: "1h" }),
+      body: JSON.stringify({ config: collectFormConfig(), days, interval: "1h", compare_overlay: true }),
     });
     if (!bt.valid) {
       box.innerHTML = `<div class="neg">回测校验未通过: ${esc(bt.error || "invalid")}</div>`;
       return;
     }
-    const curve = bt.equity_curve || [];
-    let svg = "";
-    if (curve.length >= 2) {
-      const W = 620, H = 120, P = { l: 52, r: 10, t: 10, b: 18 };
-      const vals = curve.map((p) => p[1]);
-      let lo = Math.min(...vals, bt.initial_margin_usd);
-      let hi = Math.max(...vals, bt.initial_margin_usd);
-      if (hi - lo < 0.2) { lo -= 0.1; hi += 0.1; }
-      const x0 = curve[0][0], x1 = Math.max(curve[curve.length - 1][0], x0 + 1);
-      const sx = (t) => P.l + ((t - x0) / (x1 - x0)) * (W - P.l - P.r);
-      const sy = (v) => P.t + ((hi - v) / (hi - lo)) * (H - P.t - P.b);
-      const pts = curve.map((p) => `${sx(p[0]).toFixed(1)},${sy(p[1]).toFixed(1)}`).join(" ");
-      const col = bt.net_pnl_usd >= 0 ? "var(--green)" : "var(--red)";
-      const baseY = sy(bt.initial_margin_usd).toFixed(1);
-      svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:120px;margin-top:8px;display:block">
-        <line x1="${P.l}" y1="${baseY}" x2="${W - P.r}" y2="${baseY}" stroke="var(--border-strong)" stroke-dasharray="3 3" stroke-width="1"/>
-        <text x="${P.l - 6}" y="${P.t + 8}" text-anchor="end" fill="var(--muted)" font-size="9.5" font-family="var(--mono)">$${hi.toFixed(1)}</text>
-        <text x="${P.l - 6}" y="${H - P.b}" text-anchor="end" fill="var(--muted)" font-size="9.5" font-family="var(--mono)">$${lo.toFixed(1)}</text>
-        <polyline points="${pts}" fill="none" stroke="${col}" stroke-width="1.8" stroke-linejoin="round"/>
-      </svg>`;
+    box.innerHTML = renderDualBacktestHtml(bt, days);
+  } catch (e) {
+    box.innerHTML = `<div class="neg">回测失败: ${esc(e.message)}</div>`;
+  }
+}
+
+async function runGridOverlayBacktest(id, days = 30) {
+  const g = state.grids.find((x) => x.record.config.id === id);
+  if (!g) return;
+  const box = $("wb-backtest-box");
+  state.wbBacktestGridId = id;
+  box.style.display = "block";
+  box.innerHTML = `<span class="muted">正在为 ${esc(g.record.config.symbol)} 跑近 ${days} 天「纯网格 vs 方案一」双曲线对比回测…</span>`;
+  try {
+    const cfg = JSON.parse(JSON.stringify(g.record.config));
+    if (!cfg.overlay || cfg.overlay.mode === "off") {
+      cfg.overlay = { ...(cfg.overlay || {}), mode: "shadow", venue: cfg.venue === "hyperliquid" ? "bulk" : "hyperliquid" };
     }
-    box.innerHTML = `
-      <div><b>近 14 天历史回测（${bt.candles_used} 根 1h K线 · ${fmtPx(bt.start_price)} → ${fmtPx(bt.end_price)}）</b>${bt.stopped_out ? ' <span class="badge bad">触发止损</span>' : ""}</div>
-      <div>净盈亏: <b class="${clsSign(bt.net_pnl_usd)}">${fmtUsd(bt.net_pnl_usd, true)} (${bt.roi_pct >= 0 ? "+" : ""}${bt.roi_pct.toFixed(2)}%)</b> · 年化 APR: <b class="${clsSign(bt.annualized_apr_pct)}">${bt.annualized_apr_pct.toFixed(1)}%</b> · Calmar: <b>${bt.calmar_ratio.toFixed(2)}</b></div>
-      <div>已实现网格利: <span class="${clsSign(bt.realized_grid_pnl_usd)}">${fmtUsd(bt.realized_grid_pnl_usd, true)}</span> · 资金费: <span class="${clsSign(bt.total_funding_usd)}">${fmtUsd(bt.total_funding_usd, true)}</span> · 费用: -$${bt.total_fees_usd.toFixed(3)} · 最大回撤: <span class="neg">-${bt.max_drawdown_pct.toFixed(2)}% ($${bt.max_drawdown_usd.toFixed(2)})</span></div>
-      <div>配对/成交: <b>${bt.completed_cycles} 次 / ${bt.total_fills} 笔</b> · 移网: ${bt.trailing_shifts} 步 · 破区间占比: ${bt.out_of_range_pct.toFixed(1)}% · 防飞刀暂停: ${bt.trend_paused_pct.toFixed(1)}%</div>
-      ${svg}
-    `;
+    const bt = await api("backtest", {
+      method: "POST",
+      body: JSON.stringify({ config: cfg, days, interval: "1h", compare_overlay: true }),
+    });
+    if (!bt.valid) {
+      box.innerHTML = `<div class="neg">回测未通过: ${esc(bt.error || "invalid")}</div>`;
+      return;
+    }
+    box.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px"><span class="badge info">实盘参数快速对比</span><button class="btn sm" type="button" onclick="$('wb-backtest-box').style.display='none';state.wbBacktestGridId=null;">收起</button></div>` + renderDualBacktestHtml(bt, days);
   } catch (e) {
     box.innerHTML = `<div class="neg">回测失败: ${esc(e.message)}</div>`;
   }
@@ -1888,6 +2103,16 @@ function openAdjustModal(id) {
   $("a-trend-pause").checked = !!c.trend_pause_enabled;
   $("a-inv-skew").checked = !!c.inventory_skew_enabled;
   $("a-unstuck").checked = !!c.unstuck_enabled;
+  const ov = c.overlay || {};
+  $("a-ov-mode").value = ov.mode === "shadow" ? "shadow" : "off";
+  $("a-ov-venue").value = ov.venue || (c.venue === "hyperliquid" ? "bulk" : "hyperliquid");
+  $("a-ov-margin").value = ov.margin_budget_usd > 0 ? ov.margin_budget_usd : "";
+  $("a-ov-deadzone").value = ov.deadzone_inv_ratio != null ? Math.round(ov.deadzone_inv_ratio * 100) : 42;
+  $("a-ov-carry-apr").value = ov.carry_min_spread_apr != null ? ov.carry_min_spread_apr : 10;
+  $("a-ov-trail").value = ov.breakout_trail_stop_pct != null ? ov.breakout_trail_stop_pct : 8.5;
+  $("a-ov-protect").checked = ov.protective_hedge_enabled !== false;
+  $("a-ov-carry").checked = ov.carry_base_enabled !== false;
+  $("a-ov-breakout").checked = ov.breakout_follow_enabled !== false;
   $("adjust-modal").classList.add("open");
 }
 function closeAdjustModal() { $("adjust-modal").classList.remove("open"); }
@@ -1895,6 +2120,7 @@ function closeAdjustModal() { $("adjust-modal").classList.remove("open"); }
 async function submitAdjust() {
   if (!state.adjustId) return;
   const optNum = (id) => { const v = $(id).value.trim(); return v === "" ? null : Number(v); };
+  const ovMode = $("a-ov-mode").value;
   const payload = {
     lower_price: Number($("a-lower").value),
     upper_price: Number($("a-upper").value),
@@ -1909,6 +2135,18 @@ async function submitAdjust() {
     trend_pause_enabled: $("a-trend-pause").checked,
     inventory_skew_enabled: $("a-inv-skew").checked,
     unstuck_enabled: $("a-unstuck").checked,
+    overlay: {
+      mode: ovMode,
+      venue: ovMode === "off" ? null : $("a-ov-venue").value,
+      symbol: null,
+      margin_budget_usd: optNum("a-ov-margin") || 0,
+      protective_hedge_enabled: $("a-ov-protect").checked,
+      deadzone_inv_ratio: (Number($("a-ov-deadzone").value) || 42) / 100,
+      carry_base_enabled: $("a-ov-carry").checked,
+      carry_min_spread_apr: Number($("a-ov-carry-apr").value) || 10,
+      breakout_follow_enabled: $("a-ov-breakout").checked,
+      breakout_trail_stop_pct: Number($("a-ov-trail").value) || 8.5,
+    },
   };
   try {
     await api(`grids/${state.adjustId}/adjust`, { method: "POST", body: JSON.stringify(payload) });

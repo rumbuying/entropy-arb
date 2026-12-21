@@ -1,5 +1,6 @@
 pub mod backtest;
 pub mod indicators;
+pub mod overlay;
 pub mod planner;
 pub mod portfolio;
 pub mod precision;
@@ -9,6 +10,7 @@ pub mod types;
 
 pub use backtest::*;
 pub use indicators::*;
+pub use overlay::*;
 pub use planner::*;
 pub use portfolio::*;
 pub use precision::*;

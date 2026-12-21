@@ -366,8 +366,9 @@ class TestTelegramPrefs(unittest.TestCase):
                 p0 = srv.load_telegram_prefs()
                 self.assertTrue(p0["enabled"])
                 self.assertEqual(p0["daily_digest_time"], "08:05")
-                self.assertEqual(len(p0["rules"]), 20)
+                self.assertEqual(len(p0["rules"]), 21)
                 self.assertTrue(srv.is_telegram_rule_enabled("arb.carry_open"))
+                self.assertTrue(srv.is_telegram_rule_enabled("grid.overlay_signal"))
 
                 # Disable a specific rule & change time
                 p1 = srv.save_telegram_prefs({

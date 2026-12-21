@@ -1,4 +1,5 @@
 use crate::indicators::{check_trend_pause, compute_regime_metrics};
+use crate::overlay::{evaluate_overlay_step, OverlayEvalInput};
 use crate::planner::{
     apply_fill_fifo, build_ladder, compute_desired_orders_at_pivot, nearest_level_index,
     preview_grid, resolve_sticky_pivot,
@@ -6,18 +7,40 @@ use crate::planner::{
 use crate::trailing::evaluate_trailing_shift;
 use crate::types::{
     BacktestResult, Candle, ExchangeOrder, GridConfig, GridDirection, InstrumentSpec, LotEntry,
-    MarketBbo, OutOfRangeMode, Side, StopMode,
+    MarketBbo, OutOfRangeMode, OverlayBacktestComparison, OverlayMode, OverlayPhase,
+    OverlayRuntimeState, Side, StopMode,
 };
 
 /// Pure-Rust event-driven historical perp grid backtester.
 /// Uses the EXACT same `build_ladder`, `resolve_sticky_pivot`, `compute_desired_orders_at_pivot`,
-/// `apply_fill_fifo`, `evaluate_trailing_shift`, inventory skew, and trend/funding guards as live trading!
+/// `apply_fill_fifo`, `evaluate_trailing_shift`, inventory skew, trend/funding guards, and Scheme 1 overlay as live trading!
 pub fn run_historical_backtest(
     cfg: &GridConfig,
     spec: &InstrumentSpec,
     candles: &[Candle],
     hourly_funding_rate: f64,
     bars_per_day: f64,
+) -> BacktestResult {
+    run_historical_backtest_with_overlay(
+        cfg,
+        spec,
+        candles,
+        hourly_funding_rate,
+        bars_per_day,
+        cfg.overlay.mode != OverlayMode::Off,
+        None,
+    )
+}
+
+/// Dual-curve historical backtester comparing Pure Grid vs Grid + Scheme 1 Dynamic Perp Overlay.
+pub fn run_historical_backtest_with_overlay(
+    cfg: &GridConfig,
+    spec: &InstrumentSpec,
+    candles: &[Candle],
+    hourly_funding_rate: f64,
+    bars_per_day: f64,
+    compare_overlay: bool,
+    overlay_funding_apr_override: Option<f64>,
 ) -> BacktestResult {
     let err_res = |msg: String| BacktestResult {
         valid: false,
@@ -46,6 +69,7 @@ pub fn run_historical_backtest(
         out_of_range_pct: 0.0,
         trend_paused_pct: 0.0,
         equity_curve: Vec::new(),
+        overlay: None,
     };
 
     if candles.len() < 10 {
@@ -87,6 +111,33 @@ pub fn run_historical_backtest(
     let mut max_dd_pct = 0.0;
     let mut curve: Vec<(i64, f64)> = Vec::with_capacity(candles.len());
     let hours_per_bar = (24.0 / bars_per_day.max(1.0)).max(0.01);
+
+    // Optional Scheme 1 dual-curve overlay simulation (evaluated side-by-side on exact same candles!)
+    let run_overlay = compare_overlay || cfg.overlay.mode != OverlayMode::Off;
+    let mut overlay_cfg = cfg.clone();
+    if run_overlay && overlay_cfg.overlay.mode == OverlayMode::Off {
+        overlay_cfg.overlay.mode = OverlayMode::Shadow;
+    }
+    let overlay_margin_usd = overlay_cfg
+        .overlay
+        .effective_margin_budget(cfg.total_margin_usd);
+    let combined_initial_capital = cfg.total_margin_usd + overlay_margin_usd;
+    let grid_funding_apr = hourly_funding_rate * 24.0 * 365.0 * 100.0;
+    let overlay_funding_apr = overlay_funding_apr_override.unwrap_or(grid_funding_apr);
+    let mut ov_state = OverlayRuntimeState::default();
+    let mut combined_peak = combined_initial_capital;
+    let mut combined_max_dd_usd = 0.0;
+    let mut combined_max_dd_pct = 0.0;
+    let mut combined_curve: Vec<(i64, f64)> = if run_overlay {
+        Vec::with_capacity(candles.len())
+    } else {
+        Vec::new()
+    };
+    let mut ov_protective_bars: usize = 0;
+    let mut ov_breakout_bars: usize = 0;
+    let mut ov_carry_bars: usize = 0;
+    let max_grid_notional = preview.max_notional_usd.max(cfg.total_margin_usd);
+    let ov_exec_cost_rate = 0.00025; // 2.5bp realistic cross-venue spread/fee (0bp Lighter + spread)
 
     let mark_to_market = |px: f64, lots: &[LotEntry], cur_pos: f64| -> f64 {
         if cur_pos.abs() < 1e-12 || lots.is_empty() {
@@ -392,6 +443,52 @@ pub fn run_historical_backtest(
             }
         }
         curve.push((bar.ts_ms, equity));
+
+        // 5. Evaluate Scheme 1 Overlay step on the exact same bar (strictly causal)
+        if run_overlay {
+            let win_len = ((10.0 * bars_per_day.max(1.0)).round() as usize + 12).min(candles.len());
+            let win_start = bar_i.saturating_sub(win_len);
+            let m = compute_regime_metrics(&candles[win_start..=bar_i], bars_per_day);
+            let _out = evaluate_overlay_step(
+                &OverlayEvalInput {
+                    cfg: &overlay_cfg,
+                    max_grid_notional_usd: max_grid_notional,
+                    grid_pos_qty: pos,
+                    grid_realized_pnl_usd: realized_pnl,
+                    mark_px: bar.close,
+                    bar_high: bar.high,
+                    bar_low: bar.low,
+                    metrics: &m,
+                    grid_funding_apr_pct: grid_funding_apr,
+                    overlay_funding_apr_pct: overlay_funding_apr,
+                    dt_hours: if bar_i == 0 { 0.0 } else { hours_per_bar },
+                    exec_cost_rate: ov_exec_cost_rate,
+                    now_ts_ms: bar.ts_ms,
+                    conflict_reason: None,
+                },
+                &mut ov_state,
+            );
+            match ov_state.phase {
+                OverlayPhase::ProtectiveHedge => ov_protective_bars += 1,
+                OverlayPhase::BreakoutFollow => ov_breakout_bars += 1,
+                OverlayPhase::CarryBase => ov_carry_bars += 1,
+                _ => {}
+            }
+            // Isolated overlay cap: overlay sub-account cannot lose more than its dedicated margin budget!
+            let ov_net = ov_state.shadow_net_pnl_usd().max(-overlay_margin_usd);
+            let comb_eq = (equity + overlay_margin_usd + ov_net).max(0.0);
+            if comb_eq > combined_peak {
+                combined_peak = comb_eq;
+            }
+            let cdd = (combined_peak - comb_eq).max(0.0);
+            if cdd > combined_max_dd_usd {
+                combined_max_dd_usd = cdd;
+                if combined_peak > 1e-6 {
+                    combined_max_dd_pct = (cdd / combined_peak) * 100.0;
+                }
+            }
+            combined_curve.push((bar.ts_ms, comb_eq));
+        }
     }
 
     let last_bar = *candles.last().unwrap();
@@ -413,18 +510,73 @@ pub fn run_historical_backtest(
         0.0
     };
 
-    // Downsample curve to <= 120 points for crisp SVG rendering
-    let equity_curve = if curve.len() > 120 {
-        let step = (curve.len() as f64 / 120.0).ceil() as usize;
-        let mut ds: Vec<(i64, f64)> = curve.iter().step_by(step.max(1)).copied().collect();
-        if let Some(&last_pt) = curve.last() {
+    // Downsample curve to <= 120 points for crisp SVG rendering (using identical step for both curves!)
+    let ds_step = if curve.len() > 120 {
+        (curve.len() as f64 / 120.0).ceil().max(1.0) as usize
+    } else {
+        1
+    };
+    let downsample = |src: Vec<(i64, f64)>| -> Vec<(i64, f64)> {
+        if src.len() <= 120 {
+            return src;
+        }
+        let mut ds: Vec<(i64, f64)> = src.iter().step_by(ds_step).copied().collect();
+        if let Some(&last_pt) = src.last() {
             if ds.last().map(|p| p.0) != Some(last_pt.0) {
                 ds.push(last_pt);
             }
         }
         ds
+    };
+    let equity_curve = downsample(curve);
+
+    let overlay_summary = if run_overlay {
+        let ov_net = ov_state.shadow_net_pnl_usd().max(-overlay_margin_usd);
+        let comb_net = net_pnl + ov_net;
+        let comb_final = (combined_initial_capital + comb_net).max(0.0);
+        let comb_roi = if combined_initial_capital > 0.0 {
+            (comb_net / combined_initial_capital) * 100.0
+        } else {
+            0.0
+        };
+        let comb_apr = comb_roi * (365.0 / elapsed_days);
+        let comb_calmar = if combined_max_dd_pct > 0.1 {
+            comb_apr / combined_max_dd_pct
+        } else if comb_apr > 0.0 {
+            99.0
+        } else {
+            0.0
+        };
+        let dir_sign = match cfg.direction {
+            GridDirection::Short => -1.0,
+            _ => 1.0,
+        };
+        Some(OverlayBacktestComparison {
+            overlay_margin_usd,
+            combined_initial_capital_usd: combined_initial_capital,
+            combined_final_equity_usd: comb_final,
+            combined_net_pnl_usd: comb_net,
+            combined_roi_pct: comb_roi,
+            combined_annualized_apr_pct: comb_apr,
+            combined_max_drawdown_usd: combined_max_dd_usd,
+            combined_max_drawdown_pct: combined_max_dd_pct,
+            combined_calmar_ratio: comb_calmar,
+            overlay_net_pnl_usd: ov_net,
+            overlay_realized_pnl_usd: ov_state.shadow_realized_pnl_usd,
+            overlay_unrealized_pnl_usd: ov_state.shadow_unrealized_pnl_usd,
+            overlay_funding_usd: ov_state.shadow_funding_usd,
+            overlay_fees_usd: ov_state.shadow_fees_usd,
+            overlay_trades: ov_state.shadow_trades,
+            protective_bars_pct: (ov_protective_bars as f64 / candles.len() as f64) * 100.0,
+            breakout_bars_pct: (ov_breakout_bars as f64 / candles.len() as f64) * 100.0,
+            carry_bars_pct: (ov_carry_bars as f64 / candles.len() as f64) * 100.0,
+            grid_funding_apr_used: grid_funding_apr,
+            overlay_funding_apr_used: overlay_funding_apr,
+            funding_spread_apr_used: dir_sign * (overlay_funding_apr - grid_funding_apr),
+            combined_equity_curve: downsample(combined_curve),
+        })
     } else {
-        curve
+        None
     };
 
     BacktestResult {
@@ -454,6 +606,7 @@ pub fn run_historical_backtest(
         out_of_range_pct: (out_of_range_bars as f64 / candles.len() as f64) * 100.0,
         trend_paused_pct: (trend_paused_bars as f64 / candles.len() as f64) * 100.0,
         equity_curve,
+        overlay: overlay_summary,
     }
 }
 
@@ -516,5 +669,27 @@ mod tests {
         assert!(res.completed_cycles >= 3, "expected >=3 cycles, got {}", res.completed_cycles);
         assert!(res.realized_grid_pnl_usd > 0.0);
         assert!(!res.equity_curve.is_empty());
+
+        // Dual-curve Scheme 1 comparison on a crashing downtrend (50,000 -> 34,000)
+        let crash: Vec<Candle> = (0..220)
+            .map(|i| {
+                let px = (50_000.0 - (i as f64) * 75.0).max(34_000.0);
+                Candle {
+                    ts_ms: 1_700_000_000_000 + i * 3_600_000,
+                    open: px + 40.0,
+                    high: px + 80.0,
+                    low: px - 60.0,
+                    close: px,
+                    volume: 100.0,
+                }
+            })
+            .collect();
+        let res_ov = run_historical_backtest_with_overlay(&cfg, &spec, &crash, 0.00001, 24.0, true, Some(15.0));
+        assert!(res_ov.valid);
+        let ov = res_ov.overlay.expect("overlay comparison present");
+        assert_eq!(ov.combined_equity_curve.len(), res_ov.equity_curve.len());
+        assert!(ov.protective_bars_pct > 10.0, "expected protective hedge activation in crash");
+        assert!(ov.overlay_net_pnl_usd > 0.0, "protective short should profit in crash, got {}", ov.overlay_net_pnl_usd);
+        assert!(ov.combined_max_drawdown_pct < res_ov.max_drawdown_pct);
     }
 }

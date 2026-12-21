@@ -156,6 +156,7 @@ impl GridStore {
             "anchor_level": rec.anchor_level,
             "open_lots": rec.open_lots,
             "unstuck_realized_loss_usd": rec.unstuck_realized_loss_usd,
+            "overlay_state": rec.overlay_state,
         }))?;
         let c = self.conn.lock();
         c.execute(
@@ -206,6 +207,8 @@ impl GridStore {
             open_lots: Vec<grid_core::LotEntry>,
             #[serde(default)]
             unstuck_realized_loss_usd: f64,
+            #[serde(default)]
+            overlay_state: grid_core::OverlayRuntimeState,
         }
 
         let c = self.conn.lock();
@@ -274,6 +277,7 @@ impl GridStore {
                 anchor_level: st.anchor_level,
                 open_lots: st.open_lots,
                 unstuck_realized_loss_usd: st.unstuck_realized_loss_usd,
+                overlay_state: st.overlay_state,
                 created_ts,
                 updated_ts,
             });
@@ -597,6 +601,13 @@ mod tests {
             anchor_level: Some(7),
             open_lots: vec![grid_core::LotEntry { price: 74.0, qty: 1.0 }],
             unstuck_realized_loss_usd: 0.0,
+            overlay_state: grid_core::OverlayRuntimeState {
+                phase: grid_core::OverlayPhase::ProtectiveHedge,
+                shadow_qty: -0.05,
+                shadow_avg_entry: 74.5,
+                shadow_trades: 2,
+                ..Default::default()
+            },
             created_ts: 1000,
             updated_ts: 2000,
         };
@@ -604,6 +615,11 @@ mod tests {
         let list = store.list_grids().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].config.id, "g-1234");
+        assert_eq!(
+            list[0].overlay_state.phase,
+            grid_core::OverlayPhase::ProtectiveHedge
+        );
+        assert_eq!(list[0].overlay_state.shadow_trades, 2);
         assert_eq!(list[0].completed_cycles, 3);
 
         let f = FillEvent {

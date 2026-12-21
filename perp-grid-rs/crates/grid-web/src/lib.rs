@@ -567,7 +567,7 @@ mod tests {
 
         let bt: serde_json::Value = client
             .post(format!("{base}/api/backtest"))
-            .json(&json!({"config": grid_cfg, "days": 7, "interval": "1h"}))
+            .json(&json!({"config": grid_cfg, "days": 7, "interval": "1h", "compare_overlay": true}))
             .send()
             .await
             .unwrap()
@@ -576,6 +576,7 @@ mod tests {
             .unwrap();
         assert_eq!(bt["valid"], true);
         assert!(!bt["equity_curve"].as_array().unwrap().is_empty());
+        assert!(bt["overlay"]["combined_equity_curve"].as_array().unwrap().len() == bt["equity_curve"].as_array().unwrap().len());
 
         let _ = sd_tx.send(true);
         srv.await.unwrap();
