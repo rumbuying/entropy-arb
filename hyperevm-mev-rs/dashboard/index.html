@@ -511,9 +511,10 @@
   <!-- Row 4.5: External On-chain Liquidation Reconciliation ($0 Alchemy CU) -->
   <section class="card">
     <div class="card-title">
-      <span>全链外部清算对账审计（免费 cold_rpc 周期校验 · 区分范围内机会与小额/非白名单噪声）</span>
+      <span>清算对账 · 已配置协议</span>
       <span id="reconMeta" class="card-meta">等待首轮对账…</span>
     </div>
+    <div id="reconCoverage" class="chips" style="margin:0 0 10px"></div>
     <div id="reconChips" class="chips" style="margin-top:0;margin-bottom:10px;"></div>
     <div class="scroll" style="max-height:240px;">
       <table>
@@ -965,20 +966,29 @@ function renderAll(st) {
 
   // Row 4.5: External Liquidation Reconciliation
   const rec = st.reconciliation || { total: 0, in_scope_denominator: 0, recent: [] };
-  const capStr = rec.capture_rate_pct != null ? `范围内捕获率 ${rec.capture_rate_pct}% (${rec.ours_executed || 0}/${rec.in_scope_denominator})` : '范围内有效机会 0 笔';
-  document.getElementById('reconMeta').textContent = `已审计 ${rec.total || 0} 笔外部清算 · ${capStr}`;
+  const capStr = !rec.coverage_complete ? '覆盖不完整，暂不统计捕获率'
+    : rec.capture_rate_pct != null ? `估算捕获率 ${rec.capture_rate_pct}% (${rec.ours_executed || 0}/${rec.in_scope_denominator})`
+    : '暂无可计算捕获率的样本';
+  document.getElementById('reconMeta').textContent = `近期记录 ${rec.total || 0} 笔 · ${capStr}`;
+  document.getElementById('reconCoverage').innerHTML = (rec.coverage || []).map(c => {
+    const done = c.next_block > c.start_block ? `已核对 #${c.start_block}–${c.next_block - 1}` : '尚未核对';
+    const gap = c.pending_blocks ? ` · 待核对 #${c.next_block}–${c.safe_head}` : '';
+    const text = c.state === 'unknown' ? '暂无可靠进度' :
+      `${c.state === 'stale' ? '进度过期 · ' : ''}${done}（${c.coverage_pct}%）${gap}`;
+    return `<span class="chip"><b class="${c.state === 'ok' ? 'pos' : 'warn-c'}">${esc(c.protocol)}</b> ${esc(text)}</span>`;
+  }).join('');
   document.getElementById('reconChips').innerHTML = [
     `<span class="chip"><b class="pos">我方成交</b> ${rec.ours_executed || 0}</span>`,
-    `<span class="chip"><b class="${(rec.missed_in_scope || 0) > 0 ? 'neg' : ''}">范围内漏单</b> ${rec.missed_in_scope || 0}</span>`,
+    `<span class="chip"><b class="${(rec.missed_in_scope || 0) > 0 ? 'neg' : ''}">疑似漏单</b> ${rec.missed_in_scope || 0}</span>`,
     `<span class="chip"><b class="warn-c">未入索引</b> ${rec.not_indexed_borrower || 0}</span>`,
     `<span class="chip"><b>低于门槛/小额</b> ${rec.below_threshold || 0}</span>`,
     `<span class="chip muted"><b>非白名单市场</b> ${rec.not_in_allowlist || 0}</span>`,
   ].join('');
   const clsMap = {
     ours_executed: ['ok', '我方成交'],
-    missed_in_scope: ['ready', '范围内漏单'],
+    missed_in_scope: ['ready', '疑似漏单'],
     not_indexed_borrower: ['hot', '未入索引'],
-    below_min_debt: ['watch', '低于最小负债'],
+    below_min_debt: ['watch', '偿还额低于门槛'],
     below_min_profit: ['watch', '毛利<$2'],
     not_in_allowlist: ['hypurrfi', '非白名单市场'],
   };
@@ -996,7 +1006,7 @@ function renderAll(st) {
         <td class="mono muted">${x.in_borrower_index ? '已索引' : '未索引'} / ${x.in_hot_list ? '热表' : '-'}</td>
       </tr>
     `;
-  }).join('') : '<tr><td colspan="7" class="empty-state">本轮对账窗口内暂无外部清算事件（每 5 分钟通过免费节点自动扫描一次）</td></tr>';
+  }).join('') : '<tr><td colspan="7" class="empty-state">暂无已记录的清算事件，请参考上方核对进度</td></tr>';
 
   renderLogs();
 

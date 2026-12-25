@@ -355,16 +355,49 @@ def _is_correlated_pair(proto: str) -> bool:
     return _asset_family(coll) == _asset_family(loan)
 
 
-def _read_reconcile_summary(path: Path) -> dict:
+def _audit_coverage(path: Path, cfg: dict) -> list[dict]:
+    coverage = []
+    now_ms = int(time.time() * 1000)
+    for proto in cfg.get("lending", {}).get("protocols", []):
+        if proto.get("kind", "aave_v3") not in ("morpho_blue", "aave_v3"):
+            continue
+        pool = proto["pool_address"].lower().removeprefix("0x")
+        checkpoint = path.with_suffix(f".{pool}.cursor.json")
+        row = {"protocol": proto["name"], "state": "unknown"}
+        try:
+            data = json.loads(checkpoint.read_text(encoding="utf-8"))
+            start, nxt, head = (int(data[k]) for k in ("start_block", "next_block", "safe_head"))
+            age_ms = now_ms - int(data["updated_ms"])
+            if not 0 < start <= nxt <= head + 1 or age_ms < 0:
+                raise ValueError("invalid coverage range")
+            pending = head - nxt + 1
+            state = "stale" if age_ms > 660_000 else ("pending" if pending else "ok")
+            row.update(state=state, start_block=start, next_block=nxt, safe_head=head,
+                       pending_blocks=pending, coverage_pct=round((nxt - start) * 100 / (head - start + 1), 2))
+        except (OSError, KeyError, TypeError, ValueError):
+            pass
+        coverage.append(row)
+    return coverage
+
+
+def _read_reconcile_summary(path: Path, cfg: dict) -> dict:
+    coverage = _audit_coverage(path, cfg)
+    complete = bool(coverage) and all(c["state"] == "ok" for c in coverage)
     rows = _tail_jsonl(path, max_bytes=600_000)
-    dedup: dict[tuple[str, str, str], dict] = {}
+    # After a crash a page can be replayed. Keep distinct events from the
+    # same transaction, and replace legacy records when indexed events exist.
+    dedup = {}
+    indexed = set()
     for r in rows:
-        key = (
-            str(r.get("tx_hash", "")).lower(),
-            str(r.get("borrower", "")).lower(),
-            str(r.get("market_id") or r.get("pair") or "").lower(),
-        )
-        dedup[key] = r
+        tx = str(r.get("tx_hash", "")).lower()
+        legacy = (tx, str(r.get("borrower", "")).lower(),
+                  str(r.get("market_id") or r.get("pair") or "").lower())
+        if r.get("log_index") is not None:
+            indexed.add(legacy)
+            dedup.pop(legacy, None)
+            dedup[(tx, r["log_index"])] = r
+        elif legacy not in indexed:
+            dedup[legacy] = r
     items = sorted(dedup.values(), key=lambda x: (-int(x.get("block", 0) or 0), -int(x.get("ts_ms", 0) or 0)))
     counts = {
         "ours_executed": 0,
@@ -388,8 +421,10 @@ def _read_reconcile_summary(path: Path) -> dict:
     denom = counts["ours_executed"] + counts["missed_in_scope"] + counts["not_indexed_borrower"]
     return {
         "total": len(items),
+        "coverage": coverage,
+        "coverage_complete": complete,
         "in_scope_denominator": denom,
-        "capture_rate_pct": round(counts["ours_executed"] / denom * 100.0, 1) if denom > 0 else None,
+        "capture_rate_pct": round(counts["ours_executed"] / denom * 100.0, 1) if complete and denom > 0 else None,
         **counts,
         "recent": items[:30],
     }
@@ -857,7 +892,7 @@ def build_chain_state(chain_key: str, force: bool = False, allow_blocking_rpc: b
         svc = _read_systemd_status(chain_def["service"])
         borrowers = _read_borrowers_index(chain_def["borrowers_path"], cfg)
         telem = _parse_shadow_telemetry(chain_def["log_path"], cfg)
-        reconcile = _read_reconcile_summary(chain_def["reconcile_path"])
+        reconcile = _read_reconcile_summary(chain_def["reconcile_path"], cfg)
         exec_events, logs_tail = _read_journal_events(chain_def["service"])
 
         latest_kpi = telem.get("latest_kpi") or {}
