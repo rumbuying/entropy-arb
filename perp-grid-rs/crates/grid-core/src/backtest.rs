@@ -1,7 +1,7 @@
 use crate::indicators::{check_trend_pause, compute_regime_metrics};
 use crate::overlay::{evaluate_overlay_step, OverlayEvalInput};
 use crate::planner::{
-    apply_fill_fifo, build_ladder, compute_desired_orders_at_pivot, nearest_level_index,
+    apply_fill_lifo, build_ladder, compute_desired_orders_at_pivot, nearest_level_index,
     preview_grid, resolve_sticky_pivot,
 };
 use crate::trailing::evaluate_trailing_shift;
@@ -13,7 +13,7 @@ use crate::types::{
 
 /// Pure-Rust event-driven historical perp grid backtester.
 /// Uses the EXACT same `build_ladder`, `resolve_sticky_pivot`, `compute_desired_orders_at_pivot`,
-/// `apply_fill_fifo`, `evaluate_trailing_shift`, inventory skew, trend/funding guards, and Scheme 1 overlay as live trading!
+/// `apply_fill_lifo`, `evaluate_trailing_shift`, inventory skew, trend/funding guards, and Scheme 1 overlay as live trading!
 pub fn run_historical_backtest(
     cfg: &GridConfig,
     spec: &InstrumentSpec,
@@ -197,7 +197,7 @@ pub fn run_historical_backtest_with_overlay(
                     // Flatten at bar open
                     if pos.abs() > 1e-12 {
                         let close_side = if pos > 0.0 { Side::Sell } else { Side::Buy };
-                        let (rpnl, _) = apply_fill_fifo(
+                        let (rpnl, _) = apply_fill_lifo(
                             &mut open_lots,
                             close_side,
                             bar.open,
@@ -309,7 +309,7 @@ pub fn run_historical_backtest_with_overlay(
                                 cur_cfg.stop_upper_price.unwrap()
                             };
                             let close_side = if pos > 0.0 { Side::Sell } else { Side::Buy };
-                            let (rpnl, _) = apply_fill_fifo(
+                            let (rpnl, _) = apply_fill_lifo(
                                 &mut open_lots,
                                 close_side,
                                 stop_px,
@@ -357,7 +357,7 @@ pub fn run_historical_backtest_with_overlay(
                                 continue;
                             }
                             filled_set[idx] = true;
-                            let (rpnl, closed_q) = apply_fill_fifo(
+                            let (rpnl, closed_q) = apply_fill_lifo(
                                 &mut open_lots,
                                 o.side,
                                 o.price,

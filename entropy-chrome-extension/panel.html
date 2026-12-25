@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Entropy 控制台 · 侧边栏</title>
+<link rel="stylesheet" href="ui.css">
+</head>
+<body data-mode="panel">
+<div id="app">
+  <header id="bar">
+    <span id="status" title="连接状态"></span>
+    <span id="title">Entropy 控制台 · 侧边栏</span>
+    <div class="spacer"></div>
+    <button class="btn" id="btn-side" hidden title="在 Chrome 侧边栏打开">侧边栏</button>
+    <button class="btn" id="btn-popup" title="在工具栏弹窗打开">弹窗</button>
+    <button class="btn" id="btn-float" title="在当前网页显示可拖动浮窗">浮窗</button>
+    <button class="btn icon" id="btn-refresh" title="刷新">⟳</button>
+    <button class="btn icon" id="btn-settings" title="设置">⚙</button>
+  </header>
+  <div id="notice"></div>
+  <nav id="tabs"></nav>
+  <iframe id="frame" title="Entropy 控制台" allow="clipboard-read; clipboard-write"></iframe>
+  <footer id="foot">
+    <span class="host" id="foot-host"></span>
+    <button id="btn-open-tab">浏览器打开 ↗</button>
+  </footer>
+</div>
+<div id="toast"></div>
+<script src="common.js"></script>
+<script src="ui.js"></script>
+</body>
+</html>

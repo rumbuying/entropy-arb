@@ -204,6 +204,7 @@
   .svc-badge.arb { background: var(--blue-soft); color: var(--blue); }
   .svc-badge.vol { background: var(--accent-soft); color: var(--accent); }
   .svc-badge.grid { background: var(--purple-soft); color: var(--purple); }
+  .svc-badge.mev { background: var(--yellow-soft); color: var(--yellow); }
   .svc-badge.ledger { background: var(--green-soft); color: var(--green); }
 
   .items-list { display: flex; flex-direction: column; }
@@ -301,7 +302,9 @@
   <a href="/arb/" class="pill">套利</a>
   <a href="/grid/" class="pill">网格</a>
   <a href="/vol/" class="pill">刷量</a>
+  <a href="/mev/" class="pill">清算</a>
   <a href="/ledger/notifications" class="pill active"><span class="dot"></span>通知设置</a>
+  <a href="/arb/ops" class="pill" title="查看熔断原因、启停与重启各策略服务">⚙️ 运维管理</a>
   <span class="spacer"></span>
   <span class="clock" id="clock">--:--:--</span>
   <button class="btn" id="themeBtn" onclick="toggleTheme()">切换深色</button>
@@ -317,12 +320,12 @@
           <span id="countPill" class="pill info">-- / -- 项已开启</span>
         </div>
         <div class="hero-meta">
-          <span>所有勾选修改<b>自动保存并实时生效</b>，套利 / 刷量 / 网格 / 账本 4 套服务无需重启。</span>
+          <span>所有勾选修改<b>自动保存并实时生效</b>，套利 / 刷量 / 网格 / 清算 / 账本 5 套服务无需重启。</span>
           <span id="updatedAtText" class="mono"></span>
         </div>
       </div>
 
-      <label class="master-box" title="关闭后四套服务全部静音（不影响手动测试）">
+      <label class="master-box" title="关闭后五套服务全部静音（不影响手动测试）">
         <div>
           <div class="m-label">全局通知总开关</div>
           <div class="m-sub" id="masterSub">当前允许推送</div>
@@ -352,7 +355,7 @@
   </section>
 
   <div id="muteBanner" class="mute-banner">
-    <span>当前已开启「全局静音」：套利、刷量、网格、账本均不会自动发送 Telegram 消息，下方细项勾选配置仍会保留。</span>
+    <span>当前已开启「全局静音」：套利、刷量、网格、清算、账本均不会自动发送 Telegram 消息，下方细项勾选配置仍会保留。</span>
     <button class="btn sm primary" onclick="onMasterToggle(true)">立即恢复通知</button>
   </div>
 

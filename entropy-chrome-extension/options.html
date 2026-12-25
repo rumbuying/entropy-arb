@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Entropy 控制台 · 设置</title>
+<link rel="stylesheet" href="options.css">
+</head>
+<body>
+<div class="wrap">
+  <h1><img src="icons/icon-32.png" alt=""> Entropy 控制台 · 设置</h1>
+  <p class="lead">把现有 Web 控制台装进 Chrome：工具栏弹窗、侧边栏、网页内浮窗三种方式，功能与页面本身完全一致。</p>
+
+  <section>
+    <h2>服务器与认证</h2>
+    <label for="baseUrl">服务器地址</label>
+    <input type="text" id="baseUrl" placeholder="https://taoli.coinfetcher.xyz" spellcheck="false">
+    <p class="hint">可换成自己的域名或内网 <code>http://</code> 地址，但需保持同样的路径结构（<code>/arb/</code>、<code>/ledger/</code> 等）；扩展会为该地址自动附带认证头。</p>
+
+    <div class="row">
+      <div>
+        <label for="user">Basic Auth 用户名</label>
+        <input type="text" id="user" autocomplete="username" spellcheck="false">
+      </div>
+      <div>
+        <label for="pass">Basic Auth 密码</label>
+        <input type="password" id="pass" autocomplete="current-password">
+      </div>
+    </div>
+    <p class="hint">与浏览器访问控制台时相同的 nginx 账号密码，仅保存在本机 <code>chrome.storage.local</code>，不会同步或上传。</p>
+
+    <label class="check"><input type="checkbox" id="autoAuth"> 自动注入 Authorization 请求头（免去登录弹窗）</label>
+    <label class="check"><input type="checkbox" id="allowFraming"> 允许 iframe 嵌入（移除 X-Frame-Options / CSP 响应头）</label>
+  </section>
+
+  <section>
+    <h2>点击工具栏图标时</h2>
+    <label class="radio"><input type="radio" name="clickBehavior" value="popup"> <b>弹窗</b>：浏览器工具栏下方的小窗（默认）</label>
+    <label class="radio"><input type="radio" name="clickBehavior" value="sidepanel"> <b>侧边栏</b>：Chrome 原生 Side Panel，可长期挂着看</label>
+    <label class="radio"><input type="radio" name="clickBehavior" value="floating"> <b>页面浮窗</b>：在当前网页上显示可拖动、可缩放的浮层</label>
+    <p class="hint">无论默认行为是什么，都可以随时通过弹窗/侧边栏里的按钮、右键菜单或快捷键切换。</p>
+  </section>
+
+  <section>
+    <h2>快捷键与菜单</h2>
+    <ul class="kv">
+      <li><code>Alt + Shift + E</code> 在侧边栏打开</li>
+      <li><code>Alt + Shift + F</code> 显示 / 隐藏页面浮窗（再按一次会收起当前浮窗）</li>
+      <li>页面右键菜单：在侧边栏打开 / 在当前页面显示浮窗 / 打开设置</li>
+      <li>快捷键可在 <code>chrome://extensions/shortcuts</code> 里自行修改</li>
+    </ul>
+  </section>
+
+  <div class="actions">
+    <button id="save" class="primary">保存设置</button>
+    <button id="test">测试连接</button>
+    <span id="result"></span>
+  </div>
+
+  <p class="foot">浮窗支持拖动标题栏移动、拖右下角缩放、最小化与关闭；位置尺寸会记住。页面自带的 5s / 30s 轮询与深色主题照常生效。</p>
+</div>
+<script src="common.js"></script>
+<script src="options.js"></script>
+</body>
+</html>

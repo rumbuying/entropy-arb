@@ -22,6 +22,7 @@ ARB_API_URL = "http://127.0.0.1:9101/api/state"
 VOL_API_URL = "http://127.0.0.1:8795/api/status"
 GRID_STATUS_URL = "http://127.0.0.1:8789/api/status"
 GRID_LIST_URL = "http://127.0.0.1:8789/api/grids"
+MEV_OVERVIEW_URL = "http://127.0.0.1:9103/api/overview"
 TICK_HEALTH_URL = "http://127.0.0.1:9105/health"
 
 SHORT_VENUE = {
@@ -36,14 +37,19 @@ SHORT_VENUE = {
     "bulk": "Bulk",
     "popdex": "PopDEX",
     "arcus": "Arcus",
+    "backpack": "Backpack",
+    "ondo": "Ondo",
+    "mev-hyperevm": "HyperEVM-清算",
+    "mev-base": "Base-清算",
 }
 
 BOT_COMMANDS = [
-    {"command": "today", "description": "今日实时盈利与三大服务明细"},
+    {"command": "today", "description": "今日实时盈利与四大服务明细"},
     {"command": "yesterday", "description": "昨日完整复盘日报"},
-    {"command": "summary", "description": "总资产、本月/今年累计与8池余额"},
-    {"command": "pos", "description": "当前套利Carry持仓、刷量与网格概览"},
-    {"command": "health", "description": "服务健康度与各交易所空闲保证金"},
+    {"command": "summary", "description": "总资产、本月/今年累计与全资金池余额"},
+    {"command": "pos", "description": "套利Carry、刷量、网格与双链清算概览"},
+    {"command": "mev", "description": "HyperEVM + Base 双链清算实时状态"},
+    {"command": "health", "description": "全部服务健康度、空闲保证金与Gas余额"},
     {"command": "day", "description": "查指定日期复盘 (例: /day 2026-12-19)"},
     {"command": "help", "description": "显示全部查询指令"},
 ]
@@ -123,6 +129,9 @@ def parse_command(raw_text: str) -> tuple[str, str] | None:
             "pos": "pos",
             "p": "pos",
             "positions": "pos",
+            "mev": "mev",
+            "liq": "mev",
+            "liquidation": "mev",
             "health": "health",
             "h": "health",
             "status": "health",
@@ -146,6 +155,8 @@ def parse_command(raw_text: str) -> tuple[str, str] | None:
         return "today", ""
     if any(k in low for k in ("总览", "总资产", "余额", "账本", "累计", "月报", "资产")):
         return "summary", ""
+    if any(k in low for k in ("清算", "mev", "闪电贷")):
+        return "mev", ""
     if any(k in low for k in ("持仓", "仓位", "carry", "套利", "刷量", "网格")):
         return "pos", ""
     if any(k in low for k in ("状态", "巡检", "健康", "保证金", "安全")):
@@ -174,7 +185,7 @@ def format_summary_reply(summary: dict, public_url: str) -> str:
 
     lines = [
         f"💰 Entropy 资产与收益总览 · {summary.get('today_cst') or '--'}",
-        f"当前总权益 (8 池去重): ${eq:,.2f}",
+        f"当前总权益 ({len(summary.get('venues') or [])} 池去重): ${eq:,.2f}",
         "",
         "多周期真实净收益 (已剔除出入金):",
         _fmt_period("今日", today_p),
@@ -186,16 +197,17 @@ def format_summary_reply(summary: dict, public_url: str) -> str:
     m_arb = float((month_s.get("arb") or {}).get("pnl_usd") or 0.0)
     m_vol = float((month_s.get("vol") or {}).get("pnl_usd") or 0.0)
     m_grid = float((month_s.get("grid") or {}).get("pnl_usd") or 0.0)
+    m_mev = float((month_s.get("mev") or {}).get("pnl_usd") or 0.0)
     lines.extend([
         "",
-        f"本月策略拆分: 套利 ${m_arb:+.2f} · 刷量 ${m_vol:+.2f} · 网格 ${m_grid:+.2f}",
+        f"本月策略拆分: 套利 ${m_arb:+.2f} · 刷量 ${m_vol:+.2f} · 网格 ${m_grid:+.2f} · 清算 ${m_mev:+.2f}",
     ])
 
     venues = summary.get("venues") or []
     if venues:
         lines.append("")
-        lines.append("8 资金池当前余额:")
-        for v in venues[:10]:
+        lines.append(f"{len(venues)} 资金池当前余额:")
+        for v in venues[:12]:
             vkey = str(v.get("venue") or "")
             lbl = SHORT_VENUE.get(vkey, str(v.get("label") or vkey).split(" (")[0])
             if vkey == "bulk":
@@ -208,10 +220,39 @@ def format_summary_reply(summary: dict, public_url: str) -> str:
     return "\n".join(lines)
 
 
+def format_mev_reply(mev_overview: dict | None, public_url: str) -> str:
+    mev_url = public_url.replace("/ledger/", "/mev/") if "/ledger/" in public_url else public_url
+    if not isinstance(mev_overview, dict) or not mev_overview:
+        return "⚡ 【链上闪电清算】⚠️ 无法连接 hyperevm-mev-web (9103)"
+    lines = ["⚡ Entropy 双链闪电清算状态 (HyperEVM + Base)"]
+    tot_claim = 0.0
+    tot_liqs = 0
+    for k in ("hyperevm", "base"):
+        c = mev_overview.get(k)
+        if not isinstance(c, dict):
+            continue
+        tot_claim += float(c.get("claimable_usd") or 0.0)
+        tot_liqs += int(c.get("liquidations_count") or 0)
+        mode = "🟢 LIVE" if (c.get("active") and c.get("live_armed")) else ("🟡 SHADOW" if c.get("active") else "🔴 离线")
+        sym = c.get("native_symbol") or ""
+        w_nat = float(c.get("wallet_native") or 0.0)
+        w_usd = float(c.get("wallet_usd") or 0.0)
+        hf = c.get("min_hf")
+        hf_s = f"MinHF {hf:.4f} ({c.get('min_hf_protocol') or '--'})" if hf is not None else "MinHF --"
+        lines.append("")
+        lines.append(f"【{c.get('label', k)} · Chain {c.get('chain_id')}】{mode}")
+        lines.append(f"• 合约可提: ${float(c.get('claimable_usd') or 0.0):.2f} ({int(c.get('liquidations_count') or 0)} 笔成交)")
+        lines.append(f"• 热钱包 Gas: {w_nat:.5f} {sym} (${w_usd:.2f}) · RPC P50 {float(c.get('rpc_p50_ms') or 0.0):.1f}ms")
+        lines.append(f"• 盯盘: {int(c.get('active_debt_borrowers') or 0)} 负债 · {int(c.get('hot_count') or 0)} 高危 · {hf_s}")
+    lines.extend(["", f"双链合计: 可提取 ${tot_claim:.2f} · 累计 {tot_liqs} 笔成交", f"清算控制台: {mev_url}"])
+    return "\n".join(lines)
+
+
 def format_positions_reply(
     arb_state: dict | None,
     vol_status: dict | None,
     grid_list: dict | None,
+    mev_overview: dict | None = None,
 ) -> str:
     lines = ["📊 Entropy 实时持仓与运行概览"]
 
@@ -299,6 +340,26 @@ def format_positions_reply(
     else:
         lines.append("【网格策略】⚠️ 无法连接 perp-grid-rs (8789)")
 
+    # 4. Multi-chain MEV Liquidation
+    lines.append("")
+    if isinstance(mev_overview, dict) and mev_overview:
+        tot_claim = sum(float((c or {}).get("claimable_usd") or 0.0) for c in mev_overview.values())
+        tot_liqs = sum(int((c or {}).get("liquidations_count") or 0) for c in mev_overview.values())
+        lines.append(f"【链上清算】合约待提 ${tot_claim:.2f} · 累计 {tot_liqs} 笔")
+        for k in ("hyperevm", "base"):
+            c = mev_overview.get(k)
+            if not isinstance(c, dict):
+                continue
+            st = "LIVE" if (c.get("active") and c.get("live_armed")) else ("SHADOW" if c.get("active") else "OFF")
+            hf = c.get("min_hf")
+            hf_s = f"MinHF {hf:.4f}" if hf is not None else "MinHF --"
+            lines.append(
+                f"• {c.get('label', k)} [{st}]: Gas {float(c.get('wallet_native') or 0.0):.4f} {c.get('native_symbol','')} · "
+                f"{int(c.get('hot_count') or 0)} 高危 · {hf_s}"
+            )
+    else:
+        lines.append("【链上清算】⚠️ 无法连接 hyperevm-mev-web (9103)")
+
     return "\n".join(lines)
 
 
@@ -309,10 +370,12 @@ def format_health_reply(
     tick_health: dict | None,
     last_sample_ts: float,
     last_sample_err: str,
+    mev_overview: dict | None = None,
 ) -> str:
     arb_ok = isinstance(arb_state, dict)
     vol_ok = isinstance(vol_status, dict)
     grid_ok = isinstance(grid_status, dict)
+    mev_ok = isinstance(mev_overview, dict) and any((c or {}).get("active") for c in mev_overview.values())
     tick_ok = isinstance(tick_health, dict) and bool(tick_health.get("ok"))
     ledger_ok = not bool(last_sample_err)
 
@@ -321,7 +384,7 @@ def format_health_reply(
 
     lines = [
         "🩺 Entropy 系统健康巡检",
-        f"服务状态: 套利{_dot(arb_ok)} · 刷量{_dot(vol_ok)} · 网格{_dot(grid_ok)} · 账本{_dot(ledger_ok)} · 录波{_dot(tick_ok)}",
+        f"服务状态: 套利{_dot(arb_ok)} · 刷量{_dot(vol_ok)} · 网格{_dot(grid_ok)} · 清算{_dot(mev_ok)} · 账本{_dot(ledger_ok)} · 录波{_dot(tick_ok)}",
     ]
 
     if arb_ok:
@@ -359,6 +422,19 @@ def format_health_reply(
                 flag = "⚠️" if fr < 30.0 else "•"
                 lines.append(f"{flag} {lbl}: ${eq:,.2f} (空闲 {fr:.1f}%)")
 
+    if isinstance(mev_overview, dict) and mev_overview:
+        lines.append("")
+        lines.append("链上清算引擎 (模式 / Gas / RPC):")
+        for k in ("hyperevm", "base"):
+            c = mev_overview.get(k)
+            if not isinstance(c, dict):
+                continue
+            st = "LIVE" if (c.get("active") and c.get("live_armed")) else ("SHADOW" if c.get("active") else "OFF")
+            lines.append(
+                f"• {c.get('label', k)} [{st}]: {float(c.get('wallet_native') or 0.0):.4f} {c.get('native_symbol','')} "
+                f"(${float(c.get('wallet_usd') or 0.0):.2f}) · RPC {float(c.get('rpc_p50_ms') or 0.0):.1f}ms"
+            )
+
     if tick_ok:
         streams = tick_health.get("streams") or {}
         on_cnt = sum(1 for v in streams.values() if v)
@@ -379,12 +455,13 @@ def format_help_reply(public_url: str) -> str:
     return "\n".join([
         "🤖 Entropy 查询指令菜单",
         "",
-        "• /today (或发「今日」「盈利」) — 今日实时收益与三大服务明细",
+        "• /today (或发「今日」「盈利」) — 今日实时收益与四大服务明细",
         "• /yesterday (或发「昨日」) — 昨日完整复盘日报",
         "• /day 2026-12-19 — 查询任意历史日期复盘",
-        "• /summary (或发「总览」「余额」) — 总资产、本月/今年收益与8池余额",
-        "• /pos (或发「持仓」) — 套利Carry持仓、刷量任务与网格概览",
-        "• /health (或发「状态」) — 服务健康度与各所空闲保证金",
+        "• /summary (或发「总览」「余额」) — 总资产、本月/今年收益与全资金池余额",
+        "• /pos (或发「持仓」) — 套利Carry、刷量、网格与清算概览",
+        "• /mev (或发「清算」) — HyperEVM + Base 双链清算实时状态",
+        "• /health (或发「状态」) — 服务健康度、空闲保证金与 Gas 余额",
         "• /help — 显示本菜单",
         "",
         f"总控门户: {portal_url}",
@@ -455,19 +532,25 @@ class TelegramQueryBot:
                 pass
             return format_summary_reply(store.get_summary(), self._public_url)
 
+        if action == "mev":
+            mev_overview = _http_get_json(MEV_OVERVIEW_URL)
+            return format_mev_reply(mev_overview, self._public_url)
+
         if action == "pos":
             arb_state = _http_get_json(ARB_API_URL)
             vol_status = _http_get_json(VOL_API_URL)
             grid_list = _http_get_json(GRID_LIST_URL)
-            return format_positions_reply(arb_state, vol_status, grid_list)
+            mev_overview = _http_get_json(MEV_OVERVIEW_URL)
+            return format_positions_reply(arb_state, vol_status, grid_list, mev_overview)
 
         if action == "health":
             arb_state = _http_get_json(ARB_API_URL)
             vol_status = _http_get_json(VOL_API_URL)
             grid_status = _http_get_json(GRID_STATUS_URL)
             tick_health = _http_get_json(TICK_HEALTH_URL)
+            mev_overview = _http_get_json(MEV_OVERVIEW_URL)
             last_ts, last_err = self._get_sampler_status()
-            return format_health_reply(arb_state, vol_status, grid_status, tick_health, last_ts, last_err)
+            return format_health_reply(arb_state, vol_status, grid_status, tick_health, last_ts, last_err, mev_overview)
 
         return None
 

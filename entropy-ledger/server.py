@@ -226,6 +226,38 @@ TG_NOTIFICATION_CATALOG: list[dict] = [
         ],
     },
     {
+        "id": "mev",
+        "title": "链上清算引擎 (HyperEVM + Base)",
+        "subtitle": "零本金原子闪电清算成交、竞拍回滚与热钱包 Gas 余额告警",
+        "badge": "MEV",
+        "items": [
+            {
+                "key": "mev.liq_confirmed",
+                "label": "闪电清算成交入账通知",
+                "desc": "HyperEVM / Base 链上原子清算交易确认成功时推送（协议、账户、实收利润、Gas 与 Tx Hash）",
+                "severity": "trade",
+                "sample_tag": "⚡ 清算成交",
+                "default": True,
+            },
+            {
+                "key": "mev.liq_reverted",
+                "label": "清算竞拍回滚/超时告警",
+                "desc": "清算交易广播后链上回滚（被抢跑）或确认超时时推送，便于观察 Gas 竞价表现",
+                "severity": "risk",
+                "sample_tag": "⚠️ 清算竞拍回滚",
+                "default": True,
+            },
+            {
+                "key": "mev.low_gas",
+                "label": "热钱包 Gas 余额偏低告警",
+                "desc": "HyperEVM (HYPE < 0.15) 或 Base (ETH < 0.0008) 热钱包 Gas 余额跌破警戒线时推送",
+                "severity": "risk",
+                "sample_tag": "⛽ [MEV Gas 偏低]",
+                "default": True,
+            },
+        ],
+    },
+    {
         "id": "ledger",
         "title": "统一账本 (entropy-ledger)",
         "subtitle": "全账户每日复盘汇总与定时推送",
@@ -234,7 +266,7 @@ TG_NOTIFICATION_CATALOG: list[dict] = [
             {
                 "key": "ledger.daily_digest",
                 "label": "每日复盘日报",
-                "desc": "每日按设定时间自动汇总昨日真实净收益、三大服务明细、Top 3 盈亏与 8 池资金变动",
+                "desc": "每日按设定时间自动汇总昨日真实净收益、四大服务明细（套利/刷量/网格/清算）、Top 3 盈亏与全资金池变动",
                 "severity": "info",
                 "sample_tag": "📈 Entropy 每日复盘日报",
                 "default": True,
@@ -313,6 +345,7 @@ def format_daily_digest(report: dict) -> str:
     arb = sv.get("arb") or {}
     vol = sv.get("vol") or {}
     grid = sv.get("grid") or {}
+    mev = sv.get("mev") or {}
 
     pnl = float(t.get("pnl_usd") or 0.0)
     roi = float(t.get("roi_pct") or 0.0)
@@ -330,7 +363,7 @@ def format_daily_digest(report: dict) -> str:
         lines.append(f"当日净出入金: ${dep:+,.2f} (已从收益剔除)")
     lines.append(f"真实净收益: ${pnl:+,.2f} (ROI {roi:+.2f}%)")
     lines.append("")
-    lines.append("三大服务明细:")
+    lines.append("四大服务明细:")
     lines.append(
         f"• 套利: ${float(arb.get('pnl_usd') or 0.0):+.2f} "
         f"(已平 ${float(arb.get('closed_pnl_usd') or 0.0):+.2f} · 浮盈 ${float(arb.get('open_mtm_residual_usd') or 0.0):+.2f})"
@@ -342,6 +375,10 @@ def format_daily_digest(report: dict) -> str:
     lines.append(
         f"• 网格: ${float(grid.get('pnl_usd') or 0.0):+.2f} "
         f"(已实现 ${float(grid.get('realized_delta_usd') or 0.0):+.2f} · 浮盈 ${float(grid.get('unrealized_delta_usd') or 0.0):+.2f})"
+    )
+    lines.append(
+        f"• 清算: ${float(mev.get('pnl_usd') or 0.0):+.2f} "
+        f"(实收 ${float(mev.get('liq_profit_delta_usd') or 0.0):+.2f} · {int(mev.get('trades_count') or 0)}笔 · Gas波动 ${float(mev.get('wallet_mtm_delta_usd') or 0.0):+.2f})"
     )
     gap = float(t.get("reconcile_gap_usd") or 0.0)
     if abs(gap) >= 0.05:
@@ -363,12 +400,16 @@ def format_daily_digest(report: dict) -> str:
         "bulk": "Bulk-Grid",
         "popdex": "PopDEX",
         "arcus": "Arcus",
+        "backpack": "Backpack",
+        "ondo": "Ondo",
+        "mev-hyperevm": "HyperEVM-清算",
+        "mev-base": "Base-清算",
     }
     venues = report.get("venues") or []
     if venues:
         lines.append("")
         lines.append("各池变动 (日末 / 纯变动):")
-        for v in venues[:8]:
+        for v in venues[:12]:
             vkey = str(v.get("venue") or "")
             lbl = short_v.get(vkey, str(v.get("label") or vkey).split(" (")[0])
             dep_v = float(v.get("deposit_usd") or 0.0)
@@ -536,6 +577,50 @@ def maybe_send_morning_digest() -> None:
         print(f"[entropy-ledger] Telegram digest error: {exc}", file=sys.stderr, flush=True)
 
 
+_LOW_GAS_LAST_SENT: dict[str, float] = {}
+_LOW_GAS_THRESHOLDS = {
+    "hyperevm": (0.15, "HYPE"),
+    "base": (0.0008, "ETH"),
+}
+
+
+def maybe_alert_mev_low_gas() -> None:
+    """Check HyperEVM + Base hot wallet gas balances and push TG alert if below threshold (6h cooldown)."""
+    if not load_telegram_credentials() or not is_telegram_rule_enabled("mev.low_gas"):
+        return
+    try:
+        req = urllib.request.Request(
+            "http://127.0.0.1:9103/api/overview",
+            headers={"User-Agent": "entropy-ledger/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            if resp.status != 200:
+                return
+            ov = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return
+    now_t = time.time()
+    for ckey, (min_bal, sym) in _LOW_GAS_THRESHOLDS.items():
+        c = ov.get(ckey) if isinstance(ov, dict) else None
+        if not isinstance(c, dict) or not c.get("active") or not c.get("live_armed"):
+            continue
+        bal = float(c.get("wallet_native") or 0.0)
+        if bal <= 0.0 or bal >= min_bal:
+            continue
+        last_t = _LOW_GAS_LAST_SENT.get(ckey, 0.0)
+        if now_t - last_t < 6 * 3600:
+            continue
+        msg = (
+            f"⛽ [MEV Gas 偏低] {c.get('label', ckey)} 链热钱包余额不足\n"
+            f"当前余额: {bal:.5f} {sym} (${float(c.get('wallet_usd') or 0.0):.2f})\n"
+            f"警戒阈值: {min_bal} {sym}\n"
+            f"请及时向清算隔离热钱包补充少量 {sym} 以防错过抢单。"
+        )
+        ok, _ = send_telegram_message(msg)
+        if ok:
+            _LOW_GAS_LAST_SENT[ckey] = now_t
+
+
 def run_sampler_once() -> None:
     global LAST_SAMPLE_TS, LAST_SAMPLE_ERR
     assert STORE is not None
@@ -546,6 +631,7 @@ def run_sampler_once() -> None:
             LAST_SAMPLE_TS = time.time()
             LAST_SAMPLE_ERR = ""
             maybe_send_morning_digest()
+            maybe_alert_mev_low_gas()
         except Exception as exc:
             LAST_SAMPLE_ERR = str(exc)
             print(f"[entropy-ledger] sample/rebuild error: {exc}", file=sys.stderr, flush=True)

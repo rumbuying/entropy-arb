@@ -353,6 +353,59 @@ class TestLedgerAccounting(unittest.TestCase):
         self.assertAlmostEqual(by_d["2026-05-02"]["portfolio"]["pnl_usd"], -20.0, places=4)
         self.assertAlmostEqual(by_d["2026-05-02"]["portfolio"]["close_equity_usd"], 420.0, places=4)
 
+    def test_mev_midday_onboarding_zero_spike_and_liquidation_profit_reconciliation(self) -> None:
+        """Mid-day MEV wallet onboarding must produce $0 fake PnL spike, and subsequent liquidation profit must reconcile 100%."""
+        st = self._new_store()
+        # Day 1 08:00: 1 perp pool ($1000) before MEV onboarding
+        st.conn.execute(
+            "INSERT INTO snapshots (ts_ms, date_cst, portfolio_equity_usd, venues_json) VALUES (?, '2026-06-01', 1000.0, '{\"arcus\": 1000.0}')",
+            (cst_ms("2026-06-01", 8, 0),),
+        )
+        # Day 1 15:00: MEV HyperEVM ($140) + Base ($16) onboard mid-day -> total $1156, $0 fake PnL!
+        det1 = {
+            "hyperevm": {"venue": "mev-hyperevm", "label": "HyperEVM", "native_symbol": "HYPE", "wallet_native": 2.0, "wallet_usd": 140.0, "claimable_usd": 0.0, "equity_usd": 140.0, "profit_usd": 0.0, "volume_usd": 0.0, "trades": 0, "live_armed": True},
+            "base": {"venue": "mev-base", "label": "Base", "native_symbol": "ETH", "wallet_native": 0.01, "wallet_usd": 16.0, "claimable_usd": 0.0, "equity_usd": 16.0, "profit_usd": 0.0, "volume_usd": 0.0, "trades": 0, "live_armed": True},
+        }
+        st.conn.execute(
+            """
+            INSERT INTO snapshots (
+                ts_ms, date_cst, portfolio_equity_usd, venues_json,
+                mev_equity_usd, mev_claimable_usd, mev_cum_profit_usd, mev_cum_volume_usd, mev_cum_trades, mev_wallet_usd, mev_detail_json
+            ) VALUES (?, '2026-06-01', 1156.0, '{"arcus": 1000.0, "mev-hyperevm": 140.0, "mev-base": 16.0}', 156.0, 0.0, 0.0, 0.0, 0, 156.0, ?)
+            """,
+            (cst_ms("2026-06-01", 15, 0), json.dumps(det1)),
+        )
+        # Day 1 18:00: Base liquidation succeeds! +$25 claimable profit on $500 repaid, HYPE wallet +$2 -> MEV PnL = +$27!
+        det2 = {
+            "hyperevm": {"venue": "mev-hyperevm", "label": "HyperEVM", "native_symbol": "HYPE", "wallet_native": 2.0, "wallet_usd": 142.0, "claimable_usd": 0.0, "equity_usd": 142.0, "profit_usd": 0.0, "volume_usd": 0.0, "trades": 0, "live_armed": True},
+            "base": {"venue": "mev-base", "label": "Base", "native_symbol": "ETH", "wallet_native": 0.0099, "wallet_usd": 16.0, "claimable_usd": 25.0, "equity_usd": 41.0, "profit_usd": 25.0, "volume_usd": 500.0, "trades": 1, "live_armed": True},
+        }
+        st.conn.execute(
+            """
+            INSERT INTO snapshots (
+                ts_ms, date_cst, portfolio_equity_usd, venues_json,
+                mev_equity_usd, mev_claimable_usd, mev_cum_profit_usd, mev_cum_volume_usd, mev_cum_trades, mev_wallet_usd, mev_detail_json
+            ) VALUES (?, '2026-06-01', 1183.0, '{"arcus": 1000.0, "mev-hyperevm": 142.0, "mev-base": 41.0}', 183.0, 25.0, 25.0, 500.0, 1, 158.0, ?)
+            """,
+            (cst_ms("2026-06-01", 18, 0), json.dumps(det2)),
+        )
+        st.conn.commit()
+        st.rebuild_daily_ledger()
+
+        rep = st.get_daily_report("2026-06-01")
+        self.assertAlmostEqual(rep["services"]["mev"]["pnl_usd"], 27.0, places=4)
+        self.assertAlmostEqual(rep["services"]["mev"]["liq_profit_delta_usd"], 25.0, places=4)
+        self.assertAlmostEqual(rep["services"]["mev"]["wallet_mtm_delta_usd"], 2.0, places=4)
+        self.assertEqual(rep["services"]["mev"]["trades_count"], 1)
+        self.assertAlmostEqual(rep["total"]["pnl_usd"], 27.0, places=4)
+        self.assertAlmostEqual(rep["total"]["reconcile_gap_usd"], 0.0, places=4)
+        # Intraday curve at 15:00 onboarding point must be $0 (NO +$156 fake spike!)
+        series = rep["total"]["intraday_series"]
+        self.assertEqual(len(series), 3)
+        self.assertAlmostEqual(series[0][2], 0.0, places=2)
+        self.assertAlmostEqual(series[1][2], 0.0, places=2)
+        self.assertAlmostEqual(series[2][2], 27.0, places=2)
+
 
 class TestTelegramPrefs(unittest.TestCase):
     def test_prefs_load_save_and_rule_evaluation(self) -> None:
@@ -366,9 +419,11 @@ class TestTelegramPrefs(unittest.TestCase):
                 p0 = srv.load_telegram_prefs()
                 self.assertTrue(p0["enabled"])
                 self.assertEqual(p0["daily_digest_time"], "08:05")
-                self.assertEqual(len(p0["rules"]), 21)
+                self.assertEqual(len(p0["rules"]), 24)
                 self.assertTrue(srv.is_telegram_rule_enabled("arb.carry_open"))
                 self.assertTrue(srv.is_telegram_rule_enabled("grid.overlay_signal"))
+                self.assertTrue(srv.is_telegram_rule_enabled("mev.liq_confirmed"))
+                self.assertTrue(srv.is_telegram_rule_enabled("mev.low_gas"))
 
                 # Disable a specific rule & change time
                 p1 = srv.save_telegram_prefs({
@@ -407,6 +462,8 @@ class TestTelegramQueryBot(unittest.TestCase):
         self.assertEqual(tg_bot.parse_command("总资产余额"), ("summary", ""))
         self.assertEqual(tg_bot.parse_command("/pos"), ("pos", ""))
         self.assertEqual(tg_bot.parse_command("持仓"), ("pos", ""))
+        self.assertEqual(tg_bot.parse_command("/mev"), ("mev", ""))
+        self.assertEqual(tg_bot.parse_command("清算状态"), ("mev", ""))
         self.assertEqual(tg_bot.parse_command("/health"), ("health", ""))
         self.assertEqual(tg_bot.parse_command("系统状态"), ("health", ""))
         self.assertEqual(tg_bot.parse_command("/help"), ("help", ""))

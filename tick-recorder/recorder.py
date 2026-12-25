@@ -12,12 +12,15 @@ Records daily gzip-compressed JSONL slices into `data/ticks-YYYY-MM-DD.jsonl.gz`
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import gc
 import gzip
 import json
 import logging
 import math
 import os
 import signal
+import ssl
 import statistics
 import time
 from collections import deque
@@ -58,6 +61,26 @@ CST_TZ = ZoneInfo("Asia/Shanghai")
 HOURS_PER_YEAR = 8760.0
 
 UA_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; entropy-tick-recorder/1.0)"}
+SHARED_SSL_CTX = ssl.create_default_context()
+WS_COMMON_KW: dict[str, Any] = {
+    "ssl": SHARED_SSL_CTX,
+    "compression": None,
+    "max_size": 2**21,
+}
+
+
+def _load_malloc_trim():
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        fn = libc.malloc_trim
+        fn.argtypes = [ctypes.c_size_t]
+        fn.restype = ctypes.c_int
+        return fn
+    except Exception:
+        return None
+
+
+_MALLOC_TRIM = _load_malloc_trim()
 
 
 def now_ms() -> int:
@@ -97,55 +120,13 @@ def canon_sym(raw: str) -> str:
     return s
 
 
-class L2MiniBook:
-    """Tiny in-memory incremental L2 book tracking BBO + top-3 depth."""
-
-    __slots__ = ("bids", "asks", "ts_ms")
-
-    def __init__(self) -> None:
-        self.bids: dict[float, float] = {}
-        self.asks: dict[float, float] = {}
-        self.ts_ms: int = 0
-
-    def apply_snapshot(self, bids: list[tuple[float, float]], asks: list[tuple[float, float]]) -> None:
-        self.bids = {p: q for p, q in bids if p > 0 and q > 0}
-        self.asks = {p: q for p, q in asks if p > 0 and q > 0}
-        self.ts_ms = now_ms()
-
-    def apply_delta(self, bids: list[tuple[float, float]], asks: list[tuple[float, float]]) -> None:
-        for p, q in bids:
-            if p <= 0:
-                continue
-            if q <= 0:
-                self.bids.pop(p, None)
-            else:
-                self.bids[p] = q
-        for p, q in asks:
-            if p <= 0:
-                continue
-            if q <= 0:
-                self.asks.pop(p, None)
-            else:
-                self.asks[p] = q
-        self.ts_ms = now_ms()
-
-    def bbo(self) -> tuple[float, float, float, float] | None:
-        if not self.bids or not self.asks:
-            return None
-        bp = max(self.bids.keys())
-        ap = min(self.asks.keys())
-        if bp <= 0 or ap < bp:
-            return None
-        return (bp, ap, self.bids[bp], self.asks[ap])
-
-
 class State:
     def __init__(self) -> None:
         # (venue, sym) -> (bid, ask, bid_sz, ask_sz, ts_ms)
         self.bbos: dict[tuple[str, str], tuple[float, float, float, float, int]] = {}
         # (venue, sym) -> hourly_apr_pct
         self.funding_apr: dict[tuple[str, str], float] = {}
-        # Binance-F recent mid history per crypto sym: deque[(ts_ms, mid)]
+        # Binance-F recent mid history per crypto sym: deque[(ts_ms, mid)], throttled to >=50ms so maxlen=64 covers >3s
         self.leader_hist: dict[str, deque[tuple[int, float]]] = {s: deque(maxlen=64) for s in CRYPTO_SYMS}
         self.usdt_usd: float = 1.0
         self.usdg_bps: float = 0.0
@@ -161,8 +142,9 @@ class State:
         t = now_ms()
         self.bbos[(venue, sym)] = (bid, ask, bsz, asz, t)
         if venue == "binance-f" and sym in self.leader_hist:
-            mid = 0.5 * (bid + ask)
-            self.leader_hist[sym].append((t, mid))
+            dq = self.leader_hist[sym]
+            if not dq or t - dq[-1][0] >= 50:
+                dq.append((t, 0.5 * (bid + ask)))
 
     def binance_1s_move_bps(self, sym: str, now: int) -> float:
         dq = self.leader_hist.get(sym)
@@ -253,15 +235,17 @@ class DailyGzWriter:
 # ==================== PUBLIC WS COLLECTORS ====================
 
 async def run_binance_f(state: State, stop: asyncio.Event) -> None:
-    streams = "/".join(f"{s.lower()}usdt@bookTicker" for s in CRYPTO_SYMS)
+    # Use @depth5@100ms (~120 msg/s) instead of @bookTicker (~1800 msg/s):
+    # 2.5x faster than the 250ms sampler loop while cutting Binance CPU ~4x.
+    streams = "/".join(f"{s.lower()}usdt@depth5@100ms" for s in CRYPTO_SYMS)
     url = f"wss://fstream.binance.com/stream?streams={streams}"
     backoff = 1.0
     while not stop.is_set():
         try:
-            async with websockets.connect(url, ping_interval=20, ping_timeout=20, max_size=2**22) as ws:
+            async with websockets.connect(url, ping_interval=20, ping_timeout=20, **WS_COMMON_KW) as ws:
                 state.stream_ok["binance-f"] = True
                 backoff = 1.0
-                log.info("[binance-f] connected (%d streams)", len(CRYPTO_SYMS))
+                log.info("[binance-f] connected (%d depth5@100ms streams)", len(CRYPTO_SYMS))
                 async for raw in ws:
                     if stop.is_set():
                         break
@@ -271,11 +255,15 @@ async def run_binance_f(state: State, stop: asyncio.Event) -> None:
                     if sym.endswith("USDT"):
                         cs = sym[:-4]
                         if cs in CRYPTO_SET:
-                            state.update_bbo(
-                                "binance-f", cs,
-                                safe_float(d.get("b")), safe_float(d.get("a")),
-                                safe_float(d.get("B")), safe_float(d.get("A")),
-                            )
+                            bids = d.get("b")
+                            asks = d.get("a")
+                            if bids and asks:
+                                b0, a0 = bids[0], asks[0]
+                                state.update_bbo(
+                                    "binance-f", cs,
+                                    safe_float(b0[0]), safe_float(a0[0]),
+                                    safe_float(b0[1]), safe_float(a0[1]),
+                                )
         except Exception as exc:
             state.stream_ok["binance-f"] = False
             log.warning("[binance-f] disconnected: %s", exc)
@@ -311,7 +299,7 @@ async def run_hyperliquid(state: State, session: aiohttp.ClientSession, stop: as
     backoff = 1.0
     while not stop.is_set():
         try:
-            async with websockets.connect("wss://api.hyperliquid.xyz/ws", ping_interval=20, ping_timeout=20, max_size=2**23) as ws:
+            async with websockets.connect("wss://api.hyperliquid.xyz/ws", ping_interval=20, ping_timeout=20, **WS_COMMON_KW) as ws:
                 for _, wire, _ in hl_coins:
                     await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "bbo", "coin": wire}}))
                 state.stream_ok["hl-main"] = True
@@ -363,7 +351,7 @@ async def run_bulk(state: State, session: aiohttp.ClientSession, stop: asyncio.E
     backoff = 1.0
     while not stop.is_set():
         try:
-            async with websockets.connect("wss://mainnet-ws1.bulk.trade", ping_interval=20, ping_timeout=20, max_size=2**22) as ws:
+            async with websockets.connect("wss://mainnet-ws1.bulk.trade", ping_interval=20, ping_timeout=20, **WS_COMMON_KW) as ws:
                 subs = []
                 for n in natives:
                     subs.append({"type": "l2Snapshot", "symbol": n, "nlevels": 5})
@@ -419,47 +407,37 @@ async def run_arcus(state: State, session: aiohttp.ClientSession, stop: asyncio.
 
     backoff = 1.0
     while not stop.is_set():
-        books: dict[str, L2MiniBook] = {m: L2MiniBook() for m in markets}
         try:
-            async with websockets.connect("wss://api.arcus.xyz/v1/ws", ping_interval=20, ping_timeout=20, max_size=2**23) as ws:
+            async with websockets.connect("wss://api.arcus.xyz/v1/ws", ping_interval=20, ping_timeout=20, **WS_COMMON_KW) as ws:
                 for mid in markets:
                     await ws.send(json.dumps({
                         "type": "subscribe",
-                        "channel": "l2OrderbookUpdates",
+                        "channel": "bbo",
                         "id": mid,
-                        "nLevels": 20,
                     }))
                 state.stream_ok["arcus"] = True
                 backoff = 1.0
-                log.info("[arcus] connected (%d markets)", len(markets))
+                log.info("[arcus] connected (%d bbo markets)", len(markets))
                 async for raw in ws:
                     if stop.is_set():
                         break
                     msg = json.loads(raw)
                     t = msg.get("type")
-                    if t not in ("subscribed", "channel_data"):
+                    if t not in ("subscribed", "channel_data") or msg.get("channel") != "bbo":
                         continue
                     mid = msg.get("id")
                     cs = markets.get(mid)
                     if not cs:
                         continue
                     contents = msg.get("contents") or {}
-                    def _lvls(key: str) -> list[tuple[float, float]]:
-                        out = []
-                        for row in contents.get(key) or []:
-                            if isinstance(row, list) and len(row) >= 2:
-                                out.append((safe_float(row[0]), safe_float(row[1])))
-                            elif isinstance(row, dict):
-                                out.append((safe_float(row.get("price")), safe_float(row.get("size"))))
-                        return out
-                    bk = books[mid]
-                    if t == "subscribed":
-                        bk.apply_snapshot(_lvls("bids"), _lvls("asks"))
-                    else:
-                        bk.apply_delta(_lvls("bids"), _lvls("asks"))
-                    bbo = bk.bbo()
-                    if bbo:
-                        state.update_bbo("arcus", cs, *bbo)
+                    bb = contents.get("bestBid")
+                    ba = contents.get("bestAsk")
+                    if isinstance(bb, dict) and isinstance(ba, dict):
+                        state.update_bbo(
+                            "arcus", cs,
+                            safe_float(bb.get("price")), safe_float(ba.get("price")),
+                            safe_float(bb.get("size")), safe_float(ba.get("size")),
+                        )
         except Exception as exc:
             state.stream_ok["arcus"] = False
             log.warning("[arcus] disconnected: %s", exc)
@@ -486,9 +464,8 @@ async def run_lighter(venue: str, rest_url: str, ws_url: str, state: State, sess
 
     backoff = 1.0
     while not stop.is_set():
-        books: dict[int, L2MiniBook] = {m: L2MiniBook() for m in id_to_sym}
         try:
-            async with websockets.connect(ws_url, ping_interval=20, ping_timeout=20, max_size=2**23) as ws:
+            async with websockets.connect(ws_url, ping_interval=20, ping_timeout=20, **WS_COMMON_KW) as ws:
                 async for raw in ws:
                     if stop.is_set():
                         break
@@ -496,13 +473,13 @@ async def run_lighter(venue: str, rest_url: str, ws_url: str, state: State, sess
                     mtype = msg.get("type")
                     if mtype == "connected":
                         for mid in id_to_sym:
-                            await ws.send(json.dumps({"type": "subscribe", "channel": f"order_book/{mid}"}))
+                            await ws.send(json.dumps({"type": "subscribe", "channel": f"ticker/{mid}"}))
                         state.stream_ok[venue] = True
                         backoff = 1.0
-                        log.info("[%s] connected (%d markets)", venue, len(id_to_sym))
+                        log.info("[%s] connected (%d ticker markets)", venue, len(id_to_sym))
                     elif mtype == "ping":
                         await ws.send(json.dumps({"type": "pong"}))
-                    elif mtype in ("subscribed/order_book", "update/order_book"):
+                    elif mtype in ("subscribed/ticker", "update/ticker"):
                         ch = str(msg.get("channel", ""))
                         if ":" in ch:
                             mid = int(ch.split(":")[-1])
@@ -513,17 +490,17 @@ async def run_lighter(venue: str, rest_url: str, ws_url: str, state: State, sess
                         cs = id_to_sym.get(mid)
                         if not cs:
                             continue
-                        ob = msg.get("order_book") or {}
-                        bids = [(safe_float(x.get("price")), safe_float(x.get("size"))) for x in (ob.get("bids") or [])]
-                        asks = [(safe_float(x.get("price")), safe_float(x.get("size"))) for x in (ob.get("asks") or [])]
-                        bk = books[mid]
-                        if mtype == "subscribed/order_book":
-                            bk.apply_snapshot(bids, asks)
-                        else:
-                            bk.apply_delta(bids, asks)
-                        bbo = bk.bbo()
-                        if bbo:
-                            state.update_bbo(venue, cs, *bbo)
+                        tk = msg.get("ticker")
+                        if not isinstance(tk, dict):
+                            continue
+                        b = tk.get("b")
+                        a = tk.get("a")
+                        if isinstance(b, dict) and isinstance(a, dict):
+                            state.update_bbo(
+                                venue, cs,
+                                safe_float(b.get("price")), safe_float(a.get("price")),
+                                safe_float(b.get("size")), safe_float(a.get("size")),
+                            )
         except Exception as exc:
             state.stream_ok[venue] = False
             log.warning("[%s] disconnected: %s", venue, exc)
@@ -566,18 +543,44 @@ async def run_popdex(state: State, session: aiohttp.ClientSession, stop: asyncio
     venue_syms = list(sym_map.keys())
     backoff = 1.0
     while not stop.is_set():
+        ping_task: asyncio.Task[None] | None = None
         try:
-            async with websockets.connect("wss://ws.popdex.xyz/v1/ws/public", ping_interval=20, ping_timeout=20, max_size=2**22) as ws:
+            # PopDEX enforces an application-level text "ping" / "pong" heartbeat (~120s idle timeout)
+            async with websockets.connect(
+                "wss://ws.popdex.xyz/v1/ws/public",
+                ping_interval=None,
+                ping_timeout=None,
+                **WS_COMMON_KW,
+            ) as ws:
                 for i in range(0, len(venue_syms), 15):
                     args = [{"category": "Futures", "topic": "books5", "symbol": s} for s in venue_syms[i : i + 15]]
                     await ws.send(json.dumps({"op": "subscribe", "args": args}))
                 state.stream_ok["popdex"] = True
                 backoff = 1.0
                 log.info("[popdex] connected (%d markets)", len(venue_syms))
-                async for raw in ws:
-                    if stop.is_set():
-                        break
-                    msg = json.loads(raw)
+
+                async def _popdex_ping_loop() -> None:
+                    try:
+                        while not stop.is_set():
+                            await asyncio.sleep(25.0)
+                            await ws.send("ping")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        try:
+                            await ws.close()
+                        except Exception:
+                            pass
+
+                ping_task = asyncio.create_task(_popdex_ping_loop())
+                while not stop.is_set():
+                    raw = await asyncio.wait_for(ws.recv(), timeout=75.0)
+                    if isinstance(raw, bytes):
+                        raw = raw.decode("utf-8", "ignore")
+                    trimmed = raw.strip()
+                    if not trimmed or trimmed == "pong":
+                        continue
+                    msg = json.loads(trimmed)
                     data = msg.get("data")
                     if not isinstance(data, dict):
                         continue
@@ -597,6 +600,13 @@ async def run_popdex(state: State, session: aiohttp.ClientSession, stop: asyncio
         except Exception as exc:
             state.stream_ok["popdex"] = False
             log.warning("[popdex] disconnected: %s", exc)
+        finally:
+            if ping_task is not None:
+                ping_task.cancel()
+                try:
+                    await ping_task
+                except BaseException:
+                    pass
         await asyncio.sleep(backoff)
         backoff = min(backoff * 2, 30.0)
 
@@ -740,12 +750,15 @@ async def run_sampler_loop(state: State, writer: DailyGzWriter, stop: asyncio.Ev
                 if not b or now - b[4] > 5000:
                     continue
                 m = 0.5 * (b[0] + b[1])
+                spread_bps = ((b[1] - b[0]) / m * 1e4) if m > 0 else 0.0
                 if v == "popdex":
                     m *= state.usdt_usd
                 elif v == "lighter-rh":
                     m *= 1.0 + state.usdg_bps / 1e4
                 dev_bps = (m / ref_mid - 1.0) * 1e4
-                if abs(dev_bps) >= 20.0:
+                # Guard against 1-tick wide-spread markets (e.g. Arcus SUI ~18bp tick) flooding false wicks
+                wick_thresh_bps = max(20.0, 2.0 * spread_bps)
+                if abs(dev_bps) >= wick_thresh_bps:
                     last_e = state.last_event_ts_ms.get((v, sym), 0)
                     if now - last_e >= 250:
                         state.last_event_ts_ms[(v, sym)] = now
@@ -784,6 +797,21 @@ async def run_sampler_loop(state: State, writer: DailyGzWriter, stop: asyncio.Ev
                     "b": books_out,
                 })
                 state.records_written += 1
+
+
+async def run_memory_hygiene(stop: asyncio.Event) -> None:
+    """Periodically collect cycles and trim glibc brk heap pages back to the OS."""
+    while not stop.is_set():
+        for _ in range(300):
+            if stop.is_set():
+                return
+            await asyncio.sleep(1.0)
+        gc.collect()
+        if _MALLOC_TRIM is not None:
+            try:
+                _MALLOC_TRIM(0)
+            except Exception:
+                pass
 
 
 async def start_health_server(state: State) -> aiohttp.web.AppRunner:
@@ -841,6 +869,7 @@ async def main() -> None:
             asyncio.create_task(run_popdex(state, session, stop)),
             asyncio.create_task(poll_funding_and_fx(state, writer, session, stop)),
             asyncio.create_task(run_sampler_loop(state, writer, stop)),
+            asyncio.create_task(run_memory_hygiene(stop)),
         ]
         await stop.wait()
         log.info("[main] shutting down gracefully...")
@@ -854,4 +883,10 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
+    try:
+        import uvloop
+        uvloop.install()
+        log.info("[main] uvloop enabled")
+    except Exception:
+        pass
     asyncio.run(main())

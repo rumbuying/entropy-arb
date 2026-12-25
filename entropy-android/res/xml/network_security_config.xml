@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Allow custom LAN http:// backends when explicitly configured in settings -->
+    <base-config cleartextTrafficPermitted="true" />
+    <!-- Never allow cleartext HTTP to the production console host -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">taoli.coinfetcher.xyz</domain>
+    </domain-config>
+</network-security-config>

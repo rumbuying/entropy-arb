@@ -41,16 +41,18 @@ ARB_API_URL = "http://127.0.0.1:9101/api/state"
 VOL_API_URL = "http://127.0.0.1:8795/api/status"
 GRID_STATUS_URL = "http://127.0.0.1:8789/api/status"
 GRID_LIST_URL = "http://127.0.0.1:8789/api/grids"
+MEV_STATE_URL = "http://127.0.0.1:9103/api/state"
 
-CATEGORIES = ("portfolio", "arb", "vol", "grid")
+CATEGORIES = ("portfolio", "arb", "vol", "grid", "mev")
 CATEGORY_LABELS = {
     "portfolio": "整体账户",
     "arb": "套利 (Arb)",
     "vol": "刷量 (Vol)",
     "grid": "网格 (Grid)",
+    "mev": "清算 (MEV)",
 }
 
-# Deduplicated 8 real capital pools (Bulk split into independent Grid vs Arb+Vol wallets on 2026-12-20)
+# Deduplicated real capital pools (8 perp exchange pools + 2 on-chain MEV liquidation pools)
 VENUE_LABELS = {
     "arcus": "Arcus (套利+刷量)",
     "bulk": "Bulk-Grid (网格独立)",
@@ -60,6 +62,10 @@ VENUE_LABELS = {
     "lighter-rh": "Lighter-RH (套利+刷量)",
     "hl-grid": "Hyperliquid (网格独立)",
     "popdex": "PopDEX (套利+刷量)",
+    "backpack": "Backpack (套利独立)",
+    "ondo": "Ondo (套利独立)",
+    "mev-hyperevm": "HyperEVM 清算 (钱包+合约)",
+    "mev-base": "Base 清算 (钱包+合约)",
 }
 
 # Exact epoch-us boundary when perp-arb-rs switched VenueId::Bulk from shared Grid Bulk wallet to dedicated Bulk-Arb wallet
@@ -72,9 +78,12 @@ CARRY_CLOSE_LOG_RE = re.compile(
 ARB_CLOSE_REASON_CN = {
     "apr_decay": "费率衰减",
     "apr_decay_live": "持续低息",
+    "apr_decay_zombie": "僵尸仓释放",
     "basis_take_profit": "基差止盈",
+    "low_apr_take_profit": "低息止盈",
     "smart_rotation": "智能换仓",
     "funding_flip": "费率反转",
+    "funding_flip_severe": "持续重度反转",
     "liq_distance_guard": "强平保护",
     "low_venue_margin_guard": "保证金保护",
     "short_squeeze_guard": "防爆空保护",
@@ -118,7 +127,7 @@ def collapse_arb_venues(raw_venues: dict) -> dict[str, float]:
             continue
         if not math.isfinite(val):
             continue
-        if k in ("entropy-io", "hl-main", "hl-arb"):
+        if k in ("entropy-io", "hl-main", "hl-xyz", "hl-arb"):
             hl_sum += val
             has_hl = True
         elif k in ("lighter", "lighter-main"):
@@ -226,13 +235,21 @@ class LedgerStore:
                 """
             )
             self.conn.commit()
-            try:
-                self.conn.execute(
-                    "ALTER TABLE snapshots ADD COLUMN grid_marks_json TEXT NOT NULL DEFAULT '{}'"
-                )
-                self.conn.commit()
-            except sqlite3.OperationalError:
-                pass
+            for alter_sql in (
+                "ALTER TABLE snapshots ADD COLUMN grid_marks_json TEXT NOT NULL DEFAULT '{}'",
+                "ALTER TABLE snapshots ADD COLUMN mev_equity_usd REAL",
+                "ALTER TABLE snapshots ADD COLUMN mev_claimable_usd REAL",
+                "ALTER TABLE snapshots ADD COLUMN mev_cum_profit_usd REAL",
+                "ALTER TABLE snapshots ADD COLUMN mev_cum_volume_usd REAL",
+                "ALTER TABLE snapshots ADD COLUMN mev_cum_trades INTEGER",
+                "ALTER TABLE snapshots ADD COLUMN mev_wallet_usd REAL",
+                "ALTER TABLE snapshots ADD COLUMN mev_detail_json TEXT NOT NULL DEFAULT '{}'",
+            ):
+                try:
+                    self.conn.execute(alter_sql)
+                    self.conn.commit()
+                except sqlite3.OperationalError:
+                    pass
 
     def set_cached_price(self, venue: str, symbol: str, ts_ms: int, price: float) -> None:
         hr_ms = (int(ts_ms) // 3_600_000) * 3_600_000
@@ -380,6 +397,18 @@ class LedgerStore:
             rows = self.conn.execute(
                 "SELECT date_cst, flow_type, category, venue, amount_usd FROM cash_flows"
             ).fetchall()
+        # Dedicated single-category venues: if a user logs a deposit/withdrawal under default
+        # `category='portfolio'`, auto-attribute it to its owning strategy category too so
+        # category PnL (e.g. `arb` on Backpack/Ondo) never shows a fake capital-addition spike.
+        dedicated_cat = {
+            "backpack": "arb",
+            "ondo": "arb",
+            "hl-arb": "arb",
+            "hl-grid": "grid",
+            "bulk": "grid",
+            "mev-hyperevm": "mev",
+            "mev-base": "mev",
+        }
         for r in rows:
             d = r["date_cst"]
             ft = r["flow_type"]
@@ -390,12 +419,16 @@ class LedgerStore:
                 deps[(d, cat)] += amt
                 if cat != "portfolio":
                     deps[(d, "portfolio")] += amt
+                elif vslug in dedicated_cat:
+                    deps[(d, dedicated_cat[vslug])] += amt
                 if vslug:
                     venue_deps[(d, vslug)] += amt
             elif ft == "withdrawal":
                 deps[(d, cat)] -= amt
                 if cat != "portfolio":
                     deps[(d, "portfolio")] -= amt
+                elif vslug in dedicated_cat:
+                    deps[(d, dedicated_cat[vslug])] -= amt
                 if vslug:
                     venue_deps[(d, vslug)] -= amt
             elif ft == "adjustment":
@@ -412,7 +445,9 @@ class LedgerStore:
         vol = _http_json(VOL_API_URL, timeout=2.5)
         grid_st = _http_json(GRID_STATUS_URL, timeout=2.5)
         grid_ls = _http_json(GRID_LIST_URL, timeout=2.5)
-        if not any([arb, vol, grid_st]):
+        mev_he = _http_json(f"{MEV_STATE_URL}?chain=hyperevm", timeout=2.5)
+        mev_bs = _http_json(f"{MEV_STATE_URL}?chain=base", timeout=2.5)
+        if not any([arb, vol, grid_st, mev_he, mev_bs]):
             return None
 
         ts = now_ms()
@@ -473,11 +508,67 @@ class LedgerStore:
                 ("lighter-main", "lighter-main"),
                 ("lighter-rh", "lighter-rh"),
                 ("popdex", "popdex"),
+                ("backpack", "backpack"),
+                ("ondo", "ondo"),
             ):
                 if dst_k not in venues:
                     val = float((arb_v.get(src_k) or {}).get("current") or 0.0)
                     if val > 0:
                         venues[dst_k] = val
+
+        # 4. From hyperevm-mev-web (HyperEVM + Base on-chain liquidation wallets + claimable profits)
+        mev_equity_usd: float | None = None
+        mev_claimable_usd: float | None = None
+        mev_cum_profit_usd: float | None = None
+        mev_cum_volume_usd: float | None = None
+        mev_cum_trades: int | None = None
+        mev_wallet_usd: float | None = None
+        mev_detail: dict[str, Any] = {}
+        mev_has_any = False
+        for ckey, vslug, st_obj in (
+            ("hyperevm", "mev-hyperevm", mev_he),
+            ("base", "mev-base", mev_bs),
+        ):
+            if not isinstance(st_obj, dict):
+                continue
+            oc = st_obj.get("onchain") or {}
+            if not oc.get("rpc_ok"):
+                continue
+            mev_has_any = True
+            w_usd = float(oc.get("wallet_usd") or 0.0)
+            c_usd = float(oc.get("total_claimable_usd") or 0.0)
+            p_usd = float(oc.get("liquidations_profit_usd") or 0.0)
+            liqs = oc.get("liquidations") or []
+            vol_usd = sum(float(x.get("repaid_usd") or 0.0) for x in liqs)
+            cnt = int(oc.get("liquidations_count") or 0)
+            eq_c = w_usd + c_usd
+            if eq_c > 0.0:
+                venues[vslug] = eq_c
+            ch_meta = st_obj.get("chain") or {}
+            sc = st_obj.get("scanner") or {}
+            ls = sc.get("lending") or {}
+            mev_detail[ckey] = {
+                "venue": vslug,
+                "label": str(ch_meta.get("label") or ckey),
+                "native_symbol": str(ch_meta.get("native_symbol") or ""),
+                "wallet_native": round(float(oc.get("wallet_native") or 0.0), 6),
+                "wallet_usd": round(w_usd, 4),
+                "claimable_usd": round(c_usd, 4),
+                "equity_usd": round(eq_c, 4),
+                "profit_usd": round(p_usd, 4),
+                "volume_usd": round(vol_usd, 2),
+                "trades": cnt,
+                "live_armed": bool(st_obj.get("live_armed")),
+                "hot_count": int(ls.get("hot_count") or 0),
+                "watch_count": int(ls.get("watch_count") or 0),
+            }
+        if mev_has_any:
+            mev_wallet_usd = sum(d["wallet_usd"] for d in mev_detail.values())
+            mev_claimable_usd = sum(d["claimable_usd"] for d in mev_detail.values())
+            mev_equity_usd = sum(d["equity_usd"] for d in mev_detail.values())
+            mev_cum_profit_usd = sum(d["profit_usd"] for d in mev_detail.values())
+            mev_cum_volume_usd = sum(d["volume_usd"] for d in mev_detail.values())
+            mev_cum_trades = sum(int(d["trades"]) for d in mev_detail.values())
 
         portfolio_eq = sum(venues.values())
 
@@ -548,8 +639,10 @@ class LedgerStore:
                     arb_isolated_equity_usd, arb_raw_equity_usd, arb_vol_offset_usd,
                     vol_cum_net_pnl_usd, vol_cum_vol_usd, vol_cum_fees_usd, vol_open_oi_usd,
                     grid_net_pnl_usd, grid_realized_usd, grid_fees_usd, grid_funding_usd,
-                    grid_unrealized_usd, grid_marks_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    grid_unrealized_usd, grid_marks_json,
+                    mev_equity_usd, mev_claimable_usd, mev_cum_profit_usd,
+                    mev_cum_volume_usd, mev_cum_trades, mev_wallet_usd, mev_detail_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ts,
@@ -569,6 +662,13 @@ class LedgerStore:
                     grid_fund,
                     grid_unreal,
                     json.dumps(grid_marks, sort_keys=True),
+                    mev_equity_usd,
+                    mev_claimable_usd,
+                    mev_cum_profit_usd,
+                    mev_cum_volume_usd,
+                    mev_cum_trades,
+                    mev_wallet_usd,
+                    json.dumps(mev_detail, sort_keys=True),
                 ),
             )
             self.conn.commit()
@@ -581,6 +681,7 @@ class LedgerStore:
             "arb_vol_offset_usd": arb_vol_off,
             "vol_cum_net_pnl_usd": vol_cum_pnl,
             "grid_net_pnl_usd": grid_net,
+            "mev_equity_usd": mev_equity_usd,
         }
 
     # ==================== Historical Backfill & Daily Materialization ====================
@@ -619,7 +720,7 @@ class LedgerStore:
                             # Filter transient REST 429 drops (< $50 on active pool) or partial <2 venues
                             if len(iso_v) < 2 or tot < 100.0:
                                 continue
-                            if any(val < 50.0 for k, val in iso_v.items() if k != "popdex"):
+                            if any(val < 50.0 for k, val in iso_v.items() if k not in ("popdex", "backpack", "ondo")):
                                 continue
                             # Reconstruct raw venues when vol_offset is logged (keep iso for arb PnL)
                             raw_v = dict(iso_v)
@@ -1063,14 +1164,106 @@ class LedgerStore:
 
         return dict(out), grid_venue_bounds
 
+    def _collect_mev_history(self) -> dict[str, dict[str, Any]]:
+        """Compute daily MEV liquidation PnL (HyperEVM + Base) from snapshots.
+
+        Chained per-chain (`mev-hyperevm`, `mev-base`) so onboarding a new chain mid-day
+        produces $0 fake PnL, while subsequent on-chain liquidation profit (`realized`) and
+        Gas wallet MTM fluctuations (`unreal_delta`) reconcile 100% with `portfolio`.
+        """
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT date_cst, ts_ms, mev_equity_usd, mev_claimable_usd,
+                       mev_cum_profit_usd, mev_cum_volume_usd, mev_cum_trades,
+                       mev_wallet_usd, mev_detail_json
+                FROM snapshots
+                WHERE mev_equity_usd IS NOT NULL
+                ORDER BY ts_ms ASC
+                """
+            ).fetchall()
+        if not rows:
+            return {}
+
+        by_day: dict[str, list[sqlite3.Row]] = defaultdict(list)
+        for r in rows:
+            by_day[r["date_cst"]].append(r)
+
+        out: dict[str, dict[str, Any]] = {}
+        prev_v: dict[str, float] = {}
+        prev_profit: float | None = None
+        prev_vol: float | None = None
+        prev_trades: int | None = None
+
+        for d in sorted(by_day.keys()):
+            day_rows = by_day[d]
+            first_v: dict[str, float] = {}
+            last_v: dict[str, float] = {}
+            for r in day_rows:
+                try:
+                    det = json.loads(r["mev_detail_json"] or "{}")
+                except Exception:
+                    det = {}
+                cur_v: dict[str, float] = {}
+                if isinstance(det, dict) and det:
+                    for ck, cd in det.items():
+                        if isinstance(cd, dict):
+                            vslug = str(cd.get("venue") or f"mev-{ck}")
+                            eq_c = float(cd.get("equity_usd") or 0.0)
+                            if eq_c > 0.0:
+                                cur_v[vslug] = eq_c
+                elif float(r["mev_equity_usd"] or 0.0) > 0.0:
+                    cur_v["mev-hyperevm"] = float(r["mev_equity_usd"])
+                for vk, val in cur_v.items():
+                    if vk not in first_v:
+                        first_v[vk] = prev_v.get(vk, val)
+                    last_v[vk] = val
+
+            first_r = day_rows[0]
+            last_r = day_rows[-1]
+            start_profit = prev_profit if prev_profit is not None else float(first_r["mev_cum_profit_usd"] or 0.0)
+            end_profit = float(last_r["mev_cum_profit_usd"] or 0.0)
+            start_vol = prev_vol if prev_vol is not None else float(first_r["mev_cum_volume_usd"] or 0.0)
+            end_vol = float(last_r["mev_cum_volume_usd"] or 0.0)
+            start_trades = prev_trades if prev_trades is not None else int(first_r["mev_cum_trades"] or 0)
+            end_trades = int(last_r["mev_cum_trades"] or 0)
+
+            open_eq = sum(first_v[k] for k in last_v if k in first_v)
+            close_eq = sum(last_v.values())
+            raw_pnl = sum(last_v[k] - first_v[k] for k in last_v if k in first_v)
+            realized = max(0.0, end_profit - start_profit)
+            unreal_delta = raw_pnl - realized
+            vol_delta = max(0.0, end_vol - start_vol)
+            trades_delta = max(0, end_trades - start_trades)
+
+            prev_v.update(last_v)
+            prev_profit = end_profit
+            prev_vol = end_vol
+            prev_trades = end_trades
+
+            out[d] = {
+                "open_eq": open_eq,
+                "close_eq": close_eq,
+                "pnl": raw_pnl,
+                "realized": realized,
+                "unreal_delta": unreal_delta,
+                "fees": 0.0,
+                "funding": 0.0,
+                "volume": vol_delta,
+                "trades": trades_delta,
+                "venues_close": last_v,
+            }
+        return out
+
     def rebuild_daily_ledger(self) -> int:
-        """Re-compute and materialize `daily_ledger` for all dates across all 4 categories."""
+        """Re-compute and materialize `daily_ledger` for all dates across all 5 categories."""
         arb_daily, arb_v_bounds = self._collect_arb_history()
         vol_daily = self._collect_vol_history()
         grid_daily, grid_v_bounds = self._collect_grid_history()
+        mev_daily = self._collect_mev_history()
         deps_map, adjs_map, venue_deps_map = self._cash_flows_by_date()
 
-        # Also read our own deduplicated portfolio snapshots (6 pools)
+        # Also read our own deduplicated portfolio snapshots (all pools)
         with self._lock:
             snap_rows = self.conn.execute(
                 "SELECT date_cst, ts_ms, portfolio_equity_usd, venues_json FROM snapshots ORDER BY ts_ms ASC"
@@ -1088,6 +1281,7 @@ class LedgerStore:
             set(arb_daily.keys())
             | set(vol_daily.keys())
             | set(grid_daily.keys())
+            | set(mev_daily.keys())
             | set(snap_by_day.keys())
             | {d for (d, _) in deps_map.keys()}
             | {d for (d, _) in adjs_map.keys()}
@@ -1170,7 +1364,31 @@ class LedgerStore:
                     ts_now,
                 ))
 
-            # --- 4. PORTFOLIO (6-Pool Deduplicated Overall Account) ---
+            # --- 4. MEV (HyperEVM + Base Atomic Flash-Liquidation) ---
+            m = mev_daily.get(d)
+            m_dep = deps_map.get((d, "mev"), 0.0)
+            m_adj = adjs_map.get((d, "mev"), 0.0)
+            if m or abs(m_dep) > 1e-9 or abs(m_adj) > 1e-9:
+                open_eq = m["open_eq"] if m else 0.0
+                close_eq = m["close_eq"] if m else 0.0
+                pnl = (m["pnl"] if m else 0.0) - m_dep + m_adj
+                cap = open_eq + max(0.0, m_dep)
+                roi = (pnl / cap * 100.0) if cap > 10.0 else 0.0
+                rows_to_upsert.append((
+                    d, "mev", open_eq, close_eq, m_dep, m_adj, pnl,
+                    (m["realized"] if m else 0.0) + m_adj,
+                    (m["unreal_delta"] if m else 0.0) - m_dep,
+                    0.0,
+                    0.0,
+                    m["volume"] if m else 0.0,
+                    m["trades"] if m else 0,
+                    roi,
+                    json.dumps(m["venues_close"] if m else {}, sort_keys=True),
+                    "auto",
+                    ts_now,
+                ))
+
+            # --- 5. PORTFOLIO (All-Pool Deduplicated Overall Account) ---
             p_first: dict[str, float] = {}
             p_last: dict[str, float] = {}
 
@@ -1182,8 +1400,15 @@ class LedgerStore:
                         if vk not in p_first:
                             if vk in portfolio_prev_venues:
                                 p_first[vk] = portfolio_prev_venues[vk]
-                            elif abs(venue_deps_map.get((d, vk), 0.0)) > 1e-6:
-                                # Newly onboarded pool with explicit initial deposit: open at $0 so (close - 0 - deposit) = true PnL!
+                            elif (
+                                venue_deps_map.get((d, vk), 0.0) > 1e-6
+                                and val >= venue_deps_map.get((d, vk), 0.0) * 0.85
+                            ):
+                                # Newly onboarded pool whose first snapshot ALREADY includes the explicit
+                                # initial deposit (e.g. bulk-arb $850): open at $0 so (close - 0 - dep) = true PnL!
+                                # If the pool first appeared with a smaller pre-existing balance (e.g. Backpack $21.31)
+                                # BEFORE a later top-up (+$71.60), keep p_first[vk] = val so the pre-existing balance
+                                # is NOT miscounted as profit!
                                 p_first[vk] = 0.0
                             else:
                                 p_first[vk] = val
@@ -1224,8 +1449,8 @@ class LedgerStore:
 
                 tot_fees = (a["fees"] if a else 0.0) + (v["fees"] if v else 0.0) + (g["fees"] if g else 0.0)
                 tot_fund = (a["funding"] if a else 0.0) + (v["funding"] if v else 0.0) + (g["funding"] if g else 0.0)
-                tot_vol = (a["volume"] if a else 0.0) + (v["volume"] if v else 0.0) + (g["volume"] if g else 0.0)
-                tot_trades = (a["trades"] if a else 0) + (v["trades"] if v else 0) + (g["trades"] if g else 0)
+                tot_vol = (a["volume"] if a else 0.0) + (v["volume"] if v else 0.0) + (g["volume"] if g else 0.0) + (m["volume"] if m else 0.0)
+                tot_trades = (a["trades"] if a else 0) + (v["trades"] if v else 0) + (g["trades"] if g else 0) + (m["trades"] if m else 0)
                 rows_to_upsert.append((
                     d, "portfolio", open_eq, close_eq, p_dep, p_adj, pnl, pnl, 0.0,
                     tot_fees, tot_fund, tot_vol, tot_trades, roi,
@@ -1434,11 +1659,12 @@ class LedgerStore:
                         "active_days": 0,
                     }
 
-            # Reconciliation gap: portfolio PnL minus sum(arb + vol + grid)
+            # Reconciliation gap: portfolio PnL minus sum(arb + vol + grid + mev)
             strat_sum = (
                 cats_data["arb"]["pnl_usd"]
                 + cats_data["vol"]["pnl_usd"]
                 + cats_data["grid"]["pnl_usd"]
+                + cats_data["mev"]["pnl_usd"]
             )
             reconcile_gap = cats_data["portfolio"]["pnl_usd"] - strat_sum
             periods_out.append(
@@ -1560,6 +1786,8 @@ class LedgerStore:
             "vol_volume_usd",
             "grid_pnl_usd",
             "grid_roi_pct",
+            "mev_pnl_usd",
+            "mev_trades_count",
             "strategy_sum_pnl_usd",
             "reconcile_gap_usd",
             "net_deposit_usd",
@@ -1573,6 +1801,7 @@ class LedgerStore:
             a = cats["arb"]
             v = cats["vol"]
             g = cats["grid"]
+            m = cats["mev"]
             w.writerow([
                 row["period"],
                 row["days_count"],
@@ -1585,6 +1814,8 @@ class LedgerStore:
                 v["volume_usd"],
                 g["pnl_usd"],
                 g["roi_pct"],
+                m["pnl_usd"],
+                m["trades_count"],
                 row["strategy_sum_pnl_usd"],
                 row["reconcile_gap_usd"],
                 p["net_deposit_usd"],
@@ -1951,6 +2182,67 @@ class LedgerStore:
             "sources": sources,
         }
 
+    def _mev_daily_attribution(
+        self, open_snap: dict | None, close_snap: dict | None, m_row: dict[str, Any]
+    ) -> dict[str, Any]:
+        liq_profit = float(m_row.get("realized_pnl_usd") or 0.0)
+        wallet_mtm = float(m_row.get("unrealized_pnl_delta_usd") or 0.0)
+        claimable_usd = float((close_snap or {}).get("mev_claimable_usd") or 0.0)
+        wallet_usd = float((close_snap or {}).get("mev_wallet_usd") or 0.0)
+        chains: dict[str, Any] = {}
+        try:
+            raw_det = (close_snap or {}).get("mev_detail_json")
+            if raw_det:
+                parsed = json.loads(raw_det)
+                if isinstance(parsed, dict):
+                    chains = parsed
+        except Exception:
+            chains = {}
+
+        chain_parts = []
+        for ck in ("hyperevm", "base"):
+            cd = chains.get(ck)
+            if isinstance(cd, dict):
+                lbl = cd.get("label") or ck
+                sym = cd.get("native_symbol") or ""
+                mode = "LIVE" if cd.get("live_armed") else "SHADOW"
+                chain_parts.append(
+                    f"{lbl}[{mode}] {float(cd.get('wallet_native') or 0.0):.4f} {sym} / 待提 ${float(cd.get('claimable_usd') or 0.0):.2f}"
+                )
+
+        sources = []
+        trades = int(m_row.get("trades_count") or 0)
+        if abs(liq_profit) >= 0.005 or trades > 0:
+            sources.append({
+                "label": f"链上闪电清算实收净利 ({trades}笔)",
+                "detail": f"双链合约累计待提 ${claimable_usd:.2f}" + (f" · {' | '.join(chain_parts)}" if chain_parts else ""),
+                "pnl_usd": round(liq_profit, 4),
+                "kind": "mev_realized",
+            })
+        if abs(wallet_mtm) >= 0.005:
+            sources.append({
+                "label": "双链 Gas 钱包市值变动",
+                "detail": " · ".join(chain_parts) if chain_parts else "HyperEVM (HYPE) + Base (ETH) Gas 币价波动",
+                "pnl_usd": round(wallet_mtm, 4),
+                "kind": "mev_gas_mtm",
+            })
+        if not sources:
+            sources.append({
+                "label": "零本金闪电清算待命 (0 笔成交)",
+                "detail": " · ".join(chain_parts) if chain_parts else "HyperEVM + Base 双链实时盯盘中",
+                "pnl_usd": round(float(m_row.get("pnl_usd") or 0.0), 4),
+                "kind": "mev_idle",
+            })
+
+        return {
+            "liq_profit_delta_usd": round(liq_profit, 4),
+            "wallet_mtm_delta_usd": round(wallet_mtm, 4),
+            "claimable_usd": round(claimable_usd, 4),
+            "wallet_usd": round(wallet_usd, 4),
+            "chains": chains,
+            "sources": sources,
+        }
+
     def get_daily_report(self, date_cst: str | None = None) -> dict[str, Any]:
         """Detailed single-day review report for Today / Yesterday / any historical CST date."""
         today = today_cst()
@@ -2014,6 +2306,8 @@ class LedgerStore:
                 "net_deposit_usd": round(float(r.get("net_deposit_usd") or 0.0), 4),
                 "adjustment_usd": round(float(r.get("adjustment_usd") or 0.0), 4),
                 "pnl_usd": round(float(r.get("pnl_usd") or 0.0), 4),
+                "realized_pnl_usd": round(float(r.get("realized_pnl_usd") or 0.0), 4),
+                "unrealized_pnl_delta_usd": round(float(r.get("unrealized_pnl_delta_usd") or 0.0), 4),
                 "roi_pct": round(float(r.get("roi_pct") or 0.0), 4),
                 "fees_usd": round(float(r.get("fees_usd") or 0.0), 4),
                 "funding_usd": round(float(r.get("funding_usd") or 0.0), 4),
@@ -2025,6 +2319,7 @@ class LedgerStore:
         a_row = _cat_row("arb")
         v_row = _cat_row("vol")
         g_row = _cat_row("grid")
+        m_row = _cat_row("mev")
 
         # Per-venue capital changes (open -> close, deposits separated from trading/transfer delta)
         open_v: dict[str, float] = {}
@@ -2053,6 +2348,23 @@ class LedgerStore:
                 venue_dep[vslug] += abs(amt)
             elif fl.get("flow_type") == "withdrawal":
                 venue_dep[vslug] -= abs(amt)
+
+        # For pools onboarded mid-day (not in previous day's close and no explicit deposit cashflow),
+        # seed their opening balance from their first appearance on this day so venues_table
+        # matches daily_ledger without showing a fake +$157 trading gain on onboarding day.
+        if day_snaps:
+            first_seen_day: dict[str, float] = {}
+            for s in day_snaps:
+                try:
+                    vj = json.loads(s.get("venues_json") or "{}")
+                except Exception:
+                    continue
+                for vk, val in vj.items():
+                    if vk not in first_seen_day:
+                        first_seen_day[vk] = float(val)
+            for vk, val in first_seen_day.items():
+                if vk not in open_v and abs(venue_dep.get(vk, 0.0)) <= 1e-6:
+                    open_v[vk] = val
 
         all_venues = sorted(
             set(open_v.keys()) | set(close_v.keys()) | set(venue_dep.keys()),
@@ -2143,21 +2455,35 @@ class LedgerStore:
             sampled = snap_venues[::step]
             if sampled[-1] is not snap_venues[-1]:
                 sampled.append(snap_venues[-1])
-            for ts_ms, eq_raw, _ in sampled:
+            # Per-venue baseline so mid-day newly-onboarded pools (e.g. mev-hyperevm / mev-base)
+            # seed at their initial balance and NEVER produce a fake spike in the intraday curve!
+            base_v_intraday: dict[str, float] = {k: float(v) for k, v in open_v.items()}
+            for ts_ms, eq_raw, vj in sampled:
                 cum_dep = sum(amt for fts, amt in eff_flows if fts <= ts_ms)
-                adj_pnl = eq_raw - base_eq - cum_dep
+                if vj:
+                    for vk, val in vj.items():
+                        if vk not in base_v_intraday:
+                            if abs(venue_dep.get(vk, 0.0)) > 1e-6:
+                                base_v_intraday[vk] = 0.0
+                            else:
+                                base_v_intraday[vk] = float(val)
+                    raw_delta_pt = sum(float(vj[k]) - base_v_intraday[k] for k in vj if k in base_v_intraday)
+                    adj_pnl = raw_delta_pt - cum_dep
+                else:
+                    adj_pnl = eq_raw - base_eq - cum_dep
                 intraday_series.append([
                     ts_ms,
                     round(eq_raw, 2),
                     round(adj_pnl, 2),
                 ])
 
-        # Concrete PnL attribution for the 3 engines
+        # Concrete PnL attribution for all 4 engines
         arb_attr = self._arb_daily_attribution(target, start_ms, end_ms, a_row["pnl_usd"])
         vol_attr = self._vol_daily_attribution(start_ms, end_ms)
         grid_attr = self._grid_daily_attribution(start_ms, end_ms, open_snap, close_snap, g_row["pnl_usd"])
+        mev_attr = self._mev_daily_attribution(open_snap, close_snap, m_row)
 
-        # Unified Top PnL Drivers across all 3 engines
+        # Unified Top PnL Drivers across all 4 engines
         drivers = []
         for s in arb_attr["sources"]:
             drivers.append({"service": "arb", "service_label": "套利", "title": s["label"], "detail": s["detail"], "pnl_usd": s["pnl_usd"]})
@@ -2165,6 +2491,9 @@ class LedgerStore:
             drivers.append({"service": "vol", "service_label": "刷量", "title": s["label"], "detail": s["detail"], "pnl_usd": s["pnl_usd"]})
         for s in grid_attr["sources"]:
             drivers.append({"service": "grid", "service_label": "网格", "title": s["label"], "detail": s["detail"], "pnl_usd": s["pnl_usd"]})
+        for s in mev_attr["sources"]:
+            if abs(float(s.get("pnl_usd") or 0.0)) >= 0.005 or s.get("kind") == "mev_realized":
+                drivers.append({"service": "mev", "service_label": "清算", "title": s["label"], "detail": s["detail"], "pnl_usd": s["pnl_usd"]})
         drivers.sort(key=lambda x: abs(x["pnl_usd"]), reverse=True)
         max_abs = max((abs(d["pnl_usd"]) for d in drivers), default=1.0) or 1.0
         for d in drivers:
@@ -2174,7 +2503,7 @@ class LedgerStore:
         t_dt = datetime.strptime(target, "%Y-%m-%d")
         prev_d = (t_dt - timedelta(days=1)).strftime("%Y-%m-%d")
         next_d = (t_dt + timedelta(days=1)).strftime("%Y-%m-%d")
-        strat_sum = round(a_row["pnl_usd"] + v_row["pnl_usd"] + g_row["pnl_usd"], 4)
+        strat_sum = round(a_row["pnl_usd"] + v_row["pnl_usd"] + g_row["pnl_usd"] + m_row["pnl_usd"], 4)
         reconcile_gap = round(p_row["pnl_usd"] - strat_sum, 4)
 
         return {
@@ -2199,6 +2528,7 @@ class LedgerStore:
                 "arb": {**a_row, **arb_attr},
                 "vol": {**v_row, **vol_attr},
                 "grid": {**g_row, **grid_attr},
+                "mev": {**m_row, **mev_attr},
             },
             "venues": venues_table,
             "cash_flows": flows,

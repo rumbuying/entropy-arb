@@ -155,6 +155,9 @@ impl GridStore {
         let state_json = serde_json::to_string(&serde_json::json!({
             "anchor_level": rec.anchor_level,
             "open_lots": rec.open_lots,
+            "grid_profit_usd": rec.grid_profit_usd,
+            "non_grid_realized_pnl_usd": rec.non_grid_realized_pnl_usd,
+            "accounting_version": rec.accounting_version,
             "unstuck_realized_loss_usd": rec.unstuck_realized_loss_usd,
             "overlay_state": rec.overlay_state,
         }))?;
@@ -205,6 +208,12 @@ impl GridStore {
             anchor_level: Option<usize>,
             #[serde(default)]
             open_lots: Vec<grid_core::LotEntry>,
+            #[serde(default)]
+            grid_profit_usd: Option<f64>,
+            #[serde(default)]
+            non_grid_realized_pnl_usd: f64,
+            #[serde(default)]
+            accounting_version: u32,
             #[serde(default)]
             unstuck_realized_loss_usd: f64,
             #[serde(default)]
@@ -271,11 +280,14 @@ impl GridStore {
                 effective_qty_per_grid: eff_qty,
                 trailing_shifts_done: shifts.max(0) as u32,
                 realized_pnl_usd: rpnl,
+                grid_profit_usd: st.grid_profit_usd.unwrap_or(rpnl),
+                non_grid_realized_pnl_usd: st.non_grid_realized_pnl_usd,
                 total_fees_usd: fees,
                 total_funding_usd: funding,
                 completed_cycles: cycles.max(0) as u64,
                 anchor_level: st.anchor_level,
                 open_lots: st.open_lots,
+                accounting_version: st.accounting_version,
                 unstuck_realized_loss_usd: st.unstuck_realized_loss_usd,
                 overlay_state: st.overlay_state,
                 created_ts,
@@ -351,6 +363,42 @@ impl GridStore {
              FROM fills WHERE grid_id = ?1 ORDER BY ts_ms DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![grid_id, limit as i64], |r| {
+            let venue_s: String = r.get(1)?;
+            let side_s: String = r.get(4)?;
+            Ok(FillEvent {
+                fill_id: r.get(0)?,
+                venue: VenueId::from_str(&venue_s).unwrap_or(VenueId::Sim),
+                symbol: r.get(2)?,
+                order_id: r.get(3)?,
+                client_order_id: None,
+                side: if side_s == "sell" {
+                    Side::Sell
+                } else {
+                    Side::Buy
+                },
+                price: r.get(5)?,
+                qty: r.get(6)?,
+                fee_usd: r.get(7)?,
+                is_maker: r.get::<_, i64>(8)? != 0,
+                ts_ms: r.get(9)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Returns ALL fills for a grid in exact chronological order (`ts_ms ASC, rowid ASC`) for
+    /// deterministic LIFO lot & grid-profit accounting rebuilds.
+    pub fn list_fills_asc(&self, grid_id: &str) -> Result<Vec<FillEvent>> {
+        let c = self.conn.lock();
+        let mut stmt = c.prepare(
+            "SELECT fill_id, venue, symbol, order_id, side, price, qty, fee_usd, is_maker, ts_ms
+             FROM fills WHERE grid_id = ?1 ORDER BY ts_ms ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![grid_id], |r| {
             let venue_s: String = r.get(1)?;
             let side_s: String = r.get(4)?;
             Ok(FillEvent {
@@ -595,11 +643,14 @@ mod tests {
             effective_qty_per_grid: 1.0,
             trailing_shifts_done: 0,
             realized_pnl_usd: 1.5,
+            grid_profit_usd: 2.0,
+            non_grid_realized_pnl_usd: -0.5,
             total_fees_usd: 0.0,
             total_funding_usd: 0.25,
             completed_cycles: 3,
             anchor_level: Some(7),
             open_lots: vec![grid_core::LotEntry { price: 74.0, qty: 1.0 }],
+            accounting_version: grid_core::ACCOUNTING_VERSION_LIFO_V2,
             unstuck_realized_loss_usd: 0.0,
             overlay_state: grid_core::OverlayRuntimeState {
                 phase: grid_core::OverlayPhase::ProtectiveHedge,

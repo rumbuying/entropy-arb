@@ -584,6 +584,9 @@ impl Default for GridConfig {
     }
 }
 
+/// Schema version of persisted `GridRecord` lot/PnL accounting (`2` = LIFO grid pairing + stop-loss split).
+pub const ACCOUNTING_VERSION_LIFO_V2: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GridRecord {
     pub config: GridConfig,
@@ -591,16 +594,26 @@ pub struct GridRecord {
     pub status_reason: Option<String>,
     pub effective_qty_per_grid: f64,
     pub trailing_shifts_done: u32,
+    /// Total realized PnL (`grid_profit_usd + non_grid_realized_pnl_usd`)
     pub realized_pnl_usd: f64,
+    /// Realized profit strictly from matched grid pairing cycles (LIFO adjacent-grid pairing)
+    #[serde(default)]
+    pub grid_profit_usd: f64,
+    /// Realized PnL from non-grid exits (stop-loss, full flatten, auto-unstuck taker/bulk closes)
+    #[serde(default)]
+    pub non_grid_realized_pnl_usd: f64,
     pub total_fees_usd: f64,
     pub total_funding_usd: f64,
     pub completed_cycles: u64,
     /// Persisted sticky anchor grid level for 100% deterministic restart continuity
     #[serde(default)]
     pub anchor_level: Option<usize>,
-    /// Exact FIFO open-lot queue for accurate realized PnL accounting
+    /// Open-lot stack for exact LIFO grid-pairing realized & unrealized PnL accounting
     #[serde(default)]
     pub open_lots: Vec<LotEntry>,
+    /// Persisted accounting version (`0` = legacy FIFO, `2` = LIFO v2 with grid/non-grid split)
+    #[serde(default)]
+    pub accounting_version: u32,
     /// Cumulative realized loss spent on Auto-Unstuck trims
     #[serde(default)]
     pub unstuck_realized_loss_usd: f64,

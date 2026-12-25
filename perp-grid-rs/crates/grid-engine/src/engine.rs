@@ -2,17 +2,17 @@ use crate::alerts::Alerter;
 use crate::oms::GridOms;
 use anyhow::{anyhow, Result};
 use grid_core::{
-    apply_fill_fifo, build_ladder, check_trend_pause, compute_desired_orders_at_pivot,
+    apply_fill_lifo, build_ladder, check_trend_pause, compute_desired_orders_at_pivot,
     compute_regime_metrics, evaluate_overlay_step, evaluate_portfolio_risk,
-    evaluate_trailing_shift, floor_to_step, nearest_level_index, now_ms, preview_grid,
-    recommend_grid_params, reconcile_orders, resolve_sticky_pivot,
-    run_historical_backtest_with_overlay, score_scanner_candidate, AccountSnapshot,
-    BacktestRequest, BacktestResult, Candle, DriftPolicy, ExchangeOrder, FillEvent, FundingEvent,
-    GridConfig, GridDirection, GridPreview, GridRecommendation, GridRecord, GridStatus,
-    InstrumentSpec, LotEntry, MarketBbo, MarketSnapshotMeta, NativeStopAction, OrderPolicy,
-    OutOfRangeMode, OverlayConfig, OverlayEvalInput, OverlayMode, OverlayPhase,
-    OverlayRuntimeState, PortfolioRiskSummary, PositionSnapshot, RegimeMetrics, ScannerCandidate,
-    Side, StopMode, VenueId,
+    evaluate_trailing_shift, floor_to_step, is_non_grid_close_fill, lots_unrealized_pnl,
+    nearest_level_index, now_ms, preview_grid, recommend_grid_params, reconcile_orders,
+    resolve_sticky_pivot, run_historical_backtest_with_overlay, score_scanner_candidate,
+    AccountSnapshot, BacktestRequest, BacktestResult, Candle, DriftPolicy, ExchangeOrder,
+    FillEvent, FundingEvent, GridConfig, GridDirection, GridPreview, GridRecommendation,
+    GridRecord, GridStatus, InstrumentSpec, LotEntry, MarketBbo, MarketSnapshotMeta,
+    NativeStopAction, OrderPolicy, OutOfRangeMode, OverlayConfig, OverlayEvalInput, OverlayMode,
+    OverlayPhase, OverlayRuntimeState, PortfolioRiskSummary, PositionSnapshot, RegimeMetrics,
+    ScannerCandidate, Side, StopMode, VenueId, ACCOUNTING_VERSION_LIFO_V2,
 };
 use grid_store::{EquityRow, EventRow, GridStore};
 use grid_venues::{
@@ -248,8 +248,88 @@ impl GridEngine {
                 .and_then(|a| a.positions.get(&rec.config.symbol))
                 .cloned();
             let pos = pos_snap.as_ref().map(|p| p.qty).unwrap_or(0.0);
-            // Seed FIFO open_lots if empty on a pre-existing adopted position so future TP fills compute exact PnL
-            if rec.open_lots.is_empty() && pos.abs() > 1e-12 {
+            // Auto-migrate legacy FIFO grids (accounting_version < 2) by replaying ALL persisted
+            // fills chronologically under exact LIFO grid-pairing + stop-loss split!
+            if rec.accounting_version < ACCOUNTING_VERSION_LIFO_V2 {
+                let fills = self.store.list_fills_asc(&rec.config.id).unwrap_or_default();
+                if !fills.is_empty() {
+                    let net_fills_qty: f64 = fills
+                        .iter()
+                        .map(|f| if f.side == Side::Buy { f.qty } else { -f.qty })
+                        .sum();
+                    let mut rebuilt_lots: Vec<LotEntry> = Vec::new();
+                    if let Some(ps) = pos_snap.as_ref() {
+                        let pre_qty = ps.qty - net_fills_qty;
+                        if pre_qty.abs() > spec.min_qty * 0.25 + 1e-6 && ps.entry_price > 0.0 {
+                            rebuilt_lots.push(LotEntry {
+                                price: ps.entry_price,
+                                qty: pre_qty,
+                            });
+                        }
+                    }
+                    let mut grid_profit = 0.0f64;
+                    let mut non_grid_pnl = 0.0f64;
+                    let mut cycles = 0u64;
+                    let mut rebuilt_fees = 0.0f64;
+                    for f in &fills {
+                        rebuilt_fees += f.fee_usd;
+                        let (rpnl, closed_qty) = apply_fill_lifo(
+                            &mut rebuilt_lots,
+                            f.side,
+                            f.price,
+                            f.qty,
+                            rec.config.direction,
+                        );
+                        if closed_qty > 1e-12 {
+                            if is_non_grid_close_fill(
+                                f.is_maker,
+                                f.qty,
+                                rec.effective_qty_per_grid,
+                                f.client_order_id.as_deref(),
+                            ) {
+                                non_grid_pnl += rpnl;
+                            } else {
+                                grid_profit += rpnl;
+                                cycles += 1;
+                            }
+                        }
+                    }
+                    rec.open_lots = rebuilt_lots;
+                    rec.grid_profit_usd = grid_profit;
+                    rec.non_grid_realized_pnl_usd = non_grid_pnl;
+                    rec.realized_pnl_usd = grid_profit + non_grid_pnl;
+                    rec.completed_cycles = cycles;
+                    rec.total_fees_usd = rebuilt_fees;
+                    rec.accounting_version = ACCOUNTING_VERSION_LIFO_V2;
+                    let _ = self.store.upsert_grid(&rec);
+                    info!(
+                        "[{}] migrated to LIFO v2 accounting ({} fills): grid_profit=${:+.4} ({} cycles) non_grid=${:+.4} realized=${:+.4} open_lots={}",
+                        rec.config.id,
+                        fills.len(),
+                        rec.grid_profit_usd,
+                        rec.completed_cycles,
+                        rec.non_grid_realized_pnl_usd,
+                        rec.realized_pnl_usd,
+                        rec.open_lots.len()
+                    );
+                } else {
+                    if rec.open_lots.is_empty() && pos.abs() > 1e-12 {
+                        if let Some(ps) = pos_snap.as_ref() {
+                            if ps.entry_price > 0.0 {
+                                rec.open_lots.push(LotEntry {
+                                    price: ps.entry_price,
+                                    qty: pos,
+                                });
+                            }
+                        }
+                    }
+                    rec.grid_profit_usd = rec.realized_pnl_usd;
+                    rec.non_grid_realized_pnl_usd = 0.0;
+                    rec.accounting_version = ACCOUNTING_VERSION_LIFO_V2;
+                    let _ = self.store.upsert_grid(&rec);
+                }
+            } else if rec.open_lots.is_empty() && pos.abs() > 1e-12 {
+                // Seed open_lots if empty on a pre-existing adopted position so future TP fills compute exact PnL
                 if let Some(ps) = pos_snap.as_ref() {
                     if ps.entry_price > 0.0 {
                         rec.open_lots.push(LotEntry {
@@ -674,11 +754,14 @@ impl GridEngine {
             effective_qty_per_grid: prev.qty_per_grid,
             trailing_shifts_done: 0,
             realized_pnl_usd: 0.0,
+            grid_profit_usd: 0.0,
+            non_grid_realized_pnl_usd: 0.0,
             total_fees_usd: 0.0,
             total_funding_usd: 0.0,
             completed_cycles: 0,
             anchor_level: None,
             open_lots: initial_lots,
+            accounting_version: ACCOUNTING_VERSION_LIFO_V2,
             unstuck_realized_loss_usd: 0.0,
             overlay_state: OverlayRuntimeState::default(),
             created_ts: now,
@@ -1045,7 +1128,26 @@ impl GridEngine {
             .get(&cfg.venue)
             .and_then(|a| a.positions.get(&cfg.symbol))
             .cloned();
-        let upnl = pos.as_ref().map(|p| p.unrealized_pnl).unwrap_or(0.0);
+        let mark_px = if bbo.mark > 0.0 {
+            bbo.mark
+        } else if bbo.bid > 0.0 && bbo.ask > 0.0 {
+            0.5 * (bbo.bid + bbo.ask)
+        } else {
+            pos.as_ref().map(|p| p.mark_price).unwrap_or(0.0)
+        };
+        let exchange_upnl = pos.as_ref().map(|p| p.unrealized_pnl).unwrap_or(0.0);
+        let lots_qty: f64 = st.record.open_lots.iter().map(|l| l.qty).sum();
+        let pos_qty = pos.as_ref().map(|p| p.qty).unwrap_or(0.0);
+        // Compute unrealized PnL on the exact same open-lot stack as `realized_pnl_usd` whenever
+        // `open_lots` aligns with live exchange inventory, eliminating FIFO/LIFO vs exchange-avg-cost drift!
+        let upnl = if !st.record.open_lots.is_empty()
+            && mark_px > 0.0
+            && (lots_qty - pos_qty).abs() <= pos_qty.abs().max(1.0) * 0.05 + 1e-6
+        {
+            lots_unrealized_pnl(&st.record.open_lots, mark_px)
+        } else {
+            exchange_upnl
+        };
         let net_pnl = st.record.realized_pnl_usd + st.record.total_funding_usd
             - st.record.total_fees_usd
             + upnl;
@@ -1145,8 +1247,8 @@ impl GridEngine {
                 };
                 st.last_known_pos += signed;
 
-                // #7 Exact FIFO lot realized PnL accounting (exact across geometric/skewed/partial fills!)
-                let (fifo_rpnl, closed_qty) = apply_fill_fifo(
+                // #7 Exact LIFO (adjacent-grid pairing) lot realized PnL accounting + grid vs stop-loss split
+                let (lifo_rpnl, closed_qty) = apply_fill_lifo(
                     &mut st.record.open_lots,
                     fill.side,
                     fill.price,
@@ -1154,8 +1256,19 @@ impl GridEngine {
                     st.record.config.direction,
                 );
                 if closed_qty > 1e-12 {
-                    st.record.realized_pnl_usd += fifo_rpnl;
-                    st.record.completed_cycles += 1;
+                    if is_non_grid_close_fill(
+                        fill.is_maker,
+                        fill.qty,
+                        st.record.effective_qty_per_grid,
+                        fill.client_order_id.as_deref(),
+                    ) {
+                        st.record.non_grid_realized_pnl_usd += lifo_rpnl;
+                    } else {
+                        st.record.grid_profit_usd += lifo_rpnl;
+                        st.record.completed_cycles += 1;
+                    }
+                    st.record.realized_pnl_usd =
+                        st.record.grid_profit_usd + st.record.non_grid_realized_pnl_usd;
                 } else {
                     // Fallback only if closing an adopted position that had no seeded lots
                     let is_closing = match st.record.config.direction {
@@ -1166,7 +1279,9 @@ impl GridEngine {
                     if is_closing && st.levels.len() >= 2 {
                         let avg_step = (st.record.config.upper_price - st.record.config.lower_price)
                             / (st.record.config.grid_count as f64);
-                        st.record.realized_pnl_usd += avg_step * fill.qty;
+                        st.record.grid_profit_usd += avg_step * fill.qty;
+                        st.record.realized_pnl_usd =
+                            st.record.grid_profit_usd + st.record.non_grid_realized_pnl_usd;
                         st.record.completed_cycles += 1;
                     }
                 }
@@ -2868,6 +2983,111 @@ mod tests {
         let ids_before: HashSet<String> = orders_before.into_iter().map(|o| o.order_id).collect();
         let ids_after: HashSet<String> = orders_after.into_iter().map(|o| o.order_id).collect();
         assert_eq!(ids_before, ids_after);
+    }
+
+    #[tokio::test]
+    async fn test_lifo_v2_startup_rebuild_and_consistent_net_pnl() {
+        let store = Arc::new(GridStore::open_in_memory().unwrap());
+        let (eng, sim) = make_sim_engine(store.clone());
+
+        // Seed a legacy v0 grid with FIFO-corrupted realized_pnl = -0.8244 (like ZEC drawdown!)
+        let mut legacy = GridRecord {
+            config: GridConfig {
+                id: "g-zec-legacy".into(),
+                name: "ZEC Legacy".into(),
+                venue: VenueId::Sim,
+                symbol: "HYPE-USD".into(),
+                direction: GridDirection::Long,
+                spacing: GridSpacing::Geometric,
+                lower_price: 55.0,
+                upper_price: 80.0,
+                grid_count: 20,
+                total_margin_usd: 200.0,
+                leverage: 3,
+                qty_per_grid: Some(1.0),
+                ..GridConfig::default()
+            },
+            status: GridStatus::Running,
+            status_reason: None,
+            effective_qty_per_grid: 1.0,
+            trailing_shifts_done: 0,
+            realized_pnl_usd: -5.0, // corrupted legacy FIFO number
+            grid_profit_usd: -5.0,
+            non_grid_realized_pnl_usd: 0.0,
+            total_fees_usd: 0.0,
+            total_funding_usd: -0.10,
+            completed_cycles: 1,
+            anchor_level: None,
+            open_lots: Vec::new(),
+            accounting_version: 0, // legacy!
+            unstuck_realized_loss_usd: 0.0,
+            overlay_state: OverlayRuntimeState::default(),
+            created_ts: 1000,
+            updated_ts: 2000,
+        };
+        store.upsert_grid(&legacy).unwrap();
+        // Historical fills:
+        // 1) Buy 1 @ 75, Buy 1 @ 70, Buy 1 @ 65 -> Sell 1 @ 68 (Maker grid bounce: +$3!)
+        // 2) Taker stop-loss Sell 2 @ 60 (closes 70 and 75 -> -$10 + -$15 = -$25 non-grid!)
+        // 3) Buy 1 @ 62, Buy 1 @ 60 -> Sell 1 @ 63 (Maker grid bounce: +$3!) -> net pos = 1 @ 62
+        let hist = [
+            ("f1", Side::Buy, 75.0, 1.0, 0.01, true, 1001),
+            ("f2", Side::Buy, 70.0, 1.0, 0.01, true, 1002),
+            ("f3", Side::Buy, 65.0, 1.0, 0.01, true, 1003),
+            ("f4", Side::Sell, 68.0, 1.0, 0.01, true, 1004),
+            ("f5", Side::Sell, 60.0, 2.0, 0.05, false, 1005), // Taker stop-loss!
+            ("f6", Side::Buy, 62.0, 1.0, 0.01, true, 1006),
+            ("f7", Side::Buy, 60.0, 1.0, 0.01, true, 1007),
+            ("f8", Side::Sell, 63.0, 1.0, 0.01, true, 1008),
+        ];
+        let mut cashflow = 0.0;
+        let mut fees = 0.0;
+        for (fid, side, px, qty, fee, mk, ts) in hist {
+            store
+                .insert_fill(
+                    &legacy.config.id,
+                    &FillEvent {
+                        venue: VenueId::Sim,
+                        symbol: "HYPE-USD".into(),
+                        fill_id: fid.into(),
+                        order_id: fid.into(),
+                        client_order_id: None,
+                        side,
+                        price: px,
+                        qty,
+                        fee_usd: fee,
+                        is_maker: mk,
+                        ts_ms: ts,
+                    },
+                )
+                .unwrap();
+            cashflow += if side == Side::Sell { px * qty } else { -px * qty };
+            fees += fee;
+        }
+        // Exchange has live pos = 1.0 @ avg entry 61.0 (different from remaining LIFO lot 62.0!), mark = 64.0
+        sim.set_position("HYPE-USD", 1.0, 61.0);
+        sim.step_price("HYPE-USD", 64.0);
+        eng.init().await.unwrap();
+
+        let view = eng.get_grid_view("g-zec-legacy").unwrap();
+        legacy = view.record.clone();
+        assert_eq!(legacy.accounting_version, ACCOUNTING_VERSION_LIFO_V2);
+        // Pure grid profit = +$3 (68-65) + $3 (63-60) = +$6.00 (2 cycles)
+        assert!((legacy.grid_profit_usd - 6.0).abs() < 1e-6, "got {}", legacy.grid_profit_usd);
+        assert_eq!(legacy.completed_cycles, 2);
+        // Non-grid stop-loss = (60-70) + (60-75) = -$25.00
+        assert!((legacy.non_grid_realized_pnl_usd - (-25.0)).abs() < 1e-6);
+        assert!((legacy.realized_pnl_usd - (-19.0)).abs() < 1e-6);
+        // Remaining LIFO lot is 1 @ 62.0 -> lot_upnl at mark 64.0 = +$2.00 (NOT exchange avg-cost +$3.00!)
+        assert!((view.unrealized_pnl_usd - 2.0).abs() < 1e-6, "got {}", view.unrealized_pnl_usd);
+        // Exact conservation: net_pnl == cashflow + 1.0 * 64.0 + funding (-0.10) - fees!
+        let ground_truth = cashflow + 64.0 - 0.10 - fees;
+        assert!(
+            (view.net_pnl_usd - ground_truth).abs() < 1e-6,
+            "net_pnl {} != ground_truth {}",
+            view.net_pnl_usd,
+            ground_truth
+        );
     }
 
     #[tokio::test]

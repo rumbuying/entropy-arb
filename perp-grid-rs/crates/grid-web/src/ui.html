@@ -449,12 +449,12 @@
       </div>
       <div class="big" id="total-net-pnl">--</div>
       <div class="subline">
-        <span>已实现 <b id="total-realized">--</b></span>
-        <span>未实现 <b id="total-upnl">--</b></span>
+        <span>网格利润 <b id="total-grid-profit">--</b></span>
+        <span>止损/清仓 <b id="total-non-grid">--</b></span>
       </div>
       <div class="subline">
-        <span>资金费 <b id="total-funding">--</b></span>
-        <span>手续费 <b id="total-fees">--</b></span>
+        <span>持仓浮盈 <b id="total-upnl">--</b></span>
+        <span>资费/费 <b id="total-funding">--</b> · <b id="total-fees">--</b></span>
       </div>
       <div class="bar-wrap"><div class="bar-fill pos" id="health-bar" style="width:100%"></div></div>
     </div>
@@ -547,7 +547,7 @@
             <th class="r">现价</th>
             <th class="r">持仓</th>
             <th class="r">在簿挂单</th>
-            <th class="r">综合盈亏</th>
+            <th class="r">综合盈亏 / 网格利润</th>
             <th class="r">配对</th>
             <th>快捷操作</th>
           </tr>
@@ -1163,7 +1163,7 @@ function renderKpis() {
 
   // Aggregate grid PnL
   const activeGrids = state.grids.filter((g) => g.record.status !== "STOPPED");
-  let netPnl = 0, realized = 0, upnl = 0, funding = 0, fees = 0, cycles = 0, openOrders = 0, suppressed = 0;
+  let netPnl = 0, gridProfit = 0, nonGridPnl = 0, upnl = 0, funding = 0, fees = 0, cycles = 0, openOrders = 0, suppressed = 0;
   for (const g of state.grids) {
     if (g.record.status !== "STOPPED") {
       netPnl += Number(g.net_pnl_usd || 0);
@@ -1171,7 +1171,10 @@ function renderKpis() {
       openOrders += (g.open_orders || []).length;
       suppressed += Number(g.suppressed_levels || 0);
     }
-    realized += Number(g.record.realized_pnl_usd || 0);
+    const gp = g.record.grid_profit_usd !== undefined ? Number(g.record.grid_profit_usd || 0) : Number(g.record.realized_pnl_usd || 0);
+    const ng = Number(g.record.non_grid_realized_pnl_usd || 0);
+    gridProfit += gp;
+    nonGridPnl += ng;
     funding += Number(g.record.total_funding_usd || 0);
     fees += Number(g.record.total_fees_usd || 0);
     cycles += Number(g.record.completed_cycles || 0);
@@ -1179,12 +1182,15 @@ function renderKpis() {
   const pnlEl = $("total-net-pnl");
   pnlEl.textContent = fmtUsd(netPnl, true);
   pnlEl.className = "big " + clsSign(netPnl);
-  $("total-realized").textContent = fmtUsd(realized, true);
-  $("total-realized").className = clsSign(realized);
+  $("total-grid-profit").textContent = fmtUsd(gridProfit, true);
+  $("total-grid-profit").className = clsSign(gridProfit);
+  $("total-non-grid").textContent = fmtUsd(nonGridPnl, true);
+  $("total-non-grid").className = Math.abs(nonGridPnl) > 1e-4 ? clsSign(nonGridPnl) : "neu";
   $("total-upnl").textContent = fmtUsd(upnl, true);
   $("total-upnl").className = clsSign(upnl);
   $("total-funding").textContent = fmtUsd(funding, true);
-  $("total-fees").textContent = `-$${Math.abs(fees).toFixed(3)}`;
+  $("total-funding").className = clsSign(funding);
+  $("total-fees").textContent = `-$${Math.abs(fees).toFixed(2)}`;
   $("pnl-cycles").textContent = `${cycles} 次配对`;
 
   // Venue rows
@@ -1448,7 +1454,12 @@ function renderGrids() {
       <td class="r">${fmtPx(mark)}</td>
       <td class="r ${posCls}">${pos}</td>
       <td class="r">${g.open_orders.length}${g.suppressed_levels ? ` <span class="muted">(+${g.suppressed_levels})</span>` : ""}</td>
-      <td class="r ${clsSign(g.net_pnl_usd)}"><b>${fmtUsd(g.net_pnl_usd, true)}</b></td>
+      <td class="r">
+        <div class="${clsSign(g.net_pnl_usd)}"><b>${fmtUsd(g.net_pnl_usd, true)}</b></div>
+        <div style="font-size:10.5px;margin-top:2px">
+          <span class="${clsSign(g.record.grid_profit_usd ?? g.record.realized_pnl_usd)}">网格 ${fmtUsd(g.record.grid_profit_usd ?? g.record.realized_pnl_usd, true)}</span>${Math.abs(g.record.non_grid_realized_pnl_usd || 0) > 1e-4 ? ` <span class="${clsSign(g.record.non_grid_realized_pnl_usd)}">· 止损 ${fmtUsd(g.record.non_grid_realized_pnl_usd, true)}</span>` : ""}
+        </div>
+      </td>
       <td class="r">${g.record.completed_cycles}</td>
       <td onclick="event.stopPropagation()">
         <span style="display:inline-flex;gap:4px">
@@ -1664,14 +1675,14 @@ async function renderWorkbench() {
       <div class="subv">${pos ? `均价 ${fmtPx(pos.entry_price)} · 强平 ${pos.liquidation_price ? fmtPx(pos.liquidation_price) : "安全"}` : "等待回踩成交建仓"}</div>
     </div>
     <div class="ckpi">
-      <div class="lbl">未实现盈亏</div>
+      <div class="lbl">持仓浮盈亏（同口径）</div>
       <div class="val ${clsSign(g.unrealized_pnl_usd)}">${fmtUsd(g.unrealized_pnl_usd, true)}</div>
-      <div class="subv">综合净盈亏 ${fmtUsd(g.net_pnl_usd, true)}</div>
+      <div class="subv">综合净盈亏 <b class="${clsSign(g.net_pnl_usd)}">${fmtUsd(g.net_pnl_usd, true)}</b></div>
     </div>
     <div class="ckpi">
-      <div class="lbl">已实现网格利润</div>
-      <div class="val ${clsSign(g.record.realized_pnl_usd)}">${fmtUsd(g.record.realized_pnl_usd, true)}</div>
-      <div class="subv">资金费 ${fmtUsd(g.record.total_funding_usd, true)} · 费 -$${Math.abs(g.record.total_fees_usd || 0).toFixed(3)}</div>
+      <div class="lbl">已实现网格利润 (LIFO)</div>
+      <div class="val ${clsSign(g.record.grid_profit_usd ?? g.record.realized_pnl_usd)}">${fmtUsd(g.record.grid_profit_usd ?? g.record.realized_pnl_usd, true)}</div>
+      <div class="subv">${Math.abs(g.record.non_grid_realized_pnl_usd || 0) > 1e-4 ? `止损/清仓 <b class="${clsSign(g.record.non_grid_realized_pnl_usd)}">${fmtUsd(g.record.non_grid_realized_pnl_usd, true)}</b> · ` : ""}资金费 ${fmtUsd(g.record.total_funding_usd, true)} · 费 -$${Math.abs(g.record.total_fees_usd || 0).toFixed(3)}</div>
     </div>
     <div class="ckpi">
       <div class="lbl">在簿挂单 / 配对数</div>

@@ -808,6 +808,104 @@ pub fn apply_fill_fifo(
     (realized, closed)
 }
 
+/// Exact LIFO (adjacent-grid pairing) lot accounting for perpetual grid trading.
+/// Matches each closing fill against the most recent opposite-side open lot (`open_lots.last_mut()`),
+/// so every buy-low / sell-high grid bounce realizes its true positive grid spread profit instead of
+/// pairing against an old higher-priced top-of-range inventory lot (as FIFO does during drawdowns).
+///
+/// Exact conservation identity for any sequence of fills:
+/// `sum(realized_pnl) + lots_unrealized_pnl(open_lots, mark_px) == cashflow + net_qty * mark_px`.
+/// Returns `(realized_pnl_usd, closed_qty_abs)`.
+pub fn apply_fill_lifo(
+    open_lots: &mut Vec<LotEntry>,
+    fill_side: Side,
+    fill_price: f64,
+    fill_qty: f64,
+    _direction: GridDirection,
+) -> (f64, f64) {
+    if fill_qty <= 1e-12 || fill_price <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let mut delta = match fill_side {
+        Side::Buy => fill_qty,
+        Side::Sell => -fill_qty,
+    };
+    let mut realized = 0.0;
+    let mut closed = 0.0;
+
+    while delta.abs() > 1e-12 {
+        let Some(back) = open_lots.last_mut() else {
+            break;
+        };
+        if back.qty * delta >= 0.0 {
+            break;
+        }
+        let matched = back.qty.abs().min(delta.abs());
+        if back.qty > 0.0 {
+            // Closing a long lot via sell
+            realized += (fill_price - back.price) * matched;
+            back.qty -= matched;
+            delta += matched;
+        } else {
+            // Closing a short lot via buy
+            realized += (back.price - fill_price) * matched;
+            back.qty += matched;
+            delta -= matched;
+        }
+        closed += matched;
+        if back.qty.abs() <= 1e-12 {
+            open_lots.pop();
+        }
+    }
+
+    if delta.abs() > 1e-12 {
+        open_lots.push(LotEntry {
+            price: fill_price,
+            qty: delta,
+        });
+    }
+    (realized, closed)
+}
+
+/// Mark-to-market unrealized PnL of remaining `open_lots` at `mark_px`.
+/// Guarantees `realized_pnl_usd + lots_unrealized_pnl(open_lots, mark_px)` equals exact cashflow+MTM
+/// without FIFO/average-cost mismatch!
+pub fn lots_unrealized_pnl(open_lots: &[LotEntry], mark_px: f64) -> f64 {
+    if mark_px <= 0.0 || !mark_px.is_finite() {
+        return 0.0;
+    }
+    open_lots
+        .iter()
+        .map(|lot| {
+            if lot.qty > 0.0 {
+                (mark_px - lot.price) * lot.qty
+            } else {
+                (lot.price - mark_px) * (-lot.qty)
+            }
+        })
+        .sum()
+}
+
+/// Classifies whether a closing fill is a non-grid exit (stop-loss, manual flatten, auto-unstuck)
+/// rather than a normal passive grid pairing cycle.
+pub fn is_non_grid_close_fill(
+    is_maker: bool,
+    fill_qty: f64,
+    unit_qty: f64,
+    client_order_id: Option<&str>,
+) -> bool {
+    if let Some(cid) = client_order_id {
+        let low = cid.to_ascii_lowercase();
+        if low.contains("stop") || low.contains("close") || low.contains("unstuck") {
+            return true;
+        }
+    }
+    if !is_maker {
+        return true;
+    }
+    unit_qty > 1e-12 && fill_qty > unit_qty * 2.5
+}
+
 /// Split an exchange position `pos` into `<= max_slots` TP chunks of size `unit`,
 /// automatically absorbing sub-step / sub-min-notional dust into the last chunk
 /// so dust (`1e-8` or `< $10` residual) can NEVER strand or fail validation!
@@ -1097,5 +1195,54 @@ mod tests {
         assert!(!buys.iter().any(|o| o.level_index == 9));
         // Skewed entry qty = 2.0 * (1 - 0.5 * 0.7) = 1.30 < 2.0
         assert!(buys[0].qty < 1.5 && buys[0].qty > 1.0);
+    }
+
+    #[test]
+    fn test_lifo_grid_pairing_and_pnl_conservation_vs_zec_drawdown() {
+        // ZEC drawdown bounce scenario: Buy @ 661.16, 652.49, 610.80 -> Sell @ 618.92!
+        // FIFO mistakenly booked a -$0.84 loss; LIFO books the exact +$0.1624 grid profit
+        // AND `realized + lots_unrealized_pnl == cashflow + net_qty * mark` holds to 1e-9!
+        let mut lots = Vec::new();
+        let mut realized = 0.0;
+        let fills = [
+            (Side::Buy, 661.16, 0.02),
+            (Side::Buy, 652.49, 0.02),
+            (Side::Buy, 610.80, 0.02),
+            (Side::Sell, 618.92, 0.02),
+        ];
+        let mut cashflow = 0.0;
+        let mut net_qty = 0.0;
+        for (side, px, q) in fills {
+            let (rpnl, _) = apply_fill_lifo(&mut lots, side, px, q, GridDirection::Long);
+            realized += rpnl;
+            match side {
+                Side::Buy => {
+                    cashflow -= px * q;
+                    net_qty += q;
+                }
+                Side::Sell => {
+                    cashflow += px * q;
+                    net_qty -= q;
+                }
+            }
+        }
+        // Grid profit MUST be positive: (618.92 - 610.80) * 0.02 = +$0.1624
+        assert!((realized - 0.1624).abs() < 1e-9, "got {realized}");
+        let mark = 606.0;
+        let upnl = lots_unrealized_pnl(&lots, mark);
+        let ground_truth = cashflow + net_qty * mark;
+        assert!(
+            ((realized + upnl) - ground_truth).abs() < 1e-9,
+            "conservation violated: {} vs {}",
+            realized + upnl,
+            ground_truth
+        );
+
+        // Non-grid close classification: Maker grid fill -> false; Taker or bulk stop-loss -> true
+        assert!(!is_non_grid_close_fill(true, 0.000332, 0.000332, None));
+        assert!(!is_non_grid_close_fill(true, 0.000405, 0.000332, None));
+        assert!(is_non_grid_close_fill(false, 0.009732, 0.000332, None));
+        assert!(is_non_grid_close_fill(true, 0.005, 0.000332, None));
+        assert!(is_non_grid_close_fill(true, 0.02, 0.02, Some("grid-stop-1")));
     }
 }
