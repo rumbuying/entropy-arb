@@ -1,0 +1,947 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>entropy · 多链闪电清算控制台 (HyperEVM / Base)</title>
+<script>
+(function () {
+  try {
+    var t = localStorage.getItem("entropy-theme")
+      || localStorage.getItem("arb-rs-theme")
+      || localStorage.getItem("grid-rs-theme")
+      || localStorage.getItem("vol-rs-theme");
+    if (t === "dark") document.documentElement.classList.add("dark");
+  } catch (e) {}
+})();
+</script>
+<style>
+  :root {
+    --bg: #f6f8fb;
+    --header-bg: rgba(255, 255, 255, 0.86);
+    --panel: #ffffff;
+    --panel-soft: #f8fafd;
+    --panel-hover: #f2f6fc;
+    --border: #e7ecf3;
+    --border-strong: #d5dde8;
+    --line: #eef2f7;
+    --shadow: 0 1px 2px rgba(15, 23, 42, 0.03), 0 8px 24px rgba(15, 23, 42, 0.035);
+    --text: #0f172a;
+    --dim: #526071;
+    --muted: #8b98a9;
+    --accent: #0d9488;
+    --accent-soft: rgba(13, 148, 136, 0.10);
+    --green: #059669;
+    --green-soft: rgba(5, 150, 105, 0.10);
+    --red: #dc2626;
+    --red-soft: rgba(220, 38, 38, 0.10);
+    --yellow: #b45309;
+    --yellow-soft: rgba(217, 119, 6, 0.11);
+    --blue: #2563eb;
+    --blue-soft: rgba(37, 99, 235, 0.10);
+    --purple: #7c3aed;
+    --purple-soft: rgba(124, 58, 237, 0.10);
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+    --radius: 12px;
+  }
+  html.dark {
+    --bg: #0b0e13;
+    --header-bg: rgba(15, 19, 27, 0.88);
+    --panel: #111620;
+    --panel-soft: #0d1119;
+    --panel-hover: #171d2a;
+    --border: #1e2533;
+    --border-strong: #2c3649;
+    --line: #181f2c;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.28), 0 8px 24px rgba(0, 0, 0, 0.22);
+    --text: #e6ebf2;
+    --dim: #94a3b8;
+    --muted: #64748b;
+    --accent: #2dd4bf;
+    --accent-soft: rgba(45, 212, 191, 0.13);
+    --green: #34d399;
+    --green-soft: rgba(52, 211, 153, 0.13);
+    --red: #f87171;
+    --red-soft: rgba(248, 113, 113, 0.13);
+    --yellow: #fbbf24;
+    --yellow-soft: rgba(251, 191, 36, 0.13);
+    --blue: #60a5fa;
+    --blue-soft: rgba(96, 165, 250, 0.13);
+    --purple: #a78bfa;
+    --purple-soft: rgba(167, 139, 250, 0.13);
+  }
+
+  * { box-sizing: border-box; }
+  html { background: var(--bg); color-scheme: light; }
+  html.dark { color-scheme: dark; }
+  body {
+    margin: 0; min-height: 100vh;
+    background: var(--bg); color: var(--text);
+    font: 13.5px/1.55 var(--sans);
+    -webkit-font-smoothing: antialiased;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+  a { color: inherit; text-decoration: none; }
+
+  header {
+    display: flex; align-items: center; gap: 9px; flex-wrap: wrap;
+    min-height: 56px; padding: 8px 24px;
+    border-bottom: 1px solid var(--border);
+    background: var(--header-bg);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    position: sticky; top: 0; z-index: 30;
+  }
+  .brand { display: inline-flex; align-items: center; gap: 8px; margin-right: 4px; }
+  .mark {
+    width: 11px; height: 11px; border-radius: 3px;
+    background: linear-gradient(135deg, var(--accent), var(--blue));
+    flex: 0 0 auto;
+  }
+  header b { font-size: 15px; font-weight: 600; letter-spacing: -.2px; }
+  header .sub { color: var(--muted); font-size: 12px; }
+  .spacer { flex: 1; }
+
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
+    background: var(--panel-soft); border: 1px solid var(--border);
+    font-family: var(--mono); font-variant-numeric: tabular-nums;
+    white-space: nowrap; transition: all .15s ease;
+  }
+  .pill:hover { border-color: var(--border-strong); color: var(--text); }
+  .pill.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .pill.on { background: var(--green-soft); border-color: transparent; color: var(--green); }
+  .pill.bad { background: var(--red-soft); border-color: transparent; color: var(--red); }
+  .pill.info { background: var(--blue-soft); border-color: transparent; color: var(--blue); }
+  .pill.warn { background: var(--yellow-soft); border-color: transparent; color: var(--yellow); }
+  .pill.purple { background: var(--purple-soft); border-color: transparent; color: var(--purple); }
+  .pill .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+
+  .clock { font-family: var(--mono); font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .btn {
+    background: var(--panel); color: var(--dim); border: 1px solid var(--border);
+    border-radius: 7px; padding: 5px 11px; font-size: 12px; cursor: pointer;
+    font-family: var(--sans); font-weight: 500; transition: all .15s ease;
+  }
+  .btn:hover { color: var(--text); border-color: var(--border-strong); background: var(--panel-soft); }
+  .btn.sm { padding: 3px 8px; font-size: 11.5px; }
+  .btn.active-f { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+
+  main { max-width: 1320px; margin: 0 auto; padding: 20px 24px 48px; }
+
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; }
+  .grid-2-wide { display: grid; grid-template-columns: 1.15fr 1fr; gap: 16px; margin-bottom: 16px; }
+  @media (max-width: 1100px) {
+    .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-2, .grid-2-wide { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 640px) {
+    .grid-4 { grid-template-columns: 1fr; }
+    header { padding: 8px 14px; }
+    main { padding: 14px 12px 36px; }
+    header .sub { display: none; }
+  }
+
+  .chain-bar {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px;
+    margin-bottom: 16px;
+  }
+  @media (max-width: 720px) { .chain-bar { grid-template-columns: 1fr; } }
+  .chain-tab {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 12px 16px; border-radius: var(--radius);
+    background: var(--panel); border: 1.5px solid var(--border);
+    box-shadow: var(--shadow); cursor: pointer; text-align: left;
+    transition: all .15s ease; color: var(--text); font-family: var(--sans);
+  }
+  .chain-tab:hover { border-color: var(--border-strong); background: var(--panel-hover); }
+  .chain-tab.selected {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow);
+  }
+  .chain-tab-l { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .chain-tab-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .chain-tab-name { font-size: 14px; font-weight: 700; letter-spacing: -.2px; }
+  .chain-tab-sub { font-family: var(--mono); font-size: 11.5px; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .chain-tab-r { text-align: right; font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums; flex: 0 0 auto; }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 18px 20px; box-shadow: var(--shadow);
+    margin-bottom: 16px;
+  }
+  .grid-4 .card, .grid-2 .card, .grid-2-wide .card { margin-bottom: 0; }
+  .card-title {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    font-size: 12.5px; font-weight: 600; color: var(--dim); margin-bottom: 12px;
+  }
+  .card-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .big {
+    font-family: var(--mono); font-size: 26px; font-weight: 600;
+    line-height: 1.18; letter-spacing: -.5px; font-variant-numeric: tabular-nums;
+  }
+  .subline {
+    margin-top: 8px; font-size: 11.5px; color: var(--dim);
+    display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    font-family: var(--mono); font-variant-numeric: tabular-nums;
+  }
+  .subline b { color: var(--text); font-weight: 600; }
+
+  .pos { color: var(--green); }
+  .neg { color: var(--red); }
+  .warn-c { color: var(--yellow); }
+  .muted { color: var(--muted); }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  .kv-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .kv-box {
+    background: var(--panel-soft); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 11px; min-width: 0;
+  }
+  .kv-box.full { grid-column: 1 / -1; }
+  .kv-k { font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; gap: 6px; }
+  .kv-v {
+    font-family: var(--mono); font-size: 13px; font-weight: 600; margin-top: 3px;
+    font-variant-numeric: tabular-nums; word-break: break-all;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
+  .link-ext { color: var(--accent); text-decoration: none; }
+  .link-ext:hover { text-decoration: underline; }
+
+  .chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 7px; border-radius: 6px; font-size: 11px;
+    background: var(--panel-soft); border: 1px solid var(--border);
+    font-family: var(--mono); font-variant-numeric: tabular-nums;
+  }
+
+  .toolbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    flex-wrap: wrap; margin-bottom: 12px;
+  }
+  .filter-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .search-input {
+    background: var(--panel-soft); border: 1px solid var(--border); color: var(--text);
+    border-radius: 7px; padding: 5px 10px; font-size: 12px; font-family: var(--mono);
+    width: 220px; outline: none;
+  }
+  .search-input:focus { border-color: var(--accent); }
+
+  .scroll { overflow-x: auto; max-height: 460px; overflow-y: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; font-size: 11.5px; background: var(--panel); position: sticky; top: 0; z-index: 2; }
+  tbody tr:hover { background: var(--panel-hover); }
+  tbody tr:last-child td { border-bottom: 0; }
+  .num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  .tag {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 7px; border-radius: 5px; font-size: 11px; font-weight: 600;
+    background: var(--panel-soft); border: 1px solid var(--border); color: var(--dim);
+    white-space: nowrap;
+  }
+  .tag.ready { background: var(--red-soft); border-color: transparent; color: var(--red); }
+  .tag.hot { background: var(--yellow-soft); border-color: transparent; color: var(--yellow); }
+  .tag.watch { background: var(--blue-soft); border-color: transparent; color: var(--blue); }
+  .tag.felix { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
+  .tag.hyperlend { background: var(--purple-soft); border-color: transparent; color: var(--purple); }
+  .tag.hypurrfi { background: var(--panel-soft); border-color: var(--border); color: var(--dim); }
+  .tag.ok { background: var(--green-soft); border-color: transparent; color: var(--green); }
+
+  .hf-cell { display: inline-flex; flex-direction: column; align-items: flex-end; gap: 3px; min-width: 78px; }
+  .hf-bar { width: 72px; height: 4px; border-radius: 99px; background: var(--line); overflow: hidden; }
+  .hf-fill { height: 100%; border-radius: 99px; }
+
+  .ev-feed { display: flex; flex-direction: column; gap: 7px; max-height: 290px; overflow-y: auto; }
+  .ev-row {
+    padding: 8px 10px; border-radius: 8px; background: var(--panel-soft); border: 1px solid var(--border);
+    font-size: 12px;
+  }
+  .ev-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 3px; }
+  .ev-msg { font-family: var(--mono); font-size: 11.5px; color: var(--dim); word-break: break-word; line-height: 1.45; }
+
+  .term {
+    background: var(--panel-soft); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; max-height: 250px; overflow-y: auto;
+    font-family: var(--mono); font-size: 11.5px; line-height: 1.5; color: var(--dim);
+    white-space: pre-wrap; word-break: break-all;
+  }
+  .empty-state {
+    padding: 24px 12px; text-align: center; color: var(--muted); font-size: 12.5px;
+  }
+
+  footer {
+    margin-top: 12px; color: var(--muted); font-size: 11.5px;
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <a href="/" class="brand">
+    <span class="mark"></span>
+    <b>entropy</b>
+    <span class="sub" id="brandSub">多链闪电清算</span>
+  </a>
+  <a href="/" class="pill">门户</a>
+  <a href="/ledger/" class="pill">总账本</a>
+  <a href="/arb/" class="pill">套利</a>
+  <a href="/grid/" class="pill">网格</a>
+  <a href="/vol/" class="pill">刷量</a>
+  <a href="/mev/" class="pill active"><span class="dot"></span>清算</a>
+  <a href="/ledger/notifications" class="pill" title="配置 Telegram 通知开关">🔔 通知设置</a>
+  <a href="/arb/ops" class="pill" title="查看熔断原因、启停与重启各策略服务">⚙️ 运维管理</a>
+  <span class="pill" id="modePill"><span class="dot"></span>连接中…</span>
+  <span class="spacer"></span>
+  <span class="clock" id="clock">--:--:--</span>
+  <button class="btn" onclick="refreshState(true)">刷新</button>
+  <button class="btn" id="themeBtn" onclick="toggleTheme()">切换深色</button>
+</header>
+
+<main>
+  <!-- Chain Switcher Bar: HyperEVM (999) | Base (8453) -->
+  <section class="chain-bar" id="chainBar">
+    <button type="button" class="chain-tab selected" id="tab-hyperevm" onclick="selectChain('hyperevm')">
+      <div class="chain-tab-l">
+        <div class="chain-tab-head">
+          <span class="chain-tab-name">HyperEVM</span>
+          <span class="card-meta">Chain 999</span>
+          <span class="pill" id="tabBadge-hyperevm"><span class="dot"></span>--</span>
+        </div>
+        <div class="chain-tab-sub" id="tabSub-hyperevm">加载中…</div>
+      </div>
+      <div class="chain-tab-r" id="tabRight-hyperevm">--</div>
+    </button>
+    <button type="button" class="chain-tab" id="tab-base" onclick="selectChain('base')">
+      <div class="chain-tab-l">
+        <div class="chain-tab-head">
+          <span class="chain-tab-name">Base</span>
+          <span class="card-meta">Chain 8453</span>
+          <span class="pill" id="tabBadge-base"><span class="dot"></span>--</span>
+        </div>
+        <div class="chain-tab-sub" id="tabSub-base">加载中…</div>
+      </div>
+      <div class="chain-tab-r" id="tabRight-base">--</div>
+    </button>
+  </section>
+
+  <!-- Row 1: 4 Hero KPI Cards -->
+  <section class="grid-4">
+    <div class="card">
+      <div class="card-title">
+        <span>合约累计清算收益（可提取）</span>
+        <span id="kpiLiqCnt" class="card-meta">0 笔成交</span>
+      </div>
+      <div id="kpiClaimUsd" class="big pos">$0.00</div>
+      <div id="kpiClaimSub" class="subline"><span>链上累计利润 <b>$0.00</b></span><span>0 本金闪电贷</span></div>
+      <div id="kpiBalChips" class="chips"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>热钱包 Gas & 链上健康度</span>
+        <span id="kpiOwnerPill" class="pill">--</span>
+      </div>
+      <div id="kpiWalletHype" class="big">-- HYPE</div>
+      <div id="kpiWalletSub" class="subline"><span>估值 <b>$--</b></span><span>BaseFee <b>-- gwei</b></span></div>
+      <div id="kpiRpcSub" class="subline" style="margin-top:4px;"><span>RPC P50/P95 <b>--</b></span><span>错误 <b>0</b></span></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>全链盯盘覆盖 & 高危热表</span>
+        <span id="kpiBlockMeta" class="card-meta">Blk #--</span>
+      </div>
+      <div id="kpiWatchBig" class="big">-- 活跃负债</div>
+      <div id="kpiWatchSub" class="subline"><span>总索引 <b>--</b> 账户</span><span>高危热表 <b>--</b> · 观察 <b>--</b></span></div>
+      <div id="kpiSysSub" class="subline" style="margin-top:4px;"><span>内存 <b>-- MB</b></span><span>连续运行 <b>--</b></span></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>当前最接近清算目标 (Min HF)</span>
+        <span id="kpiHypePx" class="card-meta">HYPE $--</span>
+      </div>
+      <div id="kpiMinHf" class="big">--</div>
+      <div id="kpiMinDesc" class="subline"><span>--</span><span>距清算 <b>--%</b></span></div>
+      <div id="kpiMinProfit" class="subline" style="margin-top:4px;"><span>债务 <b>$--</b></span><span>预估单笔净利 <b>$--</b></span></div>
+    </div>
+  </section>
+
+  <!-- Row 2: Contract & Risk Parameters + Lending Protocols Coverage -->
+  <section class="grid-2">
+    <div class="card">
+      <div class="card-title">
+        <span>HyperLiquidator 合约 & 实盘风控护栏</span>
+        <span id="cfgModeBadge" class="pill">--</span>
+      </div>
+      <div class="kv-grid">
+        <div class="kv-box full">
+          <div class="kv-k">
+            <span id="cfgContractLabel">HyperLiquidator 合约地址</span>
+            <button class="btn sm" onclick="copyText(STATE?.config?.liquidator_contract || '')">复制</button>
+          </div>
+          <div class="kv-v" id="cfgContract">--</div>
+        </div>
+        <div class="kv-box full">
+          <div class="kv-k">
+            <span>Owner 隔离热钱包（仅限此地址调用清算 & 提币）</span>
+            <button class="btn sm" onclick="copyText(STATE?.config?.owner_address || '')">复制</button>
+          </div>
+          <div class="kv-v" id="cfgOwner">--</div>
+        </div>
+        <div class="kv-box">
+          <div class="kv-k"><span>单笔净利下限 / Gas 上限占比</span></div>
+          <div class="kv-v" id="cfgProfitGas">--</div>
+        </div>
+        <div class="kv-box">
+          <div class="kv-k"><span>EIP-1559 动态小费范围</span></div>
+          <div class="kv-v" id="cfgGasRange">--</div>
+        </div>
+        <div class="kv-box">
+          <div class="kv-k"><span>热表快扫 / 全量扫描 / 价格异动</span></div>
+          <div class="kv-v" id="cfgCadence">--</div>
+        </div>
+        <div class="kv-box">
+          <div class="kv-k"><span>频控 / 冷却 / 路由池 / TG 推送</span></div>
+          <div class="kv-v" id="cfgGuards">--</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span id="protoCardTitle">接入借贷协议 & 索引覆盖</span>
+        <span id="protoTotalMeta" class="card-meta">-- 协议</span>
+      </div>
+      <div class="scroll" style="max-height:290px;">
+        <table>
+          <thead>
+            <tr>
+              <th>协议 / 池</th>
+              <th>类型</th>
+              <th class="num">闪电贷费</th>
+              <th class="num">索引账户</th>
+              <th class="num">高危 / 观察</th>
+              <th class="num">同步区块</th>
+            </tr>
+          </thead>
+          <tbody id="protoBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- Row 3: On-chain Executed Liquidations + Live Simulation/Exec Feed -->
+  <section class="grid-2-wide">
+    <div class="card">
+      <div class="card-title">
+        <span>链上实盘清算成交记录（HyperLiquidator · LiquidationExecuted）</span>
+        <span id="liqHistMeta" class="card-meta">实时链上扫描</span>
+      </div>
+      <div class="scroll" style="max-height:290px;">
+        <table>
+          <thead>
+            <tr>
+              <th>区块 / Tx</th>
+              <th>协议</th>
+              <th>借款人</th>
+              <th>币对</th>
+              <th class="num">偿还规模</th>
+              <th class="num">实收净利</th>
+            </tr>
+          </thead>
+          <tbody id="liqHistBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>实时预检仿真 & 执行事件流（eth_call / 广播 / 确认）</span>
+        <span id="evCntMeta" class="card-meta">0 条</span>
+      </div>
+      <div id="evFeed" class="ev-feed">
+        <div class="empty-state">引擎运行中，正在监听 HF &lt; 1.0 触发与链上仿真事件…</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Row 4: Live Danger-Zone Watchlist (HF < 1.15) -->
+  <section class="card">
+    <div class="card-title">
+      <span>实时高危清算盯盘榜（HF &lt; 1.15，按健康度升序排列）</span>
+      <span id="watchSummaryMeta" class="card-meta">--</span>
+    </div>
+    <div class="toolbar">
+      <div class="filter-group" id="watchFilters">
+        <button class="btn sm active-f" data-f="all" onclick="setFilter('all')">全部 (0)</button>
+        <button class="btn sm" data-f="hot" onclick="setFilter('hot')">🔥 1s 高危 &lt;1.08 (0)</button>
+      </div>
+      <input id="watchSearch" class="search-input" type="text" placeholder="筛选借款人地址 / 币对..." oninput="renderWatchlist()">
+    </div>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>状态</th>
+            <th>协议 / 市场</th>
+            <th>借款人</th>
+            <th class="num">抵押品 USD</th>
+            <th class="num">负债 USD</th>
+            <th class="num">健康度 HF</th>
+            <th class="num">距清算跌幅</th>
+            <th class="num">可清算比例</th>
+            <th class="num">预估单笔净利</th>
+            <th class="num">更新</th>
+          </tr>
+        </thead>
+        <tbody id="watchBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Row 5: Live Engine Logs -->
+  <section class="card">
+    <div class="card-title">
+      <span id="logCardTitle">引擎实时运行日志</span>
+      <div class="filter-group">
+        <button class="btn sm active-f" id="logBtnKey" onclick="setLogMode('key')">关键摘要 & 清算事件</button>
+        <button class="btn sm" id="logBtnAll" onclick="setLogMode('all')">全部最新日志</button>
+      </div>
+    </div>
+    <div id="logBox" class="term">加载日志中...</div>
+  </section>
+
+  <footer>
+    <span>零本金原子闪电清算 · 每次出击前强制执行 eth_call 真利润预检，不盈利不广播、不烧 Gas；清算收益沉淀在 HyperLiquidator 合约中由 Owner 独享提取。</span>
+    <span id="footSync" class="mono">--</span>
+  </footer>
+</main>
+
+<script>
+let STATE = null;
+let curFilter = 'all';
+let logMode = 'key';
+let curChain = (() => {
+  try {
+    const q = new URLSearchParams(location.search).get('chain');
+    if (q === 'base' || q === 'hyperevm') return q;
+    const saved = localStorage.getItem('entropy-mev-chain');
+    if (saved === 'base' || saved === 'hyperevm') return saved;
+  } catch (e) {}
+  return 'hyperevm';
+})();
+
+const fmtUsd = (v, d = 2) => (v < 0 ? '-$' : '$') + Math.abs(v || 0).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+const fmtNative = (v, sym) => {
+  const n = Number(v || 0);
+  const d = (sym === 'ETH' && n < 0.2) ? 5 : 4;
+  return `${n.toFixed(d)} ${sym}`;
+};
+const shortAddr = (a) => a && a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : (a || '--');
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fmtDur = (s) => {
+  if (!s || s < 0) return '--';
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  return h > 0 ? `${h}h ${m}m` : `${m}m ${s % 60}s`;
+};
+const fmtAge = (s) => {
+  if (s < 60) return `${s}s前`;
+  return `${Math.floor(s / 60)}m${s % 60}s前`;
+};
+const protoTagCls = (g) => {
+  const s = String(g || '').toLowerCase();
+  if (s.includes('felix') || s.includes('morpho')) return 'felix';
+  if (s.includes('hyperlend') || s.includes('aave')) return 'hyperlend';
+  return 'hypurrfi';
+};
+
+function selectChain(chain) {
+  if (chain !== 'hyperevm' && chain !== 'base') return;
+  curChain = chain;
+  curFilter = 'all';
+  try {
+    localStorage.setItem('entropy-mev-chain', chain);
+    const u = new URL(location.href);
+    u.searchParams.set('chain', chain);
+    history.replaceState(null, '', u.pathname + u.search);
+  } catch (e) {}
+  updateChainTabsSelection();
+  refreshState(false);
+}
+
+function updateChainTabsSelection() {
+  ['hyperevm', 'base'].forEach(k => {
+    const el = document.getElementById('tab-' + k);
+    if (el) el.classList.toggle('selected', curChain === k);
+  });
+}
+updateChainTabsSelection();
+
+function renderChainTabs(overview) {
+  if (!overview) return;
+  ['hyperevm', 'base'].forEach(k => {
+    const o = overview[k];
+    if (!o) return;
+    const badge = document.getElementById('tabBadge-' + k);
+    if (badge) {
+      if (!o.active) {
+        badge.className = 'pill bad';
+        badge.innerHTML = '<span class="dot"></span>离线';
+      } else if (o.live_armed) {
+        badge.className = 'pill on';
+        badge.innerHTML = '<span class="dot"></span>LIVE';
+      } else if (o.enabled) {
+        badge.className = 'pill warn';
+        badge.innerHTML = '<span class="dot"></span>DRY-RUN';
+      } else {
+        badge.className = 'pill info';
+        badge.innerHTML = '<span class="dot"></span>SHADOW';
+      }
+    }
+    const sub = document.getElementById('tabSub-' + k);
+    if (sub) {
+      const hfStr = o.min_hf ? `MinHF ${o.min_hf.toFixed(4)}` : 'MinHF --';
+      sub.textContent = `${(o.active_debt_borrowers || 0).toLocaleString()} 负债 · ${o.hot_count || 0} 高危 · ${hfStr} · ${fmtNative(o.wallet_native, o.native_symbol)}`;
+    }
+    const rEl = document.getElementById('tabRight-' + k);
+    if (rEl) {
+      const claim = o.claimable_usd || 0;
+      rEl.innerHTML = `<div class="${claim > 0 ? 'pos' : ''}" style="font-weight:700;">${fmtUsd(claim, 2)}</div><div class="muted" style="font-size:11px;">${o.liquidations_count || 0} 笔 · ${o.rpc_p50_ms || 0}ms</div>`;
+    }
+  });
+}
+
+function tickClock() {
+  const d = new Date();
+  const u = new Date(d.getTime() + (d.getTimezoneOffset() + 480) * 60000);
+  const p = (n) => String(n).padStart(2, '0');
+  document.getElementById('clock').textContent = `CST ${p(u.getHours())}:${p(u.getMinutes())}:${p(u.getSeconds())}`;
+}
+tickClock(); setInterval(tickClock, 1000);
+
+function syncThemeLabel() {
+  const dark = document.documentElement.classList.contains('dark');
+  document.getElementById('themeBtn').textContent = dark ? '切换浅色' : '切换深色';
+}
+function toggleTheme() {
+  const dark = document.documentElement.classList.toggle('dark');
+  const val = dark ? 'dark' : 'light';
+  try {
+    localStorage.setItem('entropy-theme', val);
+    localStorage.setItem('arb-rs-theme', val);
+    localStorage.setItem('grid-rs-theme', val);
+    localStorage.setItem('vol-rs-theme', val);
+  } catch (e) {}
+  syncThemeLabel();
+}
+syncThemeLabel();
+
+function copyText(txt) {
+  if (!txt) return;
+  navigator.clipboard?.writeText(txt).catch(() => {});
+}
+
+function setFilter(f) {
+  curFilter = f;
+  document.querySelectorAll('#watchFilters .btn').forEach(b => {
+    b.classList.toggle('active-f', b.dataset.f === f);
+  });
+  renderWatchlist();
+}
+
+function setLogMode(m) {
+  logMode = m;
+  document.getElementById('logBtnKey').classList.toggle('active-f', m === 'key');
+  document.getElementById('logBtnAll').classList.toggle('active-f', m === 'all');
+  renderLogs();
+}
+
+function renderWatchlist() {
+  if (!STATE) return;
+  const list = STATE.watchlist || [];
+  const explorer = (STATE.chain && STATE.chain.explorer) || 'https://hyperevmscan.io';
+  const q = (document.getElementById('watchSearch').value || '').trim().toLowerCase();
+
+  // Dynamically build protocol filter buttons for active chain
+  const groupCounts = {};
+  list.forEach(x => {
+    const g = x.protocol_group || 'Other';
+    groupCounts[g] = (groupCounts[g] || 0) + 1;
+  });
+  const groups = Object.keys(groupCounts).sort();
+  if (curFilter !== 'all' && curFilter !== 'hot' && !groupCounts[curFilter]) {
+    curFilter = 'all';
+  }
+  const hotCnt = list.filter(x => x.is_hot).length;
+  const hotThr = (STATE.config && STATE.config.hot_watch_hf_threshold) || 1.08;
+  const filterBtns = [
+    `<button class="btn sm ${curFilter === 'all' ? 'active-f' : ''}" data-f="all" onclick="setFilter('all')">全部 (${list.length})</button>`,
+    `<button class="btn sm ${curFilter === 'hot' ? 'active-f' : ''}" data-f="hot" onclick="setFilter('hot')">🔥 高危热表 &lt;${hotThr} (${hotCnt})</button>`,
+    ...groups.map(g => `<button class="btn sm ${curFilter === g ? 'active-f' : ''}" data-f="${esc(g)}" onclick="setFilter('${esc(g)}')">${esc(g)} (${groupCounts[g]})</button>`),
+  ];
+  document.getElementById('watchFilters').innerHTML = filterBtns.join('');
+
+  const filtered = list.filter(x => {
+    if (curFilter === 'hot' && !x.is_hot) return false;
+    if (curFilter !== 'all' && curFilter !== 'hot' && x.protocol_group !== curFilter) return false;
+    if (q && !x.borrower.includes(q) && !x.protocol.toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  const sumDebt = filtered.reduce((s, x) => s + (x.debt_usd || 0), 0);
+  const sumProfit = filtered.reduce((s, x) => s + (x.est_net_profit_usd || 0), 0);
+  document.getElementById('watchSummaryMeta').textContent =
+    `筛选 ${filtered.length} 仓 · 负债总额 ${fmtUsd(sumDebt, 0)} · 潜在清算净利池 ${fmtUsd(sumProfit, 0)}`;
+
+  const tbody = document.getElementById('watchBody');
+  if (!filtered.length) {
+    tbody.innerHTML = '<tr><td colspan="10" class="empty-state">当前筛选条件下暂无 HF &lt; 1.15 高危账户</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = filtered.map(x => {
+    const stTag = x.is_ready
+      ? '<span class="tag ready">⚡ READY</span>'
+      : (x.is_hot ? '<span class="tag hot">🔥 高危热表</span>' : '<span class="tag watch">观察</span>');
+    const pCls = protoTagCls(x.protocol_group);
+    const hfCls = x.health_factor < 1.0 ? 'neg' : (x.health_factor < 1.04 ? 'neg' : (x.health_factor < 1.08 ? 'warn-c' : ''));
+    const dangerPct = Math.max(4, Math.min(100, ((1.15 - x.health_factor) / 0.15) * 100));
+    const fillColor = x.health_factor < 1.03 ? 'var(--red)' : (x.health_factor < 1.08 ? 'var(--yellow)' : 'var(--blue)');
+    return `
+      <tr>
+        <td>${stTag}</td>
+        <td><span class="tag ${pCls}">${esc(x.protocol)}</span></td>
+        <td class="mono"><a class="link-ext" href="${explorer}/address/${esc(x.borrower)}" target="_blank" rel="noopener">${shortAddr(x.borrower)}</a></td>
+        <td class="num">${fmtUsd(x.collateral_usd, 0)}</td>
+        <td class="num"><b>${fmtUsd(x.debt_usd, 0)}</b></td>
+        <td class="num">
+          <div class="hf-cell">
+            <b class="${hfCls}">${x.health_factor.toFixed(4)}</b>
+            <div class="hf-bar"><div class="hf-fill" style="width:${dangerPct.toFixed(1)}%;background:${fillColor};"></div></div>
+          </div>
+        </td>
+        <td class="num ${x.dist_to_liq_pct < 3 ? 'neg' : (x.dist_to_liq_pct < 7 ? 'warn-c' : 'muted')}">-${Math.max(0, x.dist_to_liq_pct).toFixed(2)}%</td>
+        <td class="num muted">${Math.round((x.close_factor || 1) * 100)}%</td>
+        <td class="num pos"><b>${fmtUsd(x.est_net_profit_usd, 2)}</b></td>
+        <td class="num muted">${fmtAge(x.age_sec)}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function renderLogs() {
+  if (!STATE) return;
+  const lines = STATE.logs_tail || [];
+  const filtered = logMode === 'all'
+    ? lines
+    : lines.filter(l => /LIQ_|SHADOW_KPI_SUMMARY|B_LIQ_READY|verified HyperLiquidator|price shock|starting .*MEV|backfill|borrower index|live mode|shadow mode/i.test(l));
+  const box = document.getElementById('logBox');
+  box.textContent = filtered.length ? filtered.slice(-60).join('\n') : '暂无匹配的关键日志';
+  box.scrollTop = box.scrollHeight;
+}
+
+function renderAll(st) {
+  STATE = st;
+  const chain = st.chain || { key: 'hyperevm', label: 'HyperEVM', chain_id: 999, native_symbol: 'HYPE', explorer: 'https://hyperevmscan.io', deploy_block: 0 };
+  const explorer = chain.explorer || 'https://hyperevmscan.io';
+  const nativeSym = chain.native_symbol || 'HYPE';
+  const svc = st.service || {};
+  const cfg = st.config || {};
+  const oc = st.onchain || {};
+  const sc = st.scanner || {};
+  const ls = sc.lending || {};
+  const wl = st.watchlist || [];
+
+  renderChainTabs(st.chains_overview);
+  updateChainTabsSelection();
+
+  document.getElementById('brandSub').textContent = `${chain.label} 闪电清算`;
+  document.getElementById('cfgContractLabel').textContent = `HyperLiquidator 合约地址 (${chain.label} · Chain ID ${chain.chain_id})`;
+  document.getElementById('logCardTitle').textContent = `引擎实时运行日志（${svc.unit || 'mev-bot'}）`;
+
+  // Header mode pill
+  const mp = document.getElementById('modePill');
+  if (!svc.active) {
+    mp.className = 'pill bad';
+    mp.innerHTML = `<span class="dot"></span>${esc(chain.label)} 离线`;
+  } else if (st.live_armed) {
+    mp.className = 'pill on';
+    mp.innerHTML = `<span class="dot"></span>${esc(chain.label)} LIVE 实盘`;
+  } else if (cfg.enabled) {
+    mp.className = 'pill warn';
+    mp.innerHTML = `<span class="dot"></span>${esc(chain.label)} DRY-RUN`;
+  } else {
+    mp.className = 'pill info';
+    mp.innerHTML = `<span class="dot"></span>${esc(chain.label)} SHADOW 雷达`;
+  }
+
+  // Row 1 KPI 1: Contract profit
+  const claimUsd = oc.total_claimable_usd || 0;
+  document.getElementById('kpiClaimUsd').textContent = fmtUsd(claimUsd, 2);
+  document.getElementById('kpiLiqCnt').textContent = `${oc.liquidations_count || 0} 笔成交`;
+  document.getElementById('kpiClaimSub').innerHTML =
+    `<span>累计成交利润 <b>${fmtUsd(oc.liquidations_profit_usd || 0, 2)}</b></span><span>0 本金闪电贷</span>`;
+  const chips = (oc.contract_balances || []).map(b =>
+    `<span class="chip"><b>${esc(b.symbol)}</b> ${b.amount.toFixed(4)} (${fmtUsd(b.usd, 2)})</span>`
+  );
+  const cNat = oc.contract_native ?? oc.contract_native_hype ?? 0;
+  if (cNat > 0) {
+    chips.push(`<span class="chip"><b>${esc(nativeSym)}</b> ${cNat.toFixed(4)}</span>`);
+  }
+  document.getElementById('kpiBalChips').innerHTML = chips.length
+    ? chips.join('')
+    : (cfg.liquidator_contract
+        ? '<span class="chip muted">合约当前净留存 0（等待首笔 HF &lt; 1.0 清算）</span>'
+        : `<span class="chip muted">${esc(chain.label)} 合约待部署（转入少量 ${esc(nativeSym)} Gas 后即可一键上链）</span>`);
+
+  // Row 1 KPI 2: Hot wallet & RPC
+  const op = document.getElementById('kpiOwnerPill');
+  if (oc.contract_owner_ok) {
+    op.className = 'pill on';
+    op.innerHTML = '<span class="dot"></span>Owner 已核验';
+  } else if (cfg.liquidator_contract) {
+    op.className = 'pill warn';
+    op.innerHTML = '<span class="dot"></span>校验中';
+  } else {
+    op.className = 'pill info';
+    op.innerHTML = '<span class="dot"></span>待部署合约';
+  }
+  const wNat = oc.wallet_native ?? oc.wallet_hype ?? 0;
+  document.getElementById('kpiWalletHype').textContent = fmtNative(wNat, nativeSym);
+  document.getElementById('kpiWalletSub').innerHTML =
+    `<span>估值 <b>${fmtUsd(oc.wallet_usd || 0, 2)}</b></span><span>Gas <b>${(oc.basefee_gwei || 0).toFixed(4)} gwei</b></span>`;
+  document.getElementById('kpiRpcSub').innerHTML =
+    `<span>RPC P50/P95 <b>${sc.rpc_p50_ms || 0}/${sc.rpc_p95_ms || 0}ms</b></span>` +
+    `<span>错误 <b class="${(sc.rpc_errors || 0) > 0 ? 'neg' : 'pos'}">${sc.rpc_errors || 0}</b></span>`;
+
+  // Row 1 KPI 3: Coverage
+  document.getElementById('kpiBlockMeta').textContent = `Blk #${(sc.block || 0).toLocaleString()}`;
+  document.getElementById('kpiWatchBig').textContent = `${(ls.active_debt_borrowers || 0).toLocaleString()} 活跃负债`;
+  document.getElementById('kpiWatchSub').innerHTML =
+    `<span>总索引 <b>${(ls.total_borrowers || 0).toLocaleString()}</b></span>` +
+    `<span>高危热表 <b class="warn-c">${ls.hot_count || 0}</b> · 观察 <b>${ls.watch_count || 0}</b> · 可清 <b class="${(ls.ready_count || 0) > 0 ? 'neg' : ''}">${ls.ready_count || 0}</b></span>`;
+  document.getElementById('kpiSysSub').innerHTML =
+    `<span>内存 <b>${(svc.memory_mb || 0).toFixed(1)} MB</b> · 重启 <b>${svc.restarts || 0}</b></span><span>运行 <b>${fmtDur(svc.uptime_sec)}</b></span>`;
+
+  // Row 1 KPI 4: Min HF target
+  const natPx = sc.native_usd ?? sc.hype_usd ?? 0;
+  document.getElementById('kpiHypePx').textContent = `${nativeSym} ${fmtUsd(natPx, nativeSym === 'ETH' ? 2 : 3)}`;
+  const top = wl[0];
+  if (top) {
+    const hfEl = document.getElementById('kpiMinHf');
+    hfEl.textContent = top.health_factor.toFixed(4);
+    hfEl.className = 'big ' + (top.health_factor < 1.02 ? 'neg' : (top.health_factor < 1.06 ? 'warn-c' : ''));
+    document.getElementById('kpiMinDesc').innerHTML =
+      `<span><b>${esc(top.protocol)}</b> ${shortAddr(top.borrower)}</span><span>距清算 <b class="${top.dist_to_liq_pct < 2 ? 'neg' : 'warn-c'}">-${Math.max(0, top.dist_to_liq_pct).toFixed(2)}%</b></span>`;
+    document.getElementById('kpiMinProfit').innerHTML =
+      `<span>负债 <b>${fmtUsd(top.debt_usd, 0)}</b></span><span>预估净利 <b class="pos">${fmtUsd(top.est_net_profit_usd, 2)}</b></span>`;
+  } else {
+    document.getElementById('kpiMinHf').textContent = '--';
+    document.getElementById('kpiMinHf').className = 'big';
+    document.getElementById('kpiMinDesc').innerHTML = `<span>${esc(ls.min_hf_desc || '暂无 HF < 1.15 目标')}</span>`;
+    document.getElementById('kpiMinProfit').innerHTML = '<span>负债 <b>$--</b></span><span>预估净利 <b>$--</b></span>';
+  }
+
+  // Row 2 Left: Contract & Risk Params
+  const cb = document.getElementById('cfgModeBadge');
+  cb.className = 'pill ' + (st.live_armed ? 'on' : (cfg.enabled ? 'warn' : 'info'));
+  cb.innerHTML = `<span class="dot"></span>${st.live_armed ? 'eth_call 预检 + 自动发单' : (cfg.enabled ? 'Dry-Run 仿真' : 'SHADOW 只读雷达')}`;
+
+  document.getElementById('cfgContract').innerHTML = cfg.liquidator_contract
+    ? `<a class="link-ext" href="${explorer}/address/${esc(cfg.liquidator_contract)}" target="_blank" rel="noopener">${esc(cfg.liquidator_contract)} ↗</a>`
+    : `<span class="muted">待部署（等待 ${esc(chain.label)} 链热钱包 Gas 到账）</span>`;
+  document.getElementById('cfgOwner').innerHTML = cfg.owner_address
+    ? `<a class="link-ext" href="${explorer}/address/${esc(cfg.owner_address)}" target="_blank" rel="noopener">${esc(cfg.owner_address)} ↗</a> <span class="muted">Nonce ${oc.wallet_nonce ?? 0}</span>`
+    : '<span class="muted">未配置</span>';
+  document.getElementById('cfgProfitGas').textContent = `≥ ${fmtUsd(cfg.min_net_profit_usd, 2)} · Gas ≤ ${cfg.max_gas_cost_share_pct}%`;
+  document.getElementById('cfgGasRange').textContent = `${cfg.min_priority_fee_gwei} ~ ${cfg.max_priority_fee_gwei} gwei`;
+  document.getElementById('cfgCadence').textContent = `${cfg.hot_poll_interval_secs}s / ${cfg.hf_poll_interval_secs}s / ±${cfg.oracle_shock_trigger_pct}%`;
+  document.getElementById('cfgGuards').textContent = `${cfg.max_tx_per_minute}tx/m · ${cfg.borrower_cooldown_secs}s · ${cfg.pools_count}池 · TG:${cfg.telegram_enabled ? '开' : '关'}`;
+
+  // Row 2 Right: Protocols
+  const protos = st.protocols || [];
+  const pNames = protos.map(p => p.name).join(' + ');
+  document.getElementById('protoCardTitle').textContent = `接入借贷协议 & 索引覆盖${pNames ? '（' + pNames + '）' : ''}`;
+  document.getElementById('protoTotalMeta').textContent = `${protos.length} 协议 · ${cfg.pools_count || 0} DEX 池`;
+  document.getElementById('protoBody').innerHTML = protos.map(p => {
+    const kindLbl = p.kind === 'morpho_blue' ? 'Morpho Blue' : (p.kind === 'aave_v3' ? 'Aave V3' : 'Euler V2');
+    const feeLbl = p.flashloan_fee_bps === 0 ? '<span class="pos">0 bp</span>' : `${p.flashloan_fee_bps} bp`;
+    return `
+      <tr>
+        <td><b>${esc(p.name)}</b></td>
+        <td class="muted">${kindLbl}</td>
+        <td class="num">${feeLbl}</td>
+        <td class="num"><b>${(p.borrowers_indexed || 0).toLocaleString()}</b></td>
+        <td class="num"><span class="warn-c">${p.hot_count || 0}</span> / ${p.watch_count || 0}</td>
+        <td class="num muted">#${(p.head_block || 0).toLocaleString()}</td>
+      </tr>
+    `;
+  }).join('') || '<tr><td colspan="6" class="empty-state">暂无协议数据</td></tr>';
+
+  // Row 3 Left: On-chain Liquidations
+  const liqs = oc.liquidations || [];
+  document.getElementById('liqHistMeta').textContent = `${oc.liquidations_count || 0} 笔成交 · 累计 ${fmtUsd(oc.liquidations_profit_usd || 0, 2)}`;
+  const emptyLiqMsg = cfg.liquidator_contract
+    ? `${esc(chain.label)} 合约已就绪（部署区块 #${(chain.deploy_block || 0).toLocaleString()}），暂未出现可盈利 HF &lt; 1.0 清算单；一旦命中并成交将自动显示在此并推送 Telegram。`
+    : `${esc(chain.label)} 当前运行在 SHADOW 只读预热模式（正在实时索引活跃借款人与监控 HF），待热钱包转入少量 ${esc(nativeSym)} Gas 并部署 HyperLiquidator 合约后即可切换 LIVE 实盘自动抢单。`;
+  document.getElementById('liqHistBody').innerHTML = liqs.length ? liqs.map(x => `
+    <tr>
+      <td class="mono"><a class="link-ext" href="${explorer}/tx/${esc(x.tx_hash)}" target="_blank" rel="noopener">#${x.block} · ${shortAddr(x.tx_hash)} ↗</a></td>
+      <td><span class="tag ${protoTagCls(x.protocol)}">${esc(x.protocol)}</span></td>
+      <td class="mono"><a class="link-ext" href="${explorer}/address/${esc(x.borrower)}" target="_blank" rel="noopener">${shortAddr(x.borrower)}</a></td>
+      <td class="mono">${esc(x.collateral_symbol)}→${esc(x.debt_symbol)}</td>
+      <td class="num">${fmtUsd(x.repaid_usd, 2)}</td>
+      <td class="num pos"><b>+${x.profit_amount.toFixed(4)} ${esc(x.debt_symbol)} (${fmtUsd(x.profit_usd, 2)})</b></td>
+    </tr>
+  `).join('') : `<tr><td colspan="6" class="empty-state">${emptyLiqMsg}</td></tr>`;
+
+  // Row 3 Right: Exec / Sim Event Feed
+  const evs = st.exec_events || [];
+  document.getElementById('evCntMeta').textContent = `${evs.length} 条`;
+  document.getElementById('evFeed').innerHTML = evs.length ? evs.map(e => {
+    const cls = e.level === 'ok' ? 'ok' : (e.level === 'ready' ? 'ready' : (e.level === 'warn' ? 'hot' : 'watch'));
+    return `
+      <div class="ev-row">
+        <div class="ev-head">
+          <span class="tag ${cls}">${esc(e.tag)}</span>
+          <span class="muted mono" style="font-size:11px;">${esc((e.ts || '').replace('T', ' ').slice(0, 19))}</span>
+        </div>
+        <div class="ev-msg">${esc(e.message)}</div>
+      </div>
+    `;
+  }).join('') : '<div class="empty-state">暂无清算仿真或广播事件</div>';
+
+  renderWatchlist();
+  renderLogs();
+
+  document.getElementById('footSync').textContent =
+    `${chain.label} · 同步时间 ${st.ts_cst || '--'} CST · RPC:${oc.rpc_ok ? 'OK' : 'WARN'} · PID:${svc.pid || '--'}`;
+}
+
+async function refreshState(force = false) {
+  const targetChain = curChain;
+  try {
+    const qs = `?chain=${encodeURIComponent(targetChain)}` + (force ? '&force=1' : '');
+    const r = await fetch('./api/state' + qs, { cache: 'no-store' });
+    if (!r.ok) return;
+    const data = await r.json();
+    if (curChain !== targetChain) return; // ignore stale response after fast tab switch
+    renderAll(data);
+  } catch (e) {}
+}
+
+refreshState(false);
+setInterval(() => refreshState(false), 4000);
+</script>
+</body>
+</html>

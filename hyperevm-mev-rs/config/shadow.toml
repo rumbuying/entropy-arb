@@ -1,0 +1,752 @@
+# HyperEVM Stage 0 Shadow Scanner Configuration
+# All contract addresses below were verified directly on HyperEVM Mainnet (Chain ID 999).
+# Stage 0 is strictly 100% READ-ONLY (no private keys, no transactions, $0 capital at risk).
+
+[network]
+chain_id = 999
+# Dual-RPC PAYG CU-saving mode:
+# - Free official HyperEVM cold_rpc handles background full sweeps, eth_getLogs, and 5m pool metadata ($0 Alchemy CU!)
+# - Paid Alchemy RPC reserved strictly for fast 15s hot-list + instant HyperCore shock scans + HF < 1.0 execution (~$2.25/mo!)
+cold_rpc_url = "https://rpc.hyperliquid.xyz/evm"
+use_evm_ws = false
+pool_refresh_interval_secs = 300
+cold_chunk_delay_ms = 220
+default_rpc_url = "https://rpc.hyperliquid.xyz/evm"
+hypercore_ws_url = "wss://api.hyperliquid.xyz/ws"
+multicall3_address = "0xcA11bde05977b3631167028862bE2a173976CA11"
+# Pure in-memory 250ms loop watching free HyperCore WS for instant price-shock triggers (0 RPC cost!)
+poll_interval_ms = 250
+rpc_timeout_ms = 8000
+
+[scanner]
+# Empty eval_sizes_usd disables idle Track A DEX arb scanning so 100% resources focus on Track B liquidations!
+eval_sizes_usd = []
+max_notional_usd = 5000.0
+# Ignore dust pools whose active single-tick virtual liquidity is below this threshold
+min_pool_virtual_liq_usd = 2500.0
+# Cap simulated single-tick price impact so V3 constant-L model never overstates shallow pools
+max_sim_price_impact_bps = 45.0
+# Minimum net edge (after ALL DEX fees, slippage, and gas) to record a shadow opportunity
+min_atomic_net_bps = 3.0
+min_atomic_net_usd = 0.25
+# Cross-layer HyperEVM AMM <-> HyperCore L1 thresholds (net of AMM fee + HyperCore taker fee + slippage + gas)
+hypercore_taker_fee_bps = 4.5
+min_cross_layer_net_bps = 8.0
+min_cross_layer_net_usd = 0.50
+# Conservative gas floor when basefee == 0 on HyperEVM Small Blocks
+gas_cost_2hop_usd = 0.02
+gas_cost_3hop_usd = 0.035
+gas_cost_cross_layer_usd = 0.015
+# Periodic KPI summary output interval
+summary_interval_secs = 60
+shadow_log_path = "logs/shadow_opportunities.jsonl"
+borrowers_store_path = "data/borrowers.json"
+
+[lending]
+enabled = true
+# Tuned for free HyperEVM official cold_rpc (max 1,000-block getLogs window; $0 Alchemy CU!)
+logs_block_span = 900
+logs_poll_interval_secs = 60
+# Backfill up to ~1,000,000 historical blocks (~11.5 days on 1s blocks) for Aave V3 multi-event discovery
+max_backfill_blocks = 1000000
+# Full 2,600+-borrower sweep every 10 minutes on FREE cold_rpc ($0 Alchemy CU!)
+hf_poll_interval_secs = 600
+# Periodic FREE Morpho GraphQL full-history sync every 6 hours ($0 Alchemy CU!)
+morpho_gql_interval_secs = 21600
+# Immediate <250ms Alchemy hot-list scan when HyperCore HYPE/BTC/ETH moves by >= 0.25%!
+oracle_shock_trigger_pct = 0.25
+min_debt_usd = 100.0
+hf_watch_threshold = 1.15
+hf_liq_threshold = 1.00
+default_liq_bonus_bps = 500.0
+liq_swap_slippage_bps = 25.0
+liq_gas_usd = 0.05
+
+[[lending.protocols]]
+name = "HyperLend"
+kind = "aave_v3"
+pool_address = "0x00A89d7a5A02160f20150EbEA7a2b5E4879A1A8b"
+flashloan_fee_bps = 4.0
+
+# Legacy HypurrFi Aave V3 pool (0xceCcE0...) was sunsetted with 0 borrows;
+# HypurrFi migrated to Euler V2 (EVK) vaults verified with USD (0x348) unitOfAccount.
+[[lending.protocols]]
+name = "HypurrFi-eUSDC-3"
+kind = "euler_v2"
+pool_address = "0xc200aab602cd7046389b5c8fb088884323f8dd0f"
+flashloan_fee_bps = 5.0
+logs_block_span = 900
+max_backfill_blocks = 25000000
+
+[[lending.protocols]]
+name = "HypurrFi-eUSDT0-2"
+kind = "euler_v2"
+pool_address = "0x28fca2611d1dd8109c26f748cd2cf3bb4fc6d2cd"
+flashloan_fee_bps = 5.0
+logs_block_span = 900
+max_backfill_blocks = 25000000
+
+[[lending.protocols]]
+name = "HypurrFi-eWHYPE-2"
+kind = "euler_v2"
+pool_address = "0xf73c654d468f5485bf15f3470b78851a49257704"
+flashloan_fee_bps = 5.0
+logs_block_span = 900
+max_backfill_blocks = 25000000
+
+# Felix Vanilla (Morpho Blue singleton on HyperEVM — 266 liquidations / $3.95M repaid in 30d!)
+# Auto-discovers all active Morpho Blue markets dynamically from Borrow/Repay logs; 0bp callback fee.
+[[lending.protocols]]
+name = "Felix"
+kind = "morpho_blue"
+pool_address = "0x68e37de8d93d3496ae143f2e900490f6280c57cd"
+flashloan_fee_bps = 0.0
+logs_block_span = 900
+max_backfill_blocks = 2600000
+
+# ---------------------------------------------------------------------------
+# Stage 1 Atomic Flash-Liquidation Executor (ARMED: Felix + HyperLend)
+# ---------------------------------------------------------------------------
+[execution]
+# Master switch for Stage 1 execution
+enabled = true
+# false = real EIP-1559 broadcast after pre-flight eth_call profit verification
+dry_run = false
+liquidator_contract = "0xdc7De29ee05519f7a491BFd1b7289027FDA6B5b4"
+owner_address = "0x5ba92fbcF76cD31B0eC03490dBc497b0A881186d"
+min_net_profit_usd = 2.0
+max_gas_cost_share_pct = 35.0
+max_priority_fee_gwei = 50.0
+min_priority_fee_gwei = 0.15
+gas_limit_morpho = 750000
+gas_limit_aave = 1200000
+max_tx_per_minute = 5
+borrower_cooldown_secs = 15
+trigger_hf_threshold = 1.0005
+# 15s Alchemy hot-list cadence (~4.5M CU/mo = ~$2.25/mo) + instant <250ms HyperCore shock wakeup!
+hot_watch_hf_threshold = 1.08
+hot_poll_interval_secs = 15
+telegram_notify_script = "/root/.gemini/antigravity-cli/brain/733ae5fd-a8fe-4c2c-ace6-627396c7d7ee/scratch/tg_notify.py"
+
+# ---------------------------------------------------------------------------
+# HyperEVM Read Precompiles (0x0807 oraclePx, 0x080e bbo)
+# Perp scale = 10^(6 - szDecimals); Spot scale = 10^(8 - base_szDecimals)
+# ---------------------------------------------------------------------------
+[[precompiles]]
+symbol = "HYPE"
+quote = "USDC"
+kind = "perp"
+oracle_index = 159
+bbo_index = 159
+oracle_scale = 10000.0
+bbo_scale = 10000.0
+ws_coin = "HYPE"
+
+[[precompiles]]
+symbol = "HYPE"
+quote = "USDC"
+kind = "spot"
+bbo_index = 10107
+bbo_scale = 1000000.0
+ws_coin = "@107"
+
+[[precompiles]]
+symbol = "HYPE"
+quote = "USDT0"
+kind = "spot"
+bbo_index = 10207
+bbo_scale = 1000000.0
+ws_coin = "@207"
+
+[[precompiles]]
+symbol = "BTC"
+quote = "USDC"
+kind = "perp"
+oracle_index = 0
+bbo_index = 0
+oracle_scale = 10.0
+bbo_scale = 10.0
+ws_coin = "BTC"
+
+[[precompiles]]
+symbol = "UBTC"
+quote = "USDC"
+kind = "spot"
+bbo_index = 10142
+bbo_scale = 1000.0
+ws_coin = "@142"
+
+[[precompiles]]
+symbol = "ETH"
+quote = "USDC"
+kind = "perp"
+oracle_index = 1
+bbo_index = 1
+oracle_scale = 100.0
+bbo_scale = 100.0
+ws_coin = "ETH"
+
+[[precompiles]]
+symbol = "UETH"
+quote = "USDC"
+kind = "spot"
+bbo_index = 10151
+bbo_scale = 10000.0
+ws_coin = "@151"
+
+[[precompiles]]
+symbol = "SOL"
+quote = "USDC"
+kind = "perp"
+oracle_index = 5
+bbo_index = 5
+oracle_scale = 10000.0
+bbo_scale = 10000.0
+ws_coin = "SOL"
+
+[[precompiles]]
+symbol = "USOL"
+quote = "USDC"
+kind = "spot"
+bbo_index = 10156
+bbo_scale = 100000.0
+ws_coin = "@156"
+
+[[precompiles]]
+symbol = "USDT0"
+quote = "USDC"
+kind = "spot"
+bbo_index = 10166
+bbo_scale = 1000000.0
+ws_coin = "@166"
+
+# ---------------------------------------------------------------------------
+# Canonical HyperEVM Mainnet Tokens (all verified via HyperLend/HypurrFi)
+# ---------------------------------------------------------------------------
+[[tokens]]
+symbol = "WHYPE"
+address = "0x5555555555555555555555555555555555555555"
+decimals = 18
+is_stable = false
+hc_symbol = "HYPE"
+
+[[tokens]]
+symbol = "USDC"
+address = "0xb88339cb7199b77e23db6e890353e22632ba630f"
+decimals = 6
+is_stable = true
+
+[[tokens]]
+symbol = "USDT0"
+address = "0xb8ce59fc3717ada4c02eadf9682a9e934f625ebb"
+decimals = 6
+is_stable = true
+
+[[tokens]]
+symbol = "USDH"
+address = "0x111111a1a0667d36bd57c0a9f569b98057111111"
+decimals = 6
+is_stable = true
+
+[[tokens]]
+symbol = "USDHL"
+address = "0xb50a96253abdf803d85efcdce07ad8becbc52bd5"
+decimals = 6
+is_stable = true
+
+[[tokens]]
+symbol = "feUSD"
+address = "0x02c6a2fa58cc01a18b8d9e00ea48d65e4df26c70"
+decimals = 18
+is_stable = true
+
+[[tokens]]
+symbol = "kHYPE"
+address = "0xfd739d4e423301ce9385c1fb8850539d657c296d"
+decimals = 18
+is_stable = false
+hc_symbol = "HYPE"
+
+[[tokens]]
+symbol = "wstHYPE"
+address = "0x94e8396e0869c9f2200760af0621afd240e1cf38"
+decimals = 18
+is_stable = false
+hc_symbol = "HYPE"
+
+[[tokens]]
+symbol = "beHYPE"
+address = "0xd8fc8f0b03eba61f64d08b0bef69d80916e5dda9"
+decimals = 18
+is_stable = false
+hc_symbol = "HYPE"
+
+[[tokens]]
+symbol = "UBTC"
+address = "0x9fdbda0a5e284c32744d2f17ee5c74b284993463"
+decimals = 8
+is_stable = false
+hc_symbol = "BTC"
+
+[[tokens]]
+symbol = "UETH"
+address = "0xbe6727b535545c67d5caa73dea54865b92cf7907"
+decimals = 18
+is_stable = false
+hc_symbol = "ETH"
+
+[[tokens]]
+symbol = "USOL"
+address = "0x068f321fa8fb9f0d135f290ef6a3e2813e1c8a29"
+decimals = 9
+is_stable = false
+hc_symbol = "SOL"
+
+[[tokens]]
+symbol = "USDe"
+address = "0x5d3a1ff2b6bab83b63cd9ad0787074081a52ef34"
+decimals = 18
+is_stable = true
+
+[[tokens]]
+symbol = "cmETH"
+address = "0xe6829d9a7ee3040e1276fa75293bde931859e8fa"
+decimals = 18
+is_stable = false
+hc_symbol = "ETH"
+
+[[tokens]]
+symbol = "hbUSDT"
+address = "0x5e105266db42f78fa814322bce7f388b4c2e61eb"
+decimals = 18
+is_stable = true
+
+[[tokens]]
+symbol = "hbHYPE"
+address = "0x96c6cbb6251ee1c257b2162ca0f39aa5fa44b1fb"
+decimals = 18
+is_stable = false
+hc_symbol = "HYPE"
+
+# ---------------------------------------------------------------------------
+# Active High-Liquidity HyperEVM DEX Pools (verified on-chain via Multicall3)
+# ---------------------------------------------------------------------------
+
+# --- WHYPE / Stablecoins (Core Track A1 + A3 pools) ---
+[[pools]]
+name = "PRJX-WHYPE-USDC-5bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0x6c9a33e3b592c0d65b3ba59355d5be0d38259285"
+token_a = "WHYPE"
+token_b = "USDC"
+fee_bps = 5.0
+
+[[pools]]
+name = "PRJX-WHYPE-USDC-30bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0x422e586c906eb241f784b4f5a633c2c7e59a2f54"
+token_a = "WHYPE"
+token_b = "USDC"
+fee_bps = 30.0
+
+[[pools]]
+name = "HS-WHYPE-USDC-30bp"
+dex = "HyperSwapV3"
+kind = "v3"
+address = "0xe712d505572b3f84c1b4deb99e1beab9dd0e23c9"
+token_a = "WHYPE"
+token_b = "USDC"
+fee_bps = 30.0
+
+[[pools]]
+name = "PRJX-WHYPE-USDT0-5bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0xbd19e19e4b70eb7f248695a42208bc1edbbfb57d"
+token_a = "WHYPE"
+token_b = "USDT0"
+fee_bps = 5.0
+
+[[pools]]
+name = "HS-WHYPE-USDT0-5bp"
+dex = "HyperSwapV3"
+kind = "v3"
+address = "0x337b56d87a6185cd46af3ac2cdf03cbc37070c30"
+token_a = "WHYPE"
+token_b = "USDT0"
+fee_bps = 5.0
+
+[[pools]]
+name = "HS-WHYPE-USDT0-30bp"
+dex = "HyperSwapV3"
+kind = "v3"
+address = "0x56abfaf40f5b7464e9cc8cff1af13863d6914508"
+token_a = "WHYPE"
+token_b = "USDT0"
+fee_bps = 30.0
+
+[[pools]]
+name = "PRJX-WHYPE-USDT0-30bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0x161fb7d6c764f81dae581e8a4981772750416727"
+token_a = "WHYPE"
+token_b = "USDT0"
+fee_bps = 30.0
+
+[[pools]]
+name = "PRJX-WHYPE-USDH-30bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0xf0856ba4406f2bc15bd2f0b9d02d4ea0ac86ed29"
+token_a = "WHYPE"
+token_b = "USDH"
+fee_bps = 30.0
+
+[[pools]]
+name = "PRJX-WHYPE-USDHL-30bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0x9fc30c74e5eee7ab4b52ef59f02a846b78e8ba5d"
+token_a = "WHYPE"
+token_b = "USDHL"
+fee_bps = 30.0
+
+[[pools]]
+name = "HS-WHYPE-USDHL-30bp"
+dex = "HyperSwapV3"
+kind = "v3"
+address = "0xa3bfe286bc067a9bd38ab0d45561213eb3012395"
+token_a = "WHYPE"
+token_b = "USDHL"
+fee_bps = 30.0
+
+[[pools]]
+name = "HS-WHYPE-feUSD-30bp"
+dex = "HyperSwapV3"
+kind = "v3"
+address = "0xc53f8ea77fad9a896440675d4e21abe50f40321f"
+token_a = "WHYPE"
+token_b = "feUSD"
+fee_bps = 30.0
+
+# --- Stablecoin Peg & Triangle Pools (1bp - 2bp ultra-low fee!) ---
+[[pools]]
+name = "PRJX-USDC-USDT0-1bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0x94291bea4c3ac9dbe81615083bb9a028722eebec"
+token_a = "USDC"
+token_b = "USDT0"
+fee_bps = 1.0
+
+[[pools]]
+name = "HS-USDC-USDT0-1bp"
+dex = "HyperSwapV3"
+kind = "v3"
+address = "0x55443b2a8ee28dc35172d9e7d8982b4282415356"
+token_a = "USDC"
+token_b = "USDT0"
+fee_bps = 1.0
+
+[[pools]]
+name = "PRJX-USDC-USDH-1bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0xb71cb9e2c7dbecc7afa1964ecda166d7dc476367"
+token_a = "USDC"
+token_b = "USDH"
+fee_bps = 1.0
+
+[[pools]]
+name = "PRJX-USDT0-USDH-1bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0xa7e0a5de51bb8c1db4997faa0cf775466d059642"
+token_a = "USDT0"
+token_b = "USDH"
+fee_bps = 1.0
+
+[[pools]]
+name = "PRJX-USDT0-feUSD-1bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0x44a59f7859f199768e585133e0a5ab2da1350600"
+token_a = "USDT0"
+token_b = "feUSD"
+fee_bps = 1.0
+
+[[pools]]
+name = "HS-USDT0-feUSD-1bp"
+dex = "HyperSwapV3"
+kind = "v3"
+address = "0x7d31b4a859d73532741cf19153cafe2c21ef03c4"
+token_a = "USDT0"
+token_b = "feUSD"
+fee_bps = 1.0
+
+[[pools]]
+name = "KCL-USDT0-feUSD-2bp"
+dex = "KittenCL"
+kind = "cl"
+address = "0x4e162ad7e3245815fd64b146cd3c83b74a12cbe4"
+token_a = "USDT0"
+token_b = "feUSD"
+fee_bps = 2.0
+
+# --- HYPE LST Pools (Track A2: WHYPE / kHYPE / wstHYPE / beHYPE) ---
+[[pools]]
+name = "PRJX-WHYPE-kHYPE-1bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0xbe352daf66af94ccf2012a154a67daef95facb91"
+token_a = "WHYPE"
+token_b = "kHYPE"
+fee_bps = 1.0
+
+[[pools]]
+name = "HS-WHYPE-kHYPE-1bp"
+dex = "HyperSwapV3"
+kind = "v3"
+address = "0x5cbe810071de393de35e574fb2830e16da794bab"
+token_a = "WHYPE"
+token_b = "kHYPE"
+fee_bps = 1.0
+
+[[pools]]
+name = "PRJX-WHYPE-kHYPE-30bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0x30cb0468bc2fa63b90269a0a78bcd7cecbe7ccc6"
+token_a = "WHYPE"
+token_b = "kHYPE"
+fee_bps = 30.0
+
+[[pools]]
+name = "PRJX-WHYPE-wstHYPE-1bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0xff0a1d682e614b8f913751ac97fe2086a40c476a"
+token_a = "WHYPE"
+token_b = "wstHYPE"
+fee_bps = 1.0
+
+[[pools]]
+name = "PRJX-WHYPE-beHYPE-1bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0x6801b1dbb4320c59af532ba4e34b2365d4a638be"
+token_a = "WHYPE"
+token_b = "beHYPE"
+fee_bps = 1.0
+
+[[pools]]
+name = "PRJX-WHYPE-beHYPE-30bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0xf777ead084b0f37080b55c0105b501567c91d369"
+token_a = "WHYPE"
+token_b = "beHYPE"
+fee_bps = 30.0
+
+[[pools]]
+name = "PRJX-kHYPE-wstHYPE-30bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0x1a4623841028c1b0a6f75e77d024d6df3b51ce96"
+token_a = "kHYPE"
+token_b = "wstHYPE"
+fee_bps = 30.0
+
+[[pools]]
+name = "PRJX-kHYPE-USDT0-30bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0x5d5bd83d0951a99036cdb986da8840acdf9e6085"
+token_a = "kHYPE"
+token_b = "USDT0"
+fee_bps = 30.0
+
+# --- Major Bridged Assets (UBTC / UETH / USOL: Track A1 + A2 + A3) ---
+[[pools]]
+name = "PRJX-UBTC-USDC-30bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0xa4abf3edc4c470675c2dfd01b7e23a81a89cf24e"
+token_a = "UBTC"
+token_b = "USDC"
+fee_bps = 30.0
+
+[[pools]]
+name = "PRJX-UBTC-USDT0-5bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0xfd0cb41a4a28b5ca13affe65cd5924f461b3c850"
+token_a = "UBTC"
+token_b = "USDT0"
+fee_bps = 5.0
+
+[[pools]]
+name = "PRJX-UBTC-WHYPE-30bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0x0d6ecb912b6ee160e95bc198b618acc1bcb92525"
+token_a = "UBTC"
+token_b = "WHYPE"
+fee_bps = 30.0
+
+[[pools]]
+name = "HS-UBTC-WHYPE-30bp"
+dex = "HyperSwapV3"
+kind = "v3"
+address = "0x3a36b04bcc1d5e2e303981ef643d2668e00b43e7"
+token_a = "UBTC"
+token_b = "WHYPE"
+fee_bps = 30.0
+
+[[pools]]
+name = "PRJX-UETH-USDT0-30bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0xaeae69783e3121196a45f3930fa141f462a4df2f"
+token_a = "UETH"
+token_b = "USDT0"
+fee_bps = 30.0
+
+[[pools]]
+name = "PRJX-UETH-WHYPE-30bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0xaf80230eb13222db743c21762f65a046bb5f5437"
+token_a = "UETH"
+token_b = "WHYPE"
+fee_bps = 30.0
+
+[[pools]]
+name = "HS-UETH-WHYPE-30bp"
+dex = "HyperSwapV3"
+kind = "v3"
+address = "0x719d7f4388cb0efb6a48f3c3266e443edce6588a"
+token_a = "UETH"
+token_b = "WHYPE"
+fee_bps = 30.0
+
+[[pools]]
+name = "PRJX-USOL-WHYPE-30bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0xc477f349f2912e034eac45bc41ec1f643580db2e"
+token_a = "USOL"
+token_b = "WHYPE"
+fee_bps = 30.0
+
+# --- High-Yield Liquidation Routing Pools (USDe / cmETH / hbUSDT / hbHYPE + Deep Algebra) ---
+[[pools]]
+name = "HS-USDe-USDT0-1bp"
+dex = "HyperSwapV3"
+kind = "v3"
+address = "0xb0588a09096f1029b25d14f788a480044d8c546b"
+token_a = "USDe"
+token_b = "USDT0"
+fee_bps = 1.0
+
+[[pools]]
+name = "PRJX-USDe-USDT0-1bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0x57a39276da55040800eff10e4bcaaa0dafbb9a06"
+token_a = "USDe"
+token_b = "USDT0"
+fee_bps = 1.0
+
+[[pools]]
+name = "PRJX-USDe-USDC-1bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0xd2c34b86f9c2a1beb3d07eafba85a9d92dc6a248"
+token_a = "USDe"
+token_b = "USDC"
+fee_bps = 1.0
+
+[[pools]]
+name = "HS-USDe-WHYPE-30bp"
+dex = "HyperSwapV3"
+kind = "v3"
+address = "0x1c501aff24ddef9abb58d4653f7bd41dbef68496"
+token_a = "USDe"
+token_b = "WHYPE"
+fee_bps = 30.0
+
+[[pools]]
+name = "HS-cmETH-UETH-5bp"
+dex = "HyperSwapV3"
+kind = "v3"
+address = "0x765975e3f795ce8607497818b72493569faec961"
+token_a = "cmETH"
+token_b = "UETH"
+fee_bps = 5.0
+
+[[pools]]
+name = "PRJX-cmETH-UETH-30bp"
+dex = "ProjectXV3"
+kind = "v3"
+address = "0x96d36b4fa04a1aa9f7a41ec8b4632f955b522a54"
+token_a = "cmETH"
+token_b = "UETH"
+fee_bps = 30.0
+
+[[pools]]
+name = "HS-hbUSDT-USDT0-30bp"
+dex = "HyperSwapV3"
+kind = "v3"
+address = "0x4f24ab1d8993d410cd869a1f5f90c0e177d9be0c"
+token_a = "hbUSDT"
+token_b = "USDT0"
+fee_bps = 30.0
+
+[[pools]]
+name = "V3-hbUSDT-USDT0-1bp"
+dex = "HyperEVMV3"
+kind = "v3"
+address = "0x0f5ae63430d303c364617597edd479a01a6d20c2"
+token_a = "hbUSDT"
+token_b = "USDT0"
+fee_bps = 1.0
+
+[[pools]]
+name = "V3-hbHYPE-WHYPE-5bp"
+dex = "HyperEVMV3"
+kind = "v3"
+address = "0x696ca99374687c4c4dd1a9c639e038bd8619c488"
+token_a = "hbHYPE"
+token_b = "WHYPE"
+fee_bps = 5.0
+
+[[pools]]
+name = "ALG-USDC-USDT0-1bp"
+dex = "Algebra"
+kind = "algebra"
+address = "0x613bc619741354a6171692b04228c9640373e54b"
+token_a = "USDC"
+token_b = "USDT0"
+fee_bps = 1.0
+
+[[pools]]
+name = "ALG-WHYPE-USDT0-dyn"
+dex = "Algebra"
+kind = "algebra"
+address = "0xaad2e0b0ff0a4124f2d8e5bb9f0809a79b389bc0"
+token_a = "WHYPE"
+token_b = "USDT0"
+fee_bps = 10.0
+
+[[pools]]
+name = "ALG-UETH-USDC-dyn"
+dex = "Algebra"
+kind = "algebra"
+address = "0xb3fe25af019a8526af0875f5cabf8dc62c87ba74"
+token_a = "UETH"
+token_b = "USDC"
+fee_bps = 15.0

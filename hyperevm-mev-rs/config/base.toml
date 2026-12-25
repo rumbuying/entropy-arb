@@ -1,0 +1,663 @@
+# Base Mainnet (Chain ID 8453) Atomic Flash-Liquidation Engine Configuration
+# Covers Base Morpho Blue (top high-liquidation markets incl. Coinbase retail loans)
+# + Base Aave V3 (funded by 0%-fee Base Morpho Blue flashLoan).
+
+[network]
+chain_id = 8453
+chain_name = "Base"
+native_token_symbol = "WETH"
+rpc_env_var = "BASE_RPC_URL"
+ws_env_var = "BASE_WS_URL"
+# Dual-RPC PAYG CU-saving mode:
+# - Free public cold_rpc handles background full sweeps, eth_getLogs, and 5m pool metadata ($0 Alchemy CU!)
+# - Paid Alchemy RPC reserved strictly for fast 10s hot-list + instant HyperCore shock scans + HF < 1.0 execution (~$3.4/mo!)
+cold_rpc_url = "https://base-rpc.publicnode.com"
+use_evm_ws = false
+pool_refresh_interval_secs = 300
+cold_chunk_delay_ms = 80
+hypercore_enabled = true
+default_rpc_url = "https://base-rpc.publicnode.com"
+hypercore_ws_url = "wss://api.hyperliquid.xyz/ws"
+multicall3_address = "0xcA11bde05977b3631167028862bE2a173976CA11"
+# Pure in-memory 250ms loop watching free HyperCore WS for instant price-shock triggers (0 RPC cost!)
+poll_interval_ms = 250
+rpc_timeout_ms = 8000
+
+[scanner]
+# Empty eval_sizes_usd disables Track A DEX arb scanning so 100% CPU/RPC focuses on Track B liquidations!
+eval_sizes_usd = []
+max_notional_usd = 5000.0
+min_pool_virtual_liq_usd = 2500.0
+max_sim_price_impact_bps = 45.0
+min_atomic_net_bps = 3.0
+min_atomic_net_usd = 0.25
+hypercore_taker_fee_bps = 4.5
+min_cross_layer_net_bps = 8.0
+min_cross_layer_net_usd = 0.50
+gas_cost_2hop_usd = 0.02
+gas_cost_3hop_usd = 0.035
+gas_cost_cross_layer_usd = 0.015
+summary_interval_secs = 60
+shadow_log_path = "logs/base_opportunities.jsonl"
+borrowers_store_path = "data/borrowers_base.json"
+
+[lending]
+enabled = true
+# Base runs at ~5 blocks/sec (~432,000 blocks/day); 30-block lag avoids indexer tip races
+logs_safe_head_lag = 30
+# Auto-prune repaid zero-debt accounts on Base so HF polling stays fast & focused on live debt!
+prune_zero_debt = true
+logs_block_span = 20000
+logs_poll_interval_secs = 60
+# Backfill ~3 days (~1.3M blocks) of recent active borrowers on Base (runs on free cold_rpc!)
+max_backfill_blocks = 1300000
+# Full 8,000+-borrower sweep every 10 minutes on FREE cold_rpc ($0 Alchemy CU!)
+hf_poll_interval_secs = 600
+# Periodic FREE Morpho GraphQL full-history sync every 6 hours ($0 Alchemy CU!)
+morpho_gql_interval_secs = 21600
+# Instant <250ms Alchemy hot-list wakeup whenever BTC/ETH/SOL/XRP/DOGE/ZEC/HYPE/VVV/AAVE moves >= 0.25%!
+oracle_shock_trigger_pct = 0.25
+min_debt_usd = 200.0
+hf_watch_threshold = 1.15
+hf_liq_threshold = 1.00
+default_liq_bonus_bps = 500.0
+liq_swap_slippage_bps = 30.0
+liq_gas_usd = 0.10
+
+[[lending.protocols]]
+name = "Base-Morpho"
+kind = "morpho_blue"
+pool_address = "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb"
+flashloan_fee_bps = 0.0
+logs_block_span = 20000
+max_backfill_blocks = 1300000
+# Allowlist top verified real high-liquidation Base Morpho markets (ignores fake meme-oracle markets!)
+market_allowlist = [
+  "0x9103c3b4e834476c9a62ea009ba2c884ee42e94e6e314a26f04d312434191836", # cbBTC/USDC (86% LLTV)
+  "0xe458a501c1103ca3b256f2bcb45d223263fb34b6349d82675494ce3a94ce1327", # cbZEC/USDC (62.5% LLTV -> 12.68% bonus!)
+  "0xd4a903dc6d949519060c7707f9604fdc9772c046e05c2e3a8fce0bd7196e4109", # cbXRP/USDC (62.5% LLTV -> 12.68% bonus!)
+  "0x8793cf302b8ffd655ab97bd1c695dbd967807e8367a65cb2f4edaf1380ba1bda", # WETH/USDC (86% LLTV)
+  "0x0ca10126f6c94cbd9cf0a48cc9516ae5e3dec5aa68303e6d988ee37c5149bf0d", # cbETH/USDC (77% LLTV -> 7.41% bonus!)
+  "0x7dc02ff6c536b1d49d7fba770438d79f5bd1f1c78884629b7d1aaee19675782b", # SOL/USDC (62.5% LLTV -> 12.68% bonus!)
+  "0x73527ddd796e6d4f48387adaae36f6f3d49d606d7f2a15eb0c931416a58875d8", # cbDOGE/USDC (62.5% LLTV -> 12.68% bonus!)
+  "0x09276541cfecb6920a80679a1deced4dde3ae64bf5fc2c9c1f9c21e0c152e1a5", # JitoSOL/USDC (62.5% LLTV -> 12.68% bonus!)
+  "0xc338cc2dc3f6a25bace40a920eea39ff27f184899def6bda478e27e591e5cef2", # ezETH/WETH (91.5% LLTV)
+  "0x55953738f570c22e1e4cf9bd74d6f78f35ee32bfaa06a75c4f4bb166f35ee32b", # WETH/USDC alt
+  "0x54cf9be57fdfa6457a660991907434ff9d295c465a603a50126ff647d50b7354", # USDe/USDC (91.5% LLTV, $226M borrow!)
+  "0x6b18063dad27c7493f47350f7c066f430e004feb78d00e9b1d46d6b5098fee92", # VVV/USDC (77.0% LLTV -> 7.41% bonus, $6.9M!)
+  "0x84662b4f95b85d6b082b68d32cf71bb565b3f22f216a65509cc2ede7dccdfe8c", # cbETH/WETH (94.5% LLTV, $5.0M)
+  "0x3a4048c64ba1b375330d376b1ce40e4047d03b47ab4d48af484edec9fec801ba", # wstETH/WETH (94.5% LLTV, $2.9M)
+  "0x67ebd84b2fb39e3bc5a13d97e4c07abe1ea617e40654826e9abce252e95f049e", # cbBTC/EURC (86.0% LLTV -> 4.38% bonus, $2.3M)
+  "0x13c42741a359ac4a8aa8287d2be109dcf28344484f91185f9a79bd5a805a55ae", # wstETH/USDC (86.0% LLTV -> 4.38% bonus, $1.5M)
+  "0x76629002c9fdb20fb2092053a4f22c5c65e04a81887218b9546f2a2d82b4c0a8", # cbHYPE/USDC (62.5% LLTV -> 12.68% bonus, $1.2M!)
+  "0xfdfecf85a4dd90a7637ae2aaf28b35061166f0e62bfc714c565eed9f7e959783", # cbXRP/USDC (77.0% LLTV -> 7.41% bonus, $1.1M)
+]
+
+[[lending.protocols]]
+name = "Base-AaveV3"
+kind = "aave_v3"
+pool_address = "0xA238Dd80C259a72e81d7e4664a9801593F98d1c5"
+flashloan_fee_bps = 0.0
+logs_block_span = 20000
+max_backfill_blocks = 800000
+
+# ---------------------------------------------------------------------------
+# Stage 1 Execution Config for Base Mainnet (armed once ETH lands & contract deployed)
+# ---------------------------------------------------------------------------
+[execution]
+enabled = true
+dry_run = false
+liquidator_contract = "0x77f3181F782188e6Ccd7E1400c97CF3696Ae822A"
+owner_address = "0x5ba92fbcF76cD31B0eC03490dBc497b0A881186d"
+min_net_profit_usd = 2.0
+max_gas_cost_share_pct = 35.0
+# Safe cap for ~$10 initial Base ETH gas budget (~$3.50 max tip per tx; raise once topped up)
+max_priority_fee_gwei = 2.0
+min_priority_fee_gwei = 0.02
+gas_limit_morpho = 700000
+gas_limit_aave = 1150000
+max_tx_per_minute = 5
+borrower_cooldown_secs = 15
+trigger_hf_threshold = 1.0005
+hot_watch_hf_threshold = 1.06
+# 10s Alchemy hot-list cadence (~6.7M CU/mo = ~$3.37/mo) + instant 0ms HyperCore shock wakeup!
+hot_poll_interval_secs = 10
+min_wallet_gas_warn = 0.0008
+telegram_notify_script = "/root/.gemini/antigravity-cli/brain/733ae5fd-a8fe-4c2c-ace6-627396c7d7ee/scratch/tg_notify.py"
+
+# ---------------------------------------------------------------------------
+# Live HyperCore L1 WS Price Feeds for Sub-100ms Base Price-Shock Triggers
+# (No oracle_index/bbo_index -> never calls HyperEVM precompiles on Base!)
+# ---------------------------------------------------------------------------
+[[precompiles]]
+symbol = "BTC"
+quote = "USDC"
+kind = "perp"
+ws_coin = "BTC"
+
+[[precompiles]]
+symbol = "ETH"
+quote = "USDC"
+kind = "perp"
+ws_coin = "ETH"
+
+[[precompiles]]
+symbol = "SOL"
+quote = "USDC"
+kind = "perp"
+ws_coin = "SOL"
+
+[[precompiles]]
+symbol = "XRP"
+quote = "USDC"
+kind = "perp"
+ws_coin = "XRP"
+
+[[precompiles]]
+symbol = "ZEC"
+quote = "USDC"
+kind = "perp"
+ws_coin = "ZEC"
+
+[[precompiles]]
+symbol = "DOGE"
+quote = "USDC"
+kind = "perp"
+ws_coin = "DOGE"
+
+[[precompiles]]
+symbol = "HYPE"
+quote = "USDC"
+kind = "perp"
+ws_coin = "HYPE"
+
+[[precompiles]]
+symbol = "VVV"
+quote = "USDC"
+kind = "perp"
+ws_coin = "VVV"
+
+[[precompiles]]
+symbol = "AAVE"
+quote = "USDC"
+kind = "perp"
+ws_coin = "AAVE"
+
+# ---------------------------------------------------------------------------
+# Verified Base Mainnet Tokens
+# ---------------------------------------------------------------------------
+[[tokens]]
+symbol = "USDC"
+address = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+decimals = 6
+is_stable = true
+
+[[tokens]]
+symbol = "EURC"
+address = "0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42"
+decimals = 6
+is_stable = false
+
+[[tokens]]
+symbol = "WETH"
+address = "0x4200000000000000000000000000000000000006"
+decimals = 18
+is_stable = false
+hc_symbol = "ETH"
+
+[[tokens]]
+symbol = "cbBTC"
+address = "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
+decimals = 8
+is_stable = false
+hc_symbol = "BTC"
+
+[[tokens]]
+symbol = "cbETH"
+address = "0x2ae3f1ec7f1f5012cfeab0185bfc7aa3cf0dec22"
+decimals = 18
+is_stable = false
+hc_symbol = "ETH"
+
+[[tokens]]
+symbol = "weETH"
+address = "0x04c0599ae5a44757c0af6f9ec3b93da8976c150a"
+decimals = 18
+is_stable = false
+hc_symbol = "ETH"
+
+[[tokens]]
+symbol = "ezETH"
+address = "0x2416092f143378750bb29b79ed961ab195cceea5"
+decimals = 18
+is_stable = false
+hc_symbol = "ETH"
+
+[[tokens]]
+symbol = "cbXRP"
+address = "0xcb585250f852c6c6bf90434ab21a00f02833a4af"
+decimals = 6
+is_stable = false
+hc_symbol = "XRP"
+
+[[tokens]]
+symbol = "cbZEC"
+address = "0xb2000000000000000000008501b13360000cb2ec"
+decimals = 8
+is_stable = false
+hc_symbol = "ZEC"
+
+[[tokens]]
+symbol = "cbDOGE"
+address = "0xcbd06e5a2b0c65597161de254aa074e489deb510"
+decimals = 8
+is_stable = false
+hc_symbol = "DOGE"
+
+[[tokens]]
+symbol = "SOL"
+address = "0x311935cd80b76769bf2ecc9d8ab7635b2139cf82"
+decimals = 9
+is_stable = false
+hc_symbol = "SOL"
+
+[[tokens]]
+symbol = "JitoSOL"
+address = "0x97be14dd8f994a5364573bc035d85309e7cb34de"
+decimals = 9
+is_stable = false
+hc_symbol = "SOL"
+
+[[tokens]]
+symbol = "wstETH"
+address = "0xc1cba3fcea344f92d9239c08c0568f6f2f0ee452"
+decimals = 18
+is_stable = false
+hc_symbol = "ETH"
+
+[[tokens]]
+symbol = "cbHYPE"
+address = "0xb200000000000000000000451d033a5000cb479e"
+decimals = 18
+is_stable = false
+hc_symbol = "HYPE"
+
+[[tokens]]
+symbol = "VVV"
+address = "0xacfe6019ed1a7dc6f7b508c02d1b04ec88cc21bf"
+decimals = 18
+is_stable = false
+hc_symbol = "VVV"
+
+[[tokens]]
+symbol = "USDe"
+address = "0x5d3a1ff2b6bab83b63cd9ad0787074081a52ef34"
+decimals = 18
+is_stable = true
+
+[[tokens]]
+symbol = "LBTC"
+address = "0xecac9c5f704e954931349da37f60e39f515c11c1"
+decimals = 8
+is_stable = false
+hc_symbol = "BTC"
+
+[[tokens]]
+symbol = "tBTC"
+address = "0x236aa50979d5f3de3bd1eeb40e81137f22ab794b"
+decimals = 18
+is_stable = false
+hc_symbol = "BTC"
+
+[[tokens]]
+symbol = "AAVE"
+address = "0x63706e401c06ac8513145b7687a14804d17f814b"
+decimals = 18
+is_stable = false
+hc_symbol = "AAVE"
+
+# ---------------------------------------------------------------------------
+# Verified Deep Base Mainnet Pools (Uniswap V3 + Aerodrome Slipstream)
+# All verified on-chain: slot0() + uniswapV3SwapCallback!
+# ---------------------------------------------------------------------------
+[[pools]]
+name = "UNIV3-WETH-USDC-5bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0xd0b53d9277642d899df5c87a3966a349a798f224"
+token_a = "WETH"
+token_b = "USDC"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-WETH-USDC-30bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0x6c561b446416e1a00e8e93e221854d6ea4171372"
+token_a = "WETH"
+token_b = "USDC"
+fee_bps = 30.0
+
+[[pools]]
+name = "AERO-WETH-USDC-1.6bp"
+dex = "AeroSlipstream"
+kind = "v3"
+address = "0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59"
+token_a = "WETH"
+token_b = "USDC"
+fee_bps = 1.6
+
+[[pools]]
+name = "AERO-WETH-USDC-1bp"
+dex = "AeroSlipstream"
+kind = "v3"
+address = "0xb4cb800910b228ed3d0834cf79d697127bbb00e5"
+token_a = "WETH"
+token_b = "USDC"
+fee_bps = 1.0
+
+[[pools]]
+name = "UNIV3-cbBTC-USDC-5bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0xfbb6eed8e7aa03b138556eedaf5d271a5e1e43ef"
+token_a = "cbBTC"
+token_b = "USDC"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-cbBTC-USDC-30bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0xec558e484cc9f2210714e345298fdc53b253c27d"
+token_a = "cbBTC"
+token_b = "USDC"
+fee_bps = 30.0
+
+[[pools]]
+name = "AERO-cbBTC-USDC-4.7bp"
+dex = "AeroSlipstream"
+kind = "v3"
+address = "0x4e962bb3889bf030368f56810a9c96b83cb3e778"
+token_a = "cbBTC"
+token_b = "USDC"
+fee_bps = 4.7
+
+[[pools]]
+name = "UNIV3-cbBTC-WETH-5bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0x7aea2e8a3843516afa07293a10ac8e49906dabd1"
+token_a = "cbBTC"
+token_b = "WETH"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-cbZEC-WETH-100bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0x00278697f1264852ef465b6cac9183639db22aa7"
+token_a = "cbZEC"
+token_b = "WETH"
+fee_bps = 100.0
+
+[[pools]]
+name = "UNIV3-cbZEC-USDC-100bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0x824ed9d2f9ca65636eba5a89d3bc3c9fe7cc3f9a"
+token_a = "cbZEC"
+token_b = "USDC"
+fee_bps = 100.0
+
+[[pools]]
+name = "AERO-cbXRP-WETH-25bp"
+dex = "AeroSlipstream"
+kind = "v3"
+address = "0xa6da283cf7d06b2279626e787c329d6acf7e2994"
+token_a = "cbXRP"
+token_b = "WETH"
+fee_bps = 25.0
+
+[[pools]]
+name = "UNIV3-cbXRP-USDC-100bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0x3733cbb1402c788900a0a152e61c9aa31888fb95"
+token_a = "cbXRP"
+token_b = "USDC"
+fee_bps = 100.0
+
+[[pools]]
+name = "AERO-cbETH-WETH-0.6bp"
+dex = "AeroSlipstream"
+kind = "v3"
+address = "0x47ca96ea59c13f72745928887f84c9f52c3d7348"
+token_a = "cbETH"
+token_b = "WETH"
+fee_bps = 0.6
+
+[[pools]]
+name = "UNIV3-cbETH-WETH-1bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0xa9dafa443a02fbc907cb0093276b3e6f4ef02a46"
+token_a = "cbETH"
+token_b = "WETH"
+fee_bps = 1.0
+
+[[pools]]
+name = "UNIV3-weETH-WETH-1bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0xb1419a7f9e8c6e434b1d05377e0dbc4154e3de78"
+token_a = "weETH"
+token_b = "WETH"
+fee_bps = 1.0
+
+[[pools]]
+name = "AERO-weETH-WETH-0.8bp"
+dex = "AeroSlipstream"
+kind = "v3"
+address = "0xbd3cd0d9d429b41f0a2e1c026552bd598294d5e0"
+token_a = "weETH"
+token_b = "WETH"
+fee_bps = 0.8
+
+[[pools]]
+name = "UNIV3-ezETH-WETH-5bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0x58603091b4da10685e114d85e330cab36e655627"
+token_a = "ezETH"
+token_b = "WETH"
+fee_bps = 5.0
+
+[[pools]]
+name = "AERO-JitoSOL-cbBTC-1bp"
+dex = "AeroSlipstream"
+kind = "v3"
+address = "0xe2b8c33ae97658cead06afd47c7f3857e5851871"
+token_a = "JitoSOL"
+token_b = "cbBTC"
+fee_bps = 1.0
+
+[[pools]]
+name = "AERO-SOL-cbBTC-2.4bp"
+dex = "AeroSlipstream"
+kind = "v3"
+address = "0xc01c2800186207270ba5386532a8173c5b7dd194"
+token_a = "SOL"
+token_b = "cbBTC"
+fee_bps = 2.4
+
+[[pools]]
+name = "UNIV3-SOL-USDC-30bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0x1cca8388e671e83010843a1a0535b04f2d7e946b"
+token_a = "SOL"
+token_b = "USDC"
+fee_bps = 30.0
+
+[[pools]]
+name = "AERO-cbDOGE-cbBTC-37bp"
+dex = "AeroSlipstream"
+kind = "v3"
+address = "0x363d1607b8da83d6b6ea76d017ceecf1316bb08a"
+token_a = "cbDOGE"
+token_b = "cbBTC"
+fee_bps = 37.0
+
+[[pools]]
+name = "AERO-cbDOGE-WETH-100bp"
+dex = "AeroSlipstream"
+kind = "v3"
+address = "0xfb338cb462c9e44cae9f442feb09e8e904ffed47"
+token_a = "cbDOGE"
+token_b = "WETH"
+fee_bps = 100.0
+
+[[pools]]
+name = "UNIV3-USDC-EURC-5bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0x7279c08a36333e12c3fc81747963264c100d66fb"
+token_a = "USDC"
+token_b = "EURC"
+fee_bps = 5.0
+
+[[pools]]
+name = "AERO-USDC-EURC-0.7bp"
+dex = "AeroSlipstream"
+kind = "v3"
+address = "0xe846373c1a92b167b4e9cd5d8e4d6b1db9e90ec7"
+token_a = "USDC"
+token_b = "EURC"
+fee_bps = 0.7
+
+[[pools]]
+name = "AERO-WETH-EURC-1.6bp"
+dex = "AeroSlipstream"
+kind = "v3"
+address = "0x5d4e504eb4c526995e0cc7a6e327fda75d8b52b5"
+token_a = "WETH"
+token_b = "EURC"
+fee_bps = 1.6
+
+[[pools]]
+name = "AERO-wstETH-WETH-0.5bp"
+dex = "AeroSlipstream"
+kind = "v3"
+address = "0x7f5964d8130d4f0c2ed9e7a4d6516bddc218ce95"
+token_a = "WETH"
+token_b = "wstETH"
+fee_bps = 0.5
+
+[[pools]]
+name = "UNIV3-wstETH-WETH-1bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0x20e068d76f9e90b90604500b84c7e19dcb923e7e"
+token_a = "WETH"
+token_b = "wstETH"
+fee_bps = 1.0
+
+[[pools]]
+name = "AERO-cbHYPE-USDC-20bp"
+dex = "AeroSlipstream"
+kind = "v3"
+address = "0xd80f5c0c76818cc52f0056d51713facc12311bc2"
+token_a = "USDC"
+token_b = "cbHYPE"
+fee_bps = 20.0
+
+[[pools]]
+name = "AERO-VVV-WETH-31bp"
+dex = "AeroSlipstream"
+kind = "v3"
+address = "0xdebaebe5b2729f7d62072b2ea40472d78d2c1626"
+token_a = "WETH"
+token_b = "VVV"
+fee_bps = 31.0
+
+[[pools]]
+name = "AERO-VVV-WETH-71bp"
+dex = "AeroSlipstream"
+kind = "v3"
+address = "0x9f11c9e86ef74dd8bc6b3eefa9ff20a96b7f3ffe"
+token_a = "WETH"
+token_b = "VVV"
+fee_bps = 71.0
+
+[[pools]]
+name = "UNIV3-VVV-USDC-30bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0x67a11022b7b6ed66f81233f6c8ed6e48f7826530"
+token_a = "USDC"
+token_b = "VVV"
+fee_bps = 30.0
+
+[[pools]]
+name = "UNIV3-VVV-WETH-100bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0x1d2bdb7117a5a7d7fe4c1d95681a92e4df13bb69"
+token_a = "WETH"
+token_b = "VVV"
+fee_bps = 100.0
+
+[[pools]]
+name = "UNIV3-USDe-USDC-5bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0xedaf6ca46fb852d4ab0a2e9449d267cf03213f05"
+token_a = "USDe"
+token_b = "USDC"
+fee_bps = 5.0
+
+[[pools]]
+name = "AERO-LBTC-cbBTC-2.2bp"
+dex = "AeroSlipstream"
+kind = "v3"
+address = "0xa44d3bb767d953711ea4bce8c0f01f4d7d299af6"
+token_a = "cbBTC"
+token_b = "LBTC"
+fee_bps = 2.2
+
+[[pools]]
+name = "UNIV3-tBTC-cbBTC-1bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0x720651de0fe574916fe9846004f3ad7f7e7d4ac4"
+token_a = "tBTC"
+token_b = "cbBTC"
+fee_bps = 1.0
+
+[[pools]]
+name = "AERO-tBTC-USDC-30bp"
+dex = "AeroSlipstream"
+kind = "v3"
+address = "0xf81e1a62cbfa487e807044618661bfd4802b4982"
+token_a = "tBTC"
+token_b = "USDC"
+fee_bps = 30.0
+
+[[pools]]
+name = "AERO-AAVE-WETH-16bp"
+dex = "AeroSlipstream"
+kind = "v3"
+address = "0x52c53a3232c84cb17b05349d68c9fd75df549e03"
+token_a = "WETH"
+token_b = "AAVE"
+fee_bps = 16.0
+
+[[pools]]
+name = "UNIV3-AAVE-WETH-30bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0x2e86514cfd61fb19c5cf2b879d536d273d6e693d"
+token_a = "WETH"
+token_b = "AAVE"
+fee_bps = 30.0

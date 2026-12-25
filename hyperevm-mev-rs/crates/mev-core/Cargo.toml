@@ -1,0 +1,12 @@
+[package]
+name = "mev-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+hex.workspace = true
+k256.workspace = true
+serde.workspace = true
+tiny-keccak.workspace = true
+toml.workspace = true

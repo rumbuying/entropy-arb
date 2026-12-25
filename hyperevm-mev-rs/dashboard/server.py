@@ -1,0 +1,964 @@
+#!/usr/bin/env python3
+"""Multi-chain read-only dashboard server for MEV & Lending Liquidation engines (127.0.0.1:9103).
+
+Zero external dependencies (Python 3.11 stdlib only). Supports HyperEVM (Chain ID 999)
+and Base (Chain ID 8453) behind `/mev/` with isolated per-chain caches and zero
+interference with live Rust liquidation binaries.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+import tomllib
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+ROOT = Path("/root/code/entropy/hyperevm-mev-rs")
+ENV_PATH = ROOT / ".env"
+HTML_PATH = ROOT / "dashboard" / "index.html"
+BIND_HOST = os.environ.get("MEV_WEB_HOST", "127.0.0.1")
+BIND_PORT = int(os.environ.get("MEV_WEB_PORT", "9103"))
+
+TOPIC_LIQ_EXECUTED = "0x8e52db4673ae20e930cf17a9a76eadf6e1b0ee75c7cac9fc69bff5ee9ce29f1c"
+SEL_OWNER = "8da5cb5b"
+SEL_BALANCE_OF = "70a08231"
+SEL_AGGREGATE3 = "82ad56cb"
+MULTICALL3_DEFAULT = "0xcA11bde05977b3631167028862bE2a173976CA11"
+
+CHAINS = {
+    "hyperevm": {
+        "key": "hyperevm",
+        "label": "HyperEVM",
+        "chain_id": 999,
+        "native_symbol": "HYPE",
+        "explorer": "https://hyperevmscan.io",
+        "config_path": ROOT / "config" / "shadow.toml",
+        "borrowers_path": ROOT / "data" / "borrowers.json",
+        "log_path": ROOT / "logs" / "shadow_opportunities.jsonl",
+        "service": "hyperevm-mev-shadow.service",
+        "rpc_env": "HYPEREVM_RPC_URL",
+        "deploy_block": 54817483,
+        "native_fallback_px": 70.0,
+        "log_chunk_span": 950,
+    },
+    "base": {
+        "key": "base",
+        "label": "Base",
+        "chain_id": 8453,
+        "native_symbol": "ETH",
+        "explorer": "https://basescan.org",
+        "config_path": ROOT / "config" / "base.toml",
+        "borrowers_path": ROOT / "data" / "borrowers_base.json",
+        "log_path": ROOT / "logs" / "base_opportunities.jsonl",
+        "service": "base-mev-liquidator.service",
+        "rpc_env": "BASE_RPC_URL",
+        "deploy_block": 74963099,
+        "native_fallback_px": 1600.0,
+        "log_chunk_span": 19_000,
+    },
+}
+
+CST_TZ = ZoneInfo("Asia/Shanghai")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+LENDING_SUMMARY_RE = re.compile(
+    r"borrowers=(\d+)\(debt=(\d+)\)\s+watch=(\d+)\s+ready=(\d+)\s+minHF=(.*)$"
+)
+
+_STATE_LOCK = threading.Lock()
+_STATE_CACHE: dict[str, dict] = {}
+_BUILD_LOCKS: dict[str, threading.Lock] = {k: threading.Lock() for k in CHAINS}
+STATE_CACHE_TTL = 4.0
+
+_RPC_LOCK = threading.Lock()
+_RPC_CACHE: dict[str, dict] = {}
+_RPC_REFRESHING: set[str] = set()
+RPC_CACHE_TTL = 60.0
+
+_ENV_VARS: dict[str, str] | None = None
+
+
+def _load_env_vars() -> dict[str, str]:
+    global _ENV_VARS
+    if _ENV_VARS is not None:
+        return _ENV_VARS
+    env = {}
+    if ENV_PATH.exists():
+        try:
+            for line in ENV_PATH.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                env[k.strip()] = v.strip().strip('"').strip("'")
+        except Exception:
+            pass
+    _ENV_VARS = env
+    return env
+
+
+def _load_rpc_urls(chain_def: dict, cfg: dict) -> list[str]:
+    """Return ordered RPC URLs: free public cold_rpc_url first ($0 Alchemy CU), Alchemy fallback only on transient 429."""
+    urls: list[str] = []
+    net = cfg.get("network", {})
+    cold = str(net.get("cold_rpc_url") or "").strip()
+    if cold:
+        urls.append(cold)
+    env = _load_env_vars()
+    paid = env.get(chain_def["rpc_env"], "").strip()
+    if paid and paid not in urls:
+        urls.append(paid)
+    dflt = str(net.get("default_rpc_url") or "").strip()
+    if dflt and dflt not in urls:
+        urls.append(dflt)
+    return urls
+
+
+def _rpc_call(rpc_url: str, method: str, params: list, timeout: float = 4.0):
+    payload = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        rpc_url,
+        data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": "entropy-mev-web/1.1"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if "error" in data and data["error"]:
+        raise RuntimeError(f"RPC {method}: {data['error'].get('message', 'error')}")
+    return data.get("result")
+
+
+def _pad32_addr(addr: str) -> str:
+    h = addr.lower().removeprefix("0x").rjust(40, "0")
+    return "0" * 24 + h
+
+
+def _pad32_u64(val: int) -> str:
+    return f"{val:064x}"
+
+
+def _encode_aggregate3(calls: list[tuple[str, bool, str]]) -> str:
+    tuples_hex = []
+    for target, allow_fail, cd_hex in calls:
+        cd = cd_hex.lower().removeprefix("0x")
+        cd_len = len(cd) // 2
+        pad_bytes = (32 - (cd_len % 32)) % 32
+        t = (
+            _pad32_addr(target)
+            + _pad32_u64(1 if allow_fail else 0)
+            + _pad32_u64(0x60)
+            + _pad32_u64(cd_len)
+            + cd
+            + ("00" * pad_bytes)
+        )
+        tuples_hex.append(t)
+
+    n = len(tuples_hex)
+    out = SEL_AGGREGATE3 + _pad32_u64(0x20) + _pad32_u64(n)
+    offset = n * 32
+    for t in tuples_hex:
+        out += _pad32_u64(offset)
+        offset += len(t) // 2
+    out += "".join(tuples_hex)
+    return "0x" + out
+
+
+def _decode_aggregate3(raw_hex: str) -> list[tuple[bool, bytes]]:
+    raw = bytes.fromhex(raw_hex.removeprefix("0x"))
+    if len(raw) < 64:
+        return []
+    arr_off = int.from_bytes(raw[0:32], "big")
+    n = int.from_bytes(raw[arr_off : arr_off + 32], "big")
+    base = arr_off + 32
+    out: list[tuple[bool, bytes]] = []
+    for i in range(n):
+        rel = int.from_bytes(raw[base + i * 32 : base + (i + 1) * 32], "big")
+        pos = base + rel
+        ok = int.from_bytes(raw[pos : pos + 32], "big") != 0
+        b_rel = int.from_bytes(raw[pos + 32 : pos + 64], "big")
+        b_pos = pos + b_rel
+        b_len = int.from_bytes(raw[b_pos : b_pos + 32], "big")
+        b_data = raw[b_pos + 32 : b_pos + 32 + b_len]
+        out.append((ok, b_data))
+    return out
+
+
+def _read_config(path: Path) -> dict:
+    try:
+        with path.open("rb") as f:
+            return tomllib.load(f)
+    except Exception:
+        return {}
+
+
+def _read_systemd_status(unit: str) -> dict:
+    props = [
+        "ActiveState",
+        "SubState",
+        "MainPID",
+        "MemoryCurrent",
+        "NRestarts",
+        "ExecMainStartTimestampMonotonic",
+        "ExecStart",
+    ]
+    out = {
+        "unit": unit,
+        "active": False,
+        "state": "unknown",
+        "sub_state": "unknown",
+        "pid": 0,
+        "memory_mb": 0.0,
+        "restarts": 0,
+        "uptime_sec": 0,
+        "cli_mode": "unknown",
+    }
+    try:
+        cmd = ["systemctl", "show", unit] + [f"-p{p}" for p in props]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+        kv = {}
+        for line in res.stdout.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                kv[k.strip()] = v.strip()
+        out["state"] = kv.get("ActiveState", "unknown")
+        out["sub_state"] = kv.get("SubState", "unknown")
+        out["active"] = out["state"] == "active"
+        try:
+            out["pid"] = int(kv.get("MainPID", "0") or 0)
+        except ValueError:
+            pass
+        try:
+            mem = int(kv.get("MemoryCurrent", "0") or 0)
+            if 0 < mem < 10**15:
+                out["memory_mb"] = round(mem / (1024 * 1024), 2)
+        except ValueError:
+            pass
+        try:
+            out["restarts"] = int(kv.get("NRestarts", "0") or 0)
+        except ValueError:
+            pass
+        try:
+            start_us = int(kv.get("ExecMainStartTimestampMonotonic", "0") or 0)
+            if start_us > 0 and out["active"]:
+                now_us = int(time.monotonic() * 1_000_000)
+                out["uptime_sec"] = max(0, (now_us - start_us) // 1_000_000)
+        except ValueError:
+            pass
+        exec_str = kv.get("ExecStart", "")
+        if "--live" in exec_str:
+            out["cli_mode"] = "live"
+        elif "--shadow" in exec_str:
+            out["cli_mode"] = "shadow"
+    except Exception:
+        pass
+    return out
+
+
+def _read_borrowers_index(path: Path, cfg: dict) -> dict:
+    out = {"total_borrowers": 0, "protocols": []}
+    protos_raw = {}
+    if path.exists():
+        try:
+            protos_raw = json.loads(path.read_text(encoding="utf-8")).get("protocols", {})
+        except Exception:
+            protos_raw = {}
+    for p_cfg in cfg.get("lending", {}).get("protocols", []):
+        name = p_cfg["name"]
+        cur = protos_raw.get(name, {})
+        cnt = len(cur.get("borrowers", []))
+        out["total_borrowers"] += cnt
+        out["protocols"].append(
+            {
+                "name": name,
+                "kind": p_cfg.get("kind", "aave_v3"),
+                "pool_address": p_cfg.get("pool_address", ""),
+                "flashloan_fee_bps": p_cfg.get("flashloan_fee_bps", 0.0),
+                "borrowers_indexed": cnt,
+                "head_block": cur.get("head_block", 0),
+                "backfill_block": cur.get("backfill_block", 0),
+            }
+        )
+    return out
+
+
+def _tail_jsonl(path: Path, max_bytes: int = 1_600_000) -> list[dict]:
+    if not path.exists():
+        return []
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+                f.readline()
+            raw = f.read().decode("utf-8", errors="ignore")
+        rows = []
+        for line in raw.splitlines():
+            s = line.strip()
+            if not s or not s.startswith("{"):
+                continue
+            try:
+                rows.append(json.loads(s))
+            except Exception:
+                continue
+        return rows
+    except Exception:
+        return []
+
+
+def _proto_group(proto: str) -> str:
+    if "(" in proto:
+        return proto.split("(", 1)[0]
+    if proto.startswith("HypurrFi"):
+        return "HypurrFi"
+    return proto
+
+
+def _parse_shadow_telemetry(path: Path, cfg: dict) -> dict:
+    rows = _tail_jsonl(path)
+    now_ms = int(time.time() * 1000)
+    hot_thresh = float(cfg.get("execution", {}).get("hot_watch_hf_threshold", 1.08))
+
+    kpi_history: list[dict] = []
+    latest_kpi: dict | None = None
+    watch_by_key: dict[tuple[str, str], dict] = {}
+
+    for r in rows:
+        ev = r.get("event")
+        if ev == "KPI_SUMMARY":
+            latest_kpi = r
+            kpi_history.append(
+                {
+                    "ts_ms": r.get("ts_ms", 0),
+                    "block": r.get("block", 0),
+                    "hype_usd": r.get("hype_usd", 0.0),
+                    "rpc_p50_ms": r.get("rpc_p50_ms", 0.0),
+                    "rpc_p95_ms": r.get("rpc_p95_ms", 0.0),
+                    "rpc_errors": r.get("rpc_errors", 0),
+                    "win_blocks": r.get("win_blocks", 0),
+                }
+            )
+        elif ev in ("B_LIQ_WATCH", "B_LIQ_READY"):
+            proto = str(r.get("protocol", ""))
+            bor = str(r.get("borrower", "")).lower()
+            if not proto or not bor:
+                continue
+            key = (proto, bor)
+            prev = watch_by_key.get(key)
+            if prev is None or (r.get("ts_ms", 0) >= prev.get("ts_ms", 0)):
+                watch_by_key[key] = r
+
+    latest_ts_ms = latest_kpi.get("ts_ms", now_ms) if latest_kpi else now_ms
+    cutoff_ms = max(now_ms, latest_ts_ms) - 20 * 60 * 1000
+
+    watchlist: list[dict] = []
+    for r in watch_by_key.values():
+        ts_ms = int(r.get("ts_ms", 0) or 0)
+        if ts_ms < cutoff_ms:
+            continue
+        hf = float(r.get("health_factor", 99.0) or 99.0)
+        dist_pct = ((hf - 1.0) / hf * 100.0) if hf > 0 else 0.0
+        age_sec = max(0, int((now_ms - ts_ms) / 1000))
+        proto = str(r.get("protocol", ""))
+        watchlist.append(
+            {
+                "protocol": proto,
+                "protocol_group": _proto_group(proto),
+                "borrower": str(r.get("borrower", "")).lower(),
+                "status": str(r.get("event", "B_LIQ_WATCH")),
+                "collateral_usd": round(float(r.get("collateral_usd", 0.0) or 0.0), 2),
+                "debt_usd": round(float(r.get("debt_usd", 0.0) or 0.0), 2),
+                "health_factor": round(hf, 5),
+                "hf_minus_1pct": round(float(r.get("hf_minus_1pct", hf * 0.99) or 0.0), 5),
+                "dist_to_liq_pct": round(dist_pct, 2),
+                "close_factor": float(r.get("close_factor", 1.0) or 1.0),
+                "seizable_debt_usd": round(float(r.get("seizable_debt_usd", 0.0) or 0.0), 2),
+                "est_net_profit_usd": round(float(r.get("est_net_profit_usd", 0.0) or 0.0), 2),
+                "is_hot": hf < hot_thresh,
+                "is_ready": hf < 1.0,
+                "block": int(r.get("block", 0) or 0),
+                "age_sec": age_sec,
+            }
+        )
+
+    watchlist.sort(key=lambda x: (x["health_factor"], -x["est_net_profit_usd"]))
+
+    lending_parsed = {
+        "total_borrowers": 0,
+        "active_debt_borrowers": 0,
+        "watch_count": len(watchlist),
+        "ready_count": sum(1 for x in watchlist if x["is_ready"]),
+        "hot_count": sum(1 for x in watchlist if x["is_hot"]),
+        "min_hf_desc": "",
+    }
+    if latest_kpi and isinstance(latest_kpi.get("lending"), str):
+        m = LENDING_SUMMARY_RE.search(latest_kpi["lending"])
+        if m:
+            lending_parsed["total_borrowers"] = int(m.group(1))
+            lending_parsed["active_debt_borrowers"] = int(m.group(2))
+            lending_parsed["watch_count"] = int(m.group(3))
+            lending_parsed["ready_count"] = int(m.group(4))
+            lending_parsed["min_hf_desc"] = m.group(5).strip()
+
+    return {
+        "latest_kpi": latest_kpi or {},
+        "kpi_history": kpi_history[-60:],
+        "lending_summary": lending_parsed,
+        "watchlist": watchlist,
+    }
+
+
+def _read_journal_events(unit: str) -> tuple[list[dict], list[str]]:
+    exec_tags = (
+        "[LIQ_TX_CONFIRMED]",
+        "[LIQ_TX_SENT]",
+        "[LIQ_SIM_OK]",
+        "[LIQ_SIM_REVERT]",
+        "[LIQ_SIM_SKIP_GAS]",
+        "[LIQ_NO_ROUTE]",
+        "[LIQ_ROUTE_READY]",
+        "[LIQ_RATE_LIMITED]",
+        "[LIQ_TX_TIMEOUT]",
+        "SHADOW LIQUIDATION TRIGGERED",
+        "verified HyperLiquidator on-chain",
+    )
+    exec_events: list[dict] = []
+    tail_lines: list[str] = []
+    try:
+        res = subprocess.run(
+            ["journalctl", "-u", unit, "-n", "300", "--no-pager", "--output=short-iso"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        raw_lines = [ANSI_RE.sub("", ln).strip() for ln in res.stdout.splitlines() if ln.strip()]
+        for ln in raw_lines:
+            parts = ln.split(" ", 3)
+            ts_str = parts[0] if parts else ""
+            msg = parts[3] if len(parts) >= 4 else ln
+            if len(msg) > 28 and msg[4:5] == "-" and msg[10:11] == "T":
+                sp = msg.find(" ")
+                if sp > 0:
+                    msg = msg[sp + 1 :].lstrip()
+            tail_lines.append(f"{ts_str[11:19] if len(ts_str) >= 19 else ''} {msg}")
+            matched_tag = None
+            for tag in exec_tags:
+                if tag in msg:
+                    matched_tag = tag.strip("[]")
+                    break
+            if matched_tag:
+                level = "info"
+                if "CONFIRMED] SUCCESS" in msg or "LIQ_TX_SENT" in msg or "LIQ_SIM_OK" in msg:
+                    level = "ok"
+                elif "REVERT" in msg or "TIMEOUT" in msg or "RATE_LIMITED" in msg:
+                    level = "warn"
+                elif "TRIGGERED" in msg:
+                    level = "ready"
+                exec_events.append({"ts": ts_str, "tag": matched_tag, "level": level, "message": msg})
+    except Exception:
+        pass
+    exec_events.reverse()
+    return exec_events[:40], tail_lines[-80:]
+
+
+def _resolve_token_usd_price(symbol: str, is_stable: bool, native_sym: str, native_px: float) -> float:
+    if is_stable:
+        return 1.0
+    u = symbol.upper()
+    if any(k in u for k in ("USD", "EURC", "DAI")):
+        return 1.0
+    if native_sym.upper() in u:
+        return native_px
+    if "BTC" in u:
+        return 95000.0
+    if "ETH" in u:
+        return 3400.0
+    if "HYPE" in u:
+        return 70.0
+    if "SOL" in u:
+        return 190.0
+    return 0.0
+
+
+def _empty_onchain_state(chain_def: dict, now: float) -> dict:
+    return {
+        "rpc_ok": False,
+        "latest_block": 0,
+        "basefee_gwei": 0.0,
+        "native_symbol": chain_def["native_symbol"],
+        "wallet_native": 0.0,
+        "wallet_hype": 0.0,
+        "wallet_usd": 0.0,
+        "wallet_nonce": 0,
+        "contract_owner": "",
+        "contract_owner_ok": False,
+        "contract_native": 0.0,
+        "contract_native_hype": 0.0,
+        "contract_balances": [],
+        "total_claimable_usd": 0.0,
+        "liquidations": [],
+        "liquidations_count": 0,
+        "liquidations_profit_usd": 0.0,
+        "updated_ts": int(now),
+    }
+
+
+def _trigger_onchain_refresh_async(chain_def: dict, cfg: dict, native_px: float) -> None:
+    ckey = chain_def["key"]
+    with _RPC_LOCK:
+        if ckey in _RPC_REFRESHING:
+            return
+        _RPC_REFRESHING.add(ckey)
+
+    def _worker() -> None:
+        try:
+            _fetch_onchain_state_blocking(chain_def, cfg, native_px)
+        finally:
+            with _RPC_LOCK:
+                _RPC_REFRESHING.discard(ckey)
+
+    threading.Thread(target=_worker, name=f"mev-rpc-{ckey}", daemon=True).start()
+
+
+def _read_onchain_state(
+    chain_def: dict, cfg: dict, native_px: float, force: bool = False, allow_blocking: bool = False
+) -> dict:
+    ckey = chain_def["key"]
+    now = time.time()
+    with _RPC_LOCK:
+        slot = _RPC_CACHE.setdefault(
+            ckey,
+            {
+                "ts": 0.0,
+                "data": None,
+                "events_scanned_to": chain_def["deploy_block"] - 1,
+                "events": [],
+                "events_seen": set(),
+            },
+        )
+        cached = slot["data"]
+        fresh = cached is not None and (now - slot["ts"]) < RPC_CACHE_TTL
+        if not force and fresh:
+            return cached
+    if not allow_blocking:
+        _trigger_onchain_refresh_async(chain_def, cfg, native_px)
+        return cached if cached is not None else _empty_onchain_state(chain_def, now)
+    return _fetch_onchain_state_blocking(chain_def, cfg, native_px)
+
+
+def _fetch_onchain_state_blocking(chain_def: dict, cfg: dict, native_px: float) -> dict:
+    ckey = chain_def["key"]
+    now = time.time()
+    with _RPC_LOCK:
+        slot = _RPC_CACHE.setdefault(
+            ckey,
+            {
+                "ts": 0.0,
+                "data": None,
+                "events_scanned_to": chain_def["deploy_block"] - 1,
+                "events": [],
+                "events_seen": set(),
+            },
+        )
+
+    exec_cfg = cfg.get("execution", {})
+    liq_contract = exec_cfg.get("liquidator_contract", "").strip()
+    owner_addr = exec_cfg.get("owner_address", "").strip()
+    mc3_addr = cfg.get("network", {}).get("multicall3_address", MULTICALL3_DEFAULT)
+    rpc_urls = _load_rpc_urls(chain_def, cfg)
+    tokens_cfg = cfg.get("tokens", [])
+    tok_by_addr = {t["address"].lower(): t for t in tokens_cfg}
+    native_sym = chain_def["native_symbol"]
+
+    result = _empty_onchain_state(chain_def, now)
+
+    last_err = ""
+    for rpc_url in rpc_urls:
+        try:
+            blk_hex = _rpc_call(rpc_url, "eth_blockNumber", [])
+            latest_block = int(blk_hex, 16) if blk_hex else 0
+            result["latest_block"] = latest_block
+
+            gas_hex = _rpc_call(rpc_url, "eth_gasPrice", [])
+            if gas_hex:
+                result["basefee_gwei"] = round(int(gas_hex, 16) / 1e9, 4)
+
+            if owner_addr:
+                bal_hex = _rpc_call(rpc_url, "eth_getBalance", [owner_addr, "latest"])
+                if bal_hex:
+                    amt = int(bal_hex, 16) / 1e18
+                    result["wallet_native"] = round(amt, 6)
+                    result["wallet_hype"] = round(amt, 6)
+                    result["wallet_usd"] = round(amt * native_px, 2)
+                nonce_hex = _rpc_call(rpc_url, "eth_getTransactionCount", [owner_addr, "latest"])
+                if nonce_hex:
+                    result["wallet_nonce"] = int(nonce_hex, 16)
+
+            if liq_contract:
+                c_nat_hex = _rpc_call(rpc_url, "eth_getBalance", [liq_contract, "latest"])
+                if c_nat_hex:
+                    cn = round(int(c_nat_hex, 16) / 1e18, 6)
+                    result["contract_native"] = cn
+                    result["contract_native_hype"] = cn
+
+                calls: list[tuple[str, bool, str]] = [(liq_contract, True, SEL_OWNER)]
+                bal_cd = SEL_BALANCE_OF + _pad32_addr(liq_contract)
+                for t in tokens_cfg:
+                    calls.append((t["address"], True, bal_cd))
+                mc_raw = _rpc_call(
+                    rpc_url, "eth_call", [{"to": mc3_addr, "data": _encode_aggregate3(calls)}, "latest"]
+                )
+                decoded = _decode_aggregate3(mc_raw) if mc_raw else []
+                if decoded:
+                    ok_owner, d_owner = decoded[0]
+                    if ok_owner and len(d_owner) >= 32:
+                        onchain_owner = "0x" + d_owner[12:32].hex()
+                        result["contract_owner"] = onchain_owner
+                        result["contract_owner_ok"] = (
+                            bool(owner_addr) and onchain_owner.lower() == owner_addr.lower()
+                        )
+
+                    total_claim = result["contract_native"] * native_px
+                    balances = []
+                    for idx, t in enumerate(tokens_cfg):
+                        if idx + 1 >= len(decoded):
+                            break
+                        ok_b, d_b = decoded[idx + 1]
+                        if not ok_b or len(d_b) < 32:
+                            continue
+                        raw_amt = int.from_bytes(d_b[:32], "big")
+                        if raw_amt == 0:
+                            continue
+                        dec = int(t.get("decimals", 18))
+                        amt = raw_amt / (10**dec)
+                        px = _resolve_token_usd_price(
+                            t["symbol"], bool(t.get("is_stable", False)), native_sym, native_px
+                        )
+                        usd = amt * px
+                        total_claim += usd
+                        balances.append(
+                            {"symbol": t["symbol"], "address": t["address"], "amount": round(amt, 6), "usd": round(usd, 2)}
+                        )
+                    balances.sort(key=lambda x: -x["usd"])
+                    result["contract_balances"] = balances
+                    result["total_claimable_usd"] = round(total_claim, 2)
+
+                deploy_blk = chain_def["deploy_block"]
+                safe_head = max(deploy_blk, latest_block - 20)
+                with _RPC_LOCK:
+                    scan_from = slot["events_scanned_to"] + 1
+                    cached_events = list(slot["events"])
+                    seen_keys = set(slot["events_seen"])
+
+                cur_from = max(deploy_blk, scan_from)
+                span = chain_def["log_chunk_span"]
+                chunks_done = 0
+                while cur_from <= safe_head and chunks_done < 4:
+                    if chunks_done > 0:
+                        time.sleep(0.20)
+                    cur_to = min(cur_from + span, safe_head)
+                    chunks_done += 1
+                    logs = _rpc_call(
+                        rpc_url,
+                        "eth_getLogs",
+                        [
+                            {
+                                "address": liq_contract,
+                                "fromBlock": hex(cur_from),
+                                "toBlock": hex(cur_to),
+                                "topics": [TOPIC_LIQ_EXECUTED],
+                            }
+                        ],
+                    )
+                    for lg in logs or []:
+                        tx_hash = str(lg.get("transactionHash", "")).lower()
+                        ukey = f"{tx_hash}:{lg.get('logIndex', '0x0')}"
+                        if ukey in seen_keys:
+                            continue
+                        seen_keys.add(ukey)
+                        topics = lg.get("topics", [])
+                        data_bytes = bytes.fromhex(str(lg.get("data", "0x")).removeprefix("0x"))
+                        if len(topics) < 3 or len(data_bytes) < 160:
+                            continue
+                        proto_kind = int(topics[1], 16)
+                        proto_name = "Morpho Blue" if proto_kind == 1 else "Aave V3"
+                        borrower = "0x" + topics[2][-40:].lower()
+                        coll_addr = "0x" + data_bytes[12:32].hex()
+                        debt_addr = "0x" + data_bytes[44:64].hex()
+                        seized_raw = int.from_bytes(data_bytes[64:96], "big")
+                        repaid_raw = int.from_bytes(data_bytes[96:128], "big")
+                        profit_raw = int.from_bytes(data_bytes[128:160], "big")
+
+                        c_meta = tok_by_addr.get(coll_addr.lower(), {"symbol": coll_addr[:8], "decimals": 18, "is_stable": False})
+                        d_meta = tok_by_addr.get(debt_addr.lower(), {"symbol": debt_addr[:8], "decimals": 18, "is_stable": False})
+                        c_amt = seized_raw / (10 ** int(c_meta.get("decimals", 18)))
+                        d_amt = repaid_raw / (10 ** int(d_meta.get("decimals", 18)))
+                        p_amt = profit_raw / (10 ** int(d_meta.get("decimals", 18)))
+                        d_px = _resolve_token_usd_price(
+                            d_meta["symbol"], bool(d_meta.get("is_stable", False)), native_sym, native_px
+                        )
+                        cached_events.append(
+                            {
+                                "tx_hash": tx_hash,
+                                "block": int(lg.get("blockNumber", "0x0"), 16),
+                                "protocol": proto_name,
+                                "borrower": borrower,
+                                "collateral_symbol": c_meta["symbol"],
+                                "debt_symbol": d_meta["symbol"],
+                                "seized_amount": round(c_amt, 6),
+                                "repaid_amount": round(d_amt, 6),
+                                "repaid_usd": round(d_amt * d_px, 2),
+                                "profit_amount": round(p_amt, 6),
+                                "profit_usd": round(p_amt * d_px, 2),
+                            }
+                        )
+                    cur_from = cur_to + 1
+
+                cached_events.sort(key=lambda x: -x["block"])
+                with _RPC_LOCK:
+                    slot["events_scanned_to"] = min(safe_head, cur_from - 1) if chunks_done > 0 else safe_head
+                    slot["events"] = cached_events
+                    slot["events_seen"] = seen_keys
+
+                result["liquidations"] = cached_events[:50]
+                result["liquidations_count"] = len(cached_events)
+                result["liquidations_profit_usd"] = round(sum(x["profit_usd"] for x in cached_events), 2)
+
+            result["rpc_ok"] = True
+            break
+        except Exception as e:
+            last_err = str(e)[:200]
+            continue
+
+    if not result["rpc_ok"]:
+        result["rpc_error"] = last_err
+        with _RPC_LOCK:
+            if slot["data"] is not None and slot["data"].get("rpc_ok"):
+                return slot["data"]
+
+    with _RPC_LOCK:
+        slot["ts"] = now
+        slot["data"] = result
+    return result
+
+
+def build_chain_state(chain_key: str, force: bool = False, allow_blocking_rpc: bool = False) -> dict:
+    chain_def = CHAINS.get(chain_key, CHAINS["hyperevm"])
+    ckey = chain_def["key"]
+    now = time.time()
+    with _STATE_LOCK:
+        cached = _STATE_CACHE.get(ckey)
+        if not force and cached and (now - cached["ts"]) < STATE_CACHE_TTL:
+            return cached["data"]
+
+    with _BUILD_LOCKS[ckey]:
+        now = time.time()
+        with _STATE_LOCK:
+            cached = _STATE_CACHE.get(ckey)
+            if not force and cached and (now - cached["ts"]) < STATE_CACHE_TTL:
+                return cached["data"]
+
+        cfg = _read_config(chain_def["config_path"])
+        svc = _read_systemd_status(chain_def["service"])
+        borrowers = _read_borrowers_index(chain_def["borrowers_path"], cfg)
+        telem = _parse_shadow_telemetry(chain_def["log_path"], cfg)
+        exec_events, logs_tail = _read_journal_events(chain_def["service"])
+
+        latest_kpi = telem.get("latest_kpi") or {}
+        native_px = float(latest_kpi.get("hype_usd", 0.0) or 0.0)
+        if native_px <= 0.0:
+            native_px = chain_def["native_fallback_px"]
+        onchain = _read_onchain_state(
+            chain_def, cfg, native_px, force=force, allow_blocking=allow_blocking_rpc
+        )
+
+        exec_cfg = cfg.get("execution", {})
+        lending_cfg = cfg.get("lending", {})
+        live_armed = (
+            svc["active"]
+            and svc["cli_mode"] == "live"
+            and bool(exec_cfg.get("enabled", False))
+            and not bool(exec_cfg.get("dry_run", True))
+        )
+
+        watch_counts_by_grp: dict[str, int] = {}
+        hot_counts_by_grp: dict[str, int] = {}
+        for w in telem["watchlist"]:
+            pg = w["protocol_group"]
+            watch_counts_by_grp[pg] = watch_counts_by_grp.get(pg, 0) + 1
+            if w["is_hot"]:
+                hot_counts_by_grp[pg] = hot_counts_by_grp.get(pg, 0) + 1
+        for p in borrowers["protocols"]:
+            pg = _proto_group(p["name"])
+            p["watch_count"] = watch_counts_by_grp.get(pg, 0) if p["name"] == pg else sum(
+                1 for w in telem["watchlist"] if w["protocol"] == p["name"]
+            )
+            p["hot_count"] = hot_counts_by_grp.get(pg, 0) if p["name"] == pg else sum(
+                1 for w in telem["watchlist"] if w["protocol"] == p["name"] and w["is_hot"]
+            )
+
+        state = {
+            "chain": {
+                "key": ckey,
+                "label": chain_def["label"],
+                "chain_id": chain_def["chain_id"],
+                "native_symbol": chain_def["native_symbol"],
+                "explorer": chain_def["explorer"],
+                "deploy_block": chain_def["deploy_block"],
+            },
+            "ts_cst": datetime.now(CST_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+            "service": svc,
+            "live_armed": live_armed,
+            "config": {
+                "chain_id": cfg.get("network", {}).get("chain_id", chain_def["chain_id"]),
+                "enabled": bool(exec_cfg.get("enabled", False)),
+                "dry_run": bool(exec_cfg.get("dry_run", True)),
+                "liquidator_contract": exec_cfg.get("liquidator_contract", ""),
+                "owner_address": exec_cfg.get("owner_address", ""),
+                "min_net_profit_usd": float(exec_cfg.get("min_net_profit_usd", 2.0)),
+                "max_gas_cost_share_pct": float(exec_cfg.get("max_gas_cost_share_pct", 35.0)),
+                "max_priority_fee_gwei": float(exec_cfg.get("max_priority_fee_gwei", 50.0)),
+                "min_priority_fee_gwei": float(exec_cfg.get("min_priority_fee_gwei", 0.15)),
+                "gas_limit_morpho": int(exec_cfg.get("gas_limit_morpho", 750000)),
+                "gas_limit_aave": int(exec_cfg.get("gas_limit_aave", 1200000)),
+                "max_tx_per_minute": int(exec_cfg.get("max_tx_per_minute", 5)),
+                "borrower_cooldown_secs": int(exec_cfg.get("borrower_cooldown_secs", 15)),
+                "trigger_hf_threshold": float(exec_cfg.get("trigger_hf_threshold", 1.0005)),
+                "hot_watch_hf_threshold": float(exec_cfg.get("hot_watch_hf_threshold", 1.08)),
+                "hot_poll_interval_secs": int(exec_cfg.get("hot_poll_interval_secs", 1)),
+                "hf_poll_interval_secs": int(lending_cfg.get("hf_poll_interval_secs", 20)),
+                "oracle_shock_trigger_pct": float(lending_cfg.get("oracle_shock_trigger_pct", 0.4)),
+                "telegram_enabled": bool(exec_cfg.get("telegram_notify_script", "").strip()),
+                "pools_count": len(cfg.get("pools", [])),
+                "tokens_count": len(cfg.get("tokens", [])),
+            },
+            "onchain": onchain,
+            "scanner": {
+                "block": latest_kpi.get("block", onchain.get("latest_block", 0)),
+                "native_usd": round(native_px, 4),
+                "hype_usd": round(native_px, 4),
+                "rpc_p50_ms": round(float(latest_kpi.get("rpc_p50_ms", 0.0) or 0.0), 1),
+                "rpc_p95_ms": round(float(latest_kpi.get("rpc_p95_ms", 0.0) or 0.0), 1),
+                "rpc_errors": int(latest_kpi.get("rpc_errors", 0) or 0),
+                "win_blocks": int(latest_kpi.get("win_blocks", 0) or 0),
+                "lending": telem["lending_summary"],
+                "kpi_history": telem["kpi_history"],
+            },
+            "protocols": borrowers["protocols"],
+            "watchlist": telem["watchlist"],
+            "exec_events": exec_events,
+            "logs_tail": logs_tail,
+        }
+
+        with _STATE_LOCK:
+            _STATE_CACHE[ckey] = {"ts": now, "data": state}
+        return state
+
+
+def build_overview(force: bool = False) -> dict:
+    items = {}
+    for k in ("hyperevm", "base"):
+        st = build_chain_state(k, force=force)
+        wl = st["watchlist"]
+        top = wl[0] if wl else None
+        items[k] = {
+            "key": k,
+            "label": st["chain"]["label"],
+            "chain_id": st["chain"]["chain_id"],
+            "native_symbol": st["chain"]["native_symbol"],
+            "active": st["service"]["active"],
+            "live_armed": st["live_armed"],
+            "enabled": st["config"]["enabled"],
+            "wallet_native": st["onchain"]["wallet_native"],
+            "wallet_usd": st["onchain"]["wallet_usd"],
+            "claimable_usd": st["onchain"]["total_claimable_usd"],
+            "liquidations_count": st["onchain"]["liquidations_count"],
+            "active_debt_borrowers": st["scanner"]["lending"]["active_debt_borrowers"],
+            "hot_count": st["scanner"]["lending"]["hot_count"],
+            "watch_count": st["scanner"]["lending"]["watch_count"],
+            "rpc_p50_ms": st["scanner"]["rpc_p50_ms"],
+            "min_hf": top["health_factor"] if top else None,
+            "min_hf_protocol": top["protocol"] if top else None,
+        }
+    return items
+
+
+class MevDashboardHandler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args) -> None:
+        return
+
+    def _send(self, code: int, body: bytes, content_type: str) -> None:
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if path in ("/", "/index.html"):
+            if HTML_PATH.exists():
+                self._send(200, HTML_PATH.read_bytes(), "text/html; charset=utf-8")
+            else:
+                self._send(404, b"index.html not found", "text/plain; charset=utf-8")
+            return
+
+        if path == "/api/state":
+            chain = qs.get("chain", ["hyperevm"])[0].lower()
+            if chain not in CHAINS:
+                chain = "hyperevm"
+            force = qs.get("force", ["0"])[0] in ("1", "true")
+            st = dict(build_chain_state(chain, force=force))
+            st["chains_overview"] = build_overview(force=False)
+            payload = json.dumps(st, ensure_ascii=False).encode("utf-8")
+            self._send(200, payload, "application/json; charset=utf-8")
+            return
+
+        if path == "/api/overview":
+            force = qs.get("force", ["0"])[0] in ("1", "true")
+            payload = json.dumps(build_overview(force=force), ensure_ascii=False).encode("utf-8")
+            self._send(200, payload, "application/json; charset=utf-8")
+            return
+
+        if path == "/health":
+            self._send(200, b'{"ok":true,"service":"hyperevm-mev-web"}', "application/json; charset=utf-8")
+            return
+
+        self._send(404, b'{"error":"not found"}', "application/json; charset=utf-8")
+
+
+def _bg_state_refresher() -> None:
+    while True:
+        for k in ("hyperevm", "base"):
+            try:
+                build_chain_state(k, force=False, allow_blocking_rpc=False)
+            except Exception:
+                pass
+        time.sleep(5.0)
+
+
+def main() -> None:
+    threading.Thread(target=_bg_state_refresher, name="mev-bg-refresher", daemon=True).start()
+    server = ThreadingHTTPServer((BIND_HOST, BIND_PORT), MevDashboardHandler)
+    print(f"entropy-mev-web (HyperEVM + Base) listening on http://{BIND_HOST}:{BIND_PORT}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

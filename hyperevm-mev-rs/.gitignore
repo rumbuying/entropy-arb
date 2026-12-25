@@ -1,0 +1,10 @@
+/target
+/logs
+/data
+/contracts/out
+/contracts/cache
+.env
+*.log
+*.jsonl
+__pycache__/
+*.pyc
