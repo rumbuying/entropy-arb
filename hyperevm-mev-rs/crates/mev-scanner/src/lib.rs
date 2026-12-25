@@ -2,6 +2,7 @@ pub mod executor;
 pub mod hypercore_ws;
 pub mod lending_sync;
 pub mod pool_sync;
+mod reconcile;
 pub mod rpc;
 pub mod telemetry;
 

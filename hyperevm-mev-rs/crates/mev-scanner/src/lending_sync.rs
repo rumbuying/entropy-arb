@@ -1,25 +1,25 @@
 use anyhow::{Context, Result};
 use mev_core::abi::{
     decode_aave_user_account_data, decode_erc20_decimals, decode_erc20_symbol,
-    decode_euler_account_liquidity, decode_morpho_market, decode_morpho_market_params,
-    decode_morpho_oracle_price, decode_morpho_position, encode_euler_account_liquidity,
-    encode_get_user_account_data, encode_morpho_id_to_market_params, encode_morpho_market,
+    decode_euler_account_liquidity, decode_morpho_market_params,
+    decode_morpho_position, encode_euler_account_liquidity,
+    encode_get_user_account_data, encode_morpho_id_to_market_params,
     encode_morpho_position, parse_address, parse_bytes32, read_u128_word, read_u64_word, Call3,
     DecodedMorphoMarketParams, SEL_ERC20_DECIMALS, SEL_ERC20_SYMBOL, SEL_GET_BASEFEE,
-    SEL_GET_BLOCK_NUMBER, SEL_MORPHO_ORACLE_PRICE, TOPIC_AAVE_V3_BORROW,
+    SEL_GET_BLOCK_NUMBER, TOPIC_AAVE_V3_BORROW,
     TOPIC_AAVE_V3_LIQUIDATION_CALL, TOPIC_AAVE_V3_REPAY, TOPIC_AAVE_V3_SUPPLY,
     TOPIC_AAVE_V3_WITHDRAW, TOPIC_EULER_V2_BORROW, TOPIC_EULER_V2_REPAY, TOPIC_MORPHO_BORROW,
     TOPIC_MORPHO_LIQUIDATE, TOPIC_MORPHO_REPAY,
 };
 use mev_core::config::{LendingConfig, LendingProtocolConfig, TokenConfig};
 use mev_core::lending::{
-    accrue_morpho_borrow_assets, evaluate_aave_borrower, evaluate_morpho_borrower,
+    evaluate_aave_borrower, evaluate_morpho_borrower,
     morpho_lif_bonus_bps, LiquidationCandidate, LiquidationStatus,
 };
+use mev_core::morpho::{market_calls, AccruedMarket};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::OpenOptions;
-use std::io::Write;
+use crate::reconcile::{checkpoint_path, validate_log, Coverage};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -94,7 +94,6 @@ struct MorphoMarketMeta {
     pub loan_is_stable: bool,
     pub coll_symbol: String,
     pub coll_decimals: u8,
-    pub oracle: [u8; 20],
     pub lltv: f64,
 }
 
@@ -150,7 +149,7 @@ struct ColdSweepState {
     morpho_targets: Vec<MorphoPollTarget>,
     aave_cursor: usize,
     morpho_cursor: usize,
-    live_mkts: HashMap<[u8; 32], (f64, f64, f64)>,
+    incomplete_markets: bool,
     active_debt_borrowers: usize,
     candidates: Vec<LiquidationCandidate>,
     new_hot_aave: Vec<HotAaveTarget>,
@@ -171,6 +170,7 @@ struct ExternalLiqRecord {
     chain_id: u64,
     block: u64,
     tx_hash: String,
+    log_index: u64,
     protocol: String,
     market_id: Option<String>,
     pair: String,
@@ -204,7 +204,7 @@ pub struct LendingScanner {
     last_hot_poll: Option<Instant>,
     last_reconcile_poll: Option<Instant>,
     last_critical_log: Option<Instant>,
-    reconcile_head_block: u64,
+    reconcile_backlog: bool,
     cold_sweep: Option<ColdSweepState>,
     harvest_group_cursor: usize,
     last_stats: LendingStats,
@@ -283,7 +283,7 @@ impl LendingScanner {
             last_hot_poll: None,
             last_reconcile_poll: None,
             last_critical_log: None,
-            reconcile_head_block: 0,
+            reconcile_backlog: false,
             cold_sweep: None,
             harvest_group_cursor: 0,
             last_stats: LendingStats {
@@ -335,15 +335,17 @@ impl LendingScanner {
 
         // 1. Hot-watchlist fast path FIRST on price shock (1 single Alchemy eth_call in 14-31ms!)
         let has_hot = !self.hot_aave_targets.is_empty() || !self.hot_morpho_targets.is_empty();
-        let hot_due = (shock_triggered && has_hot)
-            || (hot_poll_interval_secs > 0
+        let periodic_due = hot_poll_interval_secs > 0
                 && has_hot
                 && self
                     .last_hot_poll
                     .map(|t| t.elapsed() >= Duration::from_secs(hot_poll_interval_secs))
-                    .unwrap_or(true));
-        if hot_due {
-            self.last_hot_poll = Some(Instant::now());
+                    .unwrap_or(true);
+        if periodic_due || (shock_triggered && has_hot) {
+            // An extra shock scan must not push the regular deadline into the future.
+            if periodic_due {
+                self.last_hot_poll = Some(Instant::now());
+            }
             let (act, blk_opt, bf_opt, ms) = self
                 .poll_hot_watchlist(
                     hot_rpc,
@@ -398,16 +400,13 @@ impl LendingScanner {
         if eff_block > 0 && self.cold_sweep.is_none() && self.last_hf_poll.is_some() {
             let rec_due = self
                 .last_reconcile_poll
-                .map(|t| t.elapsed() >= Duration::from_secs(300))
+                .map(|t| t.elapsed() >= Duration::from_secs(if self.reconcile_backlog { 15 } else { 300 }))
                 .unwrap_or(true);
             if rec_due {
                 self.last_reconcile_poll = Some(Instant::now());
-                if let Err(e) = self
+                self.reconcile_backlog = self
                     .reconcile_external_liquidations_once(cold_rpc, eff_block, usd_prices)
-                    .await
-                {
-                    warn!("external liquidation reconciliation deferred: {:#}", e);
-                }
+                    .await;
             }
         }
 
@@ -928,7 +927,6 @@ impl LendingScanner {
                     loan_is_stable,
                     coll_symbol,
                     coll_decimals,
-                    oracle: mp.oracle,
                     lltv: mp.lltv,
                 },
             );
@@ -1007,299 +1005,241 @@ impl LendingScanner {
         0.0
     }
 
-    /// Periodic FREE cold_rpc external liquidation reconciler ($0 Alchemy CU!).
-    /// Scans Morpho Blue `Liquidate` and Aave V3 `LiquidationCall` events over newly finalized
-    /// blocks, classifies every event (`ours_executed`, `not_in_allowlist`, `below_min_debt`,
-    /// `below_min_profit`, `not_indexed_borrower`, `missed_in_scope`), and persists to
-    /// `logs/reconcile_<chain_id>.jsonl`.
+    // Each configured event source advances independently. Retry gaps sooner
+    // than the normal 5-minute interval, one bounded page per pool per tick.
     async fn reconcile_external_liquidations_once(
         &mut self,
         cold_rpc: &EvmRpcClient,
         latest_block: u64,
         usd_prices: &HashMap<String, f64>,
-    ) -> Result<()> {
-        if self.cfg.protocols.is_empty() || latest_block <= 30 {
-            return Ok(());
-        }
+    ) -> bool {
         let safe_head = latest_block.saturating_sub(self.cfg.logs_safe_head_lag.max(10));
-        let max_span = self.cfg.logs_block_span.clamp(500, 20_000);
-        if self.reconcile_head_block == 0 {
-            // On first boot, inspect the recent ~3000 blocks (<= max_span) for immediate baseline
-            self.reconcile_head_block = safe_head.saturating_sub(max_span.min(3000));
+        if safe_head == 0 {
+            return false;
         }
-        if self.reconcile_head_block >= safe_head {
-            return Ok(());
+        let mut backlog = false;
+        for proto in self.cfg.protocols.clone() {
+            if !matches!(proto.kind.as_str(), "aave_v3" | "morpho_blue") {
+                continue;
+            }
+            match self.reconcile_pool(cold_rpc, &proto, safe_head, usd_prices).await {
+                Ok(more) => backlog |= more,
+                Err(e) => {
+                    backlog = true;
+                    warn!(protocol = %proto.name, "liquidation audit paused, retrying uncommitted range: {:#}", e);
+                }
+            }
         }
-        let from_blk = self.reconcile_head_block.saturating_add(1);
-        let to_blk = from_blk
-            .saturating_add(max_span.saturating_sub(1))
-            .min(safe_head);
+        backlog
+    }
 
+    async fn reconcile_pool(
+        &mut self,
+        cold_rpc: &EvmRpcClient,
+        proto: &LendingProtocolConfig,
+        safe_head: u64,
+        usd_prices: &HashMap<String, f64>,
+    ) -> Result<bool> {
+        let span = proto.logs_block_span.unwrap_or(self.cfg.logs_block_span).clamp(1, 20_000);
+        let checkpoint = checkpoint_path(&self.reconcile_path, &parse_address(&proto.pool_address)?);
+        let mut progress = Coverage::begin(&checkpoint, &proto.name, safe_head, span)?;
+        let from_blk = progress.next_block;
+        if from_blk > safe_head {
+            return Ok(from_blk <= progress.safe_head);
+        }
+        let to_blk = from_blk.saturating_add(span - 1).min(safe_head);
+        let is_morpho = proto.kind == "morpho_blue";
+        let topic = if is_morpho { TOPIC_MORPHO_LIQUIDATE } else { TOPIC_AAVE_V3_LIQUIDATION_CALL };
+        let (logs, _) = cold_rpc
+            .eth_get_logs(std::slice::from_ref(&proto.pool_address), from_blk, to_blk, &[topic])
+            .await?;
         let mut records: Vec<ExternalLiqRecord> = Vec::new();
         let now_ms = chrono::Utc::now().timestamp_millis();
         let our_liq_lower = self.liquidator_hex_lower.clone().unwrap_or_default();
 
-        // 1. Morpho Blue Liquidate events (unfiltered by market allowlist so we can accurately
-        //    distinguish out-of-scope meme markets from in-scope allowlisted markets!)
-        let morpho_protos: Vec<LendingProtocolConfig> = self
-            .cfg
-            .protocols
-            .iter()
-            .filter(|p| p.kind == "morpho_blue")
-            .cloned()
-            .collect();
-        if !morpho_protos.is_empty() {
-            let addrs: Vec<String> = morpho_protos
-                .iter()
-                .map(|p| p.pool_address.to_lowercase())
-                .collect();
-            if let Ok((logs, _)) = cold_rpc
-                .eth_get_logs(&addrs, from_blk, to_blk, &[TOPIC_MORPHO_LIQUIDATE])
-                .await
-            {
-                for lg in &logs {
-                    // Morpho Blue Liquidate:
-                    // topics[1]=bytes32 id, topics[2]=address caller, topics[3]=address borrower
-                    // data[0..32]=repaidAssets, [32..64]=repaidShares, [64..96]=seizedAssets
-                    if lg.topics.len() < 4 {
-                        continue;
-                    }
-                    let mid_hex = lg.topics[1].to_lowercase();
-                    let raw_caller = lg.topics[2].trim_start_matches("0x");
-                    let raw_bor = lg.topics[3].trim_start_matches("0x");
-                    if raw_caller.len() < 40 || raw_bor.len() < 40 {
-                        continue;
-                    }
-                    let caller = format!("0x{}", &raw_caller[raw_caller.len() - 40..]).to_lowercase();
-                    let borrower = format!("0x{}", &raw_bor[raw_bor.len() - 40..]).to_lowercase();
-                    let raw_data = hex::decode(lg.data.trim_start_matches("0x")).unwrap_or_default();
-                    let repaid_raw = if raw_data.len() >= 32 {
-                        read_u128_word(&raw_data, 0).unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    let blk = u64::from_str_radix(lg.block_number.trim_start_matches("0x"), 16)
-                        .unwrap_or(to_blk);
-                    let proto = morpho_protos
+        for lg in &logs {
+            let (blk, log_index) = validate_log(
+                lg, &proto.pool_address, topic, from_blk, to_blk, if is_morpho { 5 } else { 4 },
+            )?;
+            if is_morpho {
+                let mid_hex = lg.topics[1].to_lowercase();
+                let raw_caller = lg.topics[2].trim_start_matches("0x");
+                let raw_bor = lg.topics[3].trim_start_matches("0x");
+                let caller = format!("0x{}", &raw_caller[raw_caller.len() - 40..]).to_lowercase();
+                let borrower = format!("0x{}", &raw_bor[raw_bor.len() - 40..]).to_lowercase();
+                let raw_data = hex::decode(lg.data.trim_start_matches("0x")).unwrap_or_default();
+                let repaid_raw = if raw_data.len() >= 32 {
+                    read_u128_word(&raw_data, 0).unwrap_or(0)
+                } else {
+                    0
+                };
+                let in_allowlist = proto.market_allowlist.is_empty()
+                    || proto
+                        .market_allowlist
                         .iter()
-                        .find(|p| p.pool_address.eq_ignore_ascii_case(&lg.address))
-                        .unwrap_or(&morpho_protos[0]);
+                        .any(|m| m.eq_ignore_ascii_case(&mid_hex));
 
-                    let in_allowlist = proto.market_allowlist.is_empty()
-                        || proto
-                            .market_allowlist
-                            .iter()
-                            .any(|m| m.eq_ignore_ascii_case(&mid_hex));
-
-                    // Resolve market metadata if known
-                    let mid_bytes = parse_bytes32(&mid_hex).ok();
-                    if in_allowlist {
-                        if let (Some(mid_b), Ok(m_addr)) = (mid_bytes, parse_address(&proto.pool_address)) {
-                            if !self.morpho_markets.contains_key(&mid_b) {
-                                self.ensure_morpho_markets_loaded(cold_rpc, m_addr, &[mid_b], 200)
-                                    .await;
-                            }
+                // Resolve market metadata if known
+                let mid_bytes = parse_bytes32(&mid_hex).ok();
+                if in_allowlist {
+                    if let (Some(mid_b), Ok(m_addr)) = (mid_bytes, parse_address(&proto.pool_address)) {
+                        if !self.morpho_markets.contains_key(&mid_b) {
+                            self.ensure_morpho_markets_loaded(cold_rpc, m_addr, &[mid_b], 200)
+                                .await;
                         }
                     }
-
-                    let (pair, repaid_usd, est_bonus_usd) = if let Some(meta) =
-                        mid_bytes.and_then(|b| self.morpho_markets.get(&b))
-                    {
-                        let scale = 10f64.powi(meta.loan_decimals as i32);
-                        let px = Self::resolve_morpho_loan_usd_price(meta, usd_prices);
-                        let rep_usd = ((repaid_raw as f64) / scale) * px;
-                        let bonus_bps = morpho_lif_bonus_bps(meta.lltv);
-                        let est_bonus = rep_usd * (bonus_bps / 10_000.0);
-                        (
-                            format!("{}/{}", meta.coll_symbol, meta.loan_symbol),
-                            rep_usd,
-                            est_bonus,
-                        )
-                    } else {
-                        (
-                            format!("mkt:{}", &mid_hex[..mid_hex.len().min(10)]),
-                            0.0,
-                            0.0,
-                        )
-                    };
-
-                    let idx_key = format!("{}:{}", mid_hex, borrower);
-                    let in_borrower_index = self
-                        .store
-                        .protocols
-                        .get(&proto.name)
-                        .map(|c| c.borrowers.contains(&idx_key))
-                        .unwrap_or(false);
-                    let in_hot_list = mid_bytes
-                        .map(|mb| {
-                            self.hot_morpho_targets
-                                .iter()
-                                .any(|h| h.market_id == mb && h.borrower_hex.eq_ignore_ascii_case(&borrower))
-                        })
-                        .unwrap_or(false);
-
-                    let classification = if !our_liq_lower.is_empty() && caller == our_liq_lower {
-                        "ours_executed"
-                    } else if !in_allowlist {
-                        "not_in_allowlist"
-                    } else if repaid_usd < self.cfg.min_debt_usd {
-                        "below_min_debt"
-                    } else if est_bonus_usd < 2.0 {
-                        "below_min_profit"
-                    } else if !in_borrower_index {
-                        "not_indexed_borrower"
-                    } else {
-                        "missed_in_scope"
-                    };
-
-                    records.push(ExternalLiqRecord {
-                        ts_ms: now_ms,
-                        chain_id: self.chain_id,
-                        block: blk,
-                        tx_hash: lg.transaction_hash.to_lowercase(),
-                        protocol: proto.name.clone(),
-                        market_id: Some(mid_hex),
-                        pair,
-                        borrower,
-                        caller,
-                        repaid_usd: (repaid_usd * 100.0).round() / 100.0,
-                        est_bonus_usd: (est_bonus_usd * 100.0).round() / 100.0,
-                        in_allowlist,
-                        in_borrower_index,
-                        in_hot_list,
-                        classification: classification.to_string(),
-                    });
                 }
+
+                let (pair, repaid_usd, est_bonus_usd) = if let Some(meta) =
+                    mid_bytes.and_then(|b| self.morpho_markets.get(&b))
+                {
+                    let scale = 10f64.powi(meta.loan_decimals as i32);
+                    let px = Self::resolve_morpho_loan_usd_price(meta, usd_prices);
+                    let rep_usd = ((repaid_raw as f64) / scale) * px;
+                    let bonus_bps = morpho_lif_bonus_bps(meta.lltv);
+                    let est_bonus = rep_usd * (bonus_bps / 10_000.0);
+                    (
+                        format!("{}/{}", meta.coll_symbol, meta.loan_symbol),
+                        rep_usd,
+                        est_bonus,
+                    )
+                } else {
+                    (
+                        format!("mkt:{}", &mid_hex[..mid_hex.len().min(10)]),
+                        0.0,
+                        0.0,
+                    )
+                };
+
+                let idx_key = format!("{}:{}", mid_hex, borrower);
+                let in_borrower_index = self
+                    .store
+                    .protocols
+                    .get(&proto.name)
+                    .map(|c| c.borrowers.contains(&idx_key))
+                    .unwrap_or(false);
+                let in_hot_list = mid_bytes
+                    .map(|mb| {
+                        self.hot_morpho_targets
+                            .iter()
+                            .any(|h| h.market_id == mb && h.borrower_hex.eq_ignore_ascii_case(&borrower))
+                    })
+                    .unwrap_or(false);
+
+                let classification = if !our_liq_lower.is_empty() && caller == our_liq_lower {
+                    "ours_executed"
+                } else if !in_allowlist {
+                    "not_in_allowlist"
+                } else if repaid_usd < self.cfg.min_debt_usd {
+                    "below_min_debt"
+                } else if est_bonus_usd < 2.0 {
+                    "below_min_profit"
+                } else if !in_borrower_index {
+                    "not_indexed_borrower"
+                } else {
+                    "missed_in_scope"
+                };
+
+                records.push(ExternalLiqRecord {
+                    ts_ms: now_ms,
+                    chain_id: self.chain_id,
+                    block: blk,
+                    tx_hash: lg.transaction_hash.to_lowercase(),
+                    log_index,
+                    protocol: proto.name.clone(),
+                    market_id: Some(mid_hex),
+                    pair,
+                    borrower,
+                    caller,
+                    repaid_usd: (repaid_usd * 100.0).round() / 100.0,
+                    est_bonus_usd: (est_bonus_usd * 100.0).round() / 100.0,
+                    in_allowlist,
+                    in_borrower_index,
+                    in_hot_list,
+                    classification: classification.to_string(),
+                });
+            } else {
+                let raw_coll = lg.topics[1].trim_start_matches("0x");
+                let raw_debt = lg.topics[2].trim_start_matches("0x");
+                let raw_bor = lg.topics[3].trim_start_matches("0x");
+                let coll_hex = format!("0x{}", &raw_coll[raw_coll.len() - 40..]).to_lowercase();
+                let debt_hex = format!("0x{}", &raw_debt[raw_debt.len() - 40..]).to_lowercase();
+                let borrower = format!("0x{}", &raw_bor[raw_bor.len() - 40..]).to_lowercase();
+                let raw_data = hex::decode(lg.data.trim_start_matches("0x")).unwrap_or_default();
+                let debt_raw = if raw_data.len() >= 32 {
+                    read_u128_word(&raw_data, 0).unwrap_or(0)
+                } else {
+                    0
+                };
+                let caller = if raw_data.len() >= 96 {
+                    format!("0x{}", hex::encode(&raw_data[76..96])).to_lowercase()
+                } else {
+                    String::new()
+                };
+                let coll_sym = parse_address(&coll_hex)
+                    .ok()
+                    .and_then(|a| self.token_meta.get(&a))
+                    .map(|(s, _, _)| s.clone())
+                    .unwrap_or_else(|| coll_hex[..10].to_string());
+                let (debt_sym, debt_dec, debt_stable) = parse_address(&debt_hex)
+                    .ok()
+                    .and_then(|a| self.token_meta.get(&a))
+                    .cloned()
+                    .unwrap_or_else(|| (debt_hex[..10].to_string(), 18, false));
+                let debt_px = if debt_stable {
+                    1.0
+                } else {
+                    usd_prices.get(&debt_sym).copied().unwrap_or(0.0)
+                };
+                let repaid_usd = ((debt_raw as f64) / 10f64.powi(debt_dec as i32)) * debt_px;
+                let est_bonus_usd = repaid_usd * (self.cfg.default_liq_bonus_bps / 10_000.0);
+
+                let in_borrower_index = self
+                    .store
+                    .protocols
+                    .get(&proto.name)
+                    .map(|c| c.borrowers.contains(&borrower))
+                    .unwrap_or(false);
+                let in_hot_list = self
+                    .hot_aave_targets
+                    .iter()
+                    .any(|h| h.borrower_hex.eq_ignore_ascii_case(&borrower));
+
+                let classification = if !our_liq_lower.is_empty() && caller == our_liq_lower {
+                    "ours_executed"
+                } else if repaid_usd < self.cfg.min_debt_usd {
+                    "below_min_debt"
+                } else if est_bonus_usd < 2.0 {
+                    "below_min_profit"
+                } else if !in_borrower_index {
+                    "not_indexed_borrower"
+                } else {
+                    "missed_in_scope"
+                };
+
+                records.push(ExternalLiqRecord {
+                    ts_ms: now_ms,
+                    chain_id: self.chain_id,
+                    block: blk,
+                    tx_hash: lg.transaction_hash.to_lowercase(),
+                    log_index,
+                    protocol: proto.name.clone(),
+                    market_id: None,
+                    pair: format!("{}/{}", coll_sym, debt_sym),
+                    borrower,
+                    caller,
+                    repaid_usd: (repaid_usd * 100.0).round() / 100.0,
+                    est_bonus_usd: (est_bonus_usd * 100.0).round() / 100.0,
+                    in_allowlist: true,
+                    in_borrower_index,
+                    in_hot_list,
+                    classification: classification.to_string(),
+                });
             }
         }
 
-        // 2. Aave V3 LiquidationCall events
-        let aave_protos: Vec<LendingProtocolConfig> = self
-            .cfg
-            .protocols
-            .iter()
-            .filter(|p| p.kind == "aave_v3")
-            .cloned()
-            .collect();
-        if !aave_protos.is_empty() {
-            let addrs: Vec<String> = aave_protos
-                .iter()
-                .map(|p| p.pool_address.to_lowercase())
-                .collect();
-            if let Ok((logs, _)) = cold_rpc
-                .eth_get_logs(&addrs, from_blk, to_blk, &[TOPIC_AAVE_V3_LIQUIDATION_CALL])
-                .await
-            {
-                for lg in &logs {
-                    if lg.topics.len() < 4 {
-                        continue;
-                    }
-                    let raw_coll = lg.topics[1].trim_start_matches("0x");
-                    let raw_debt = lg.topics[2].trim_start_matches("0x");
-                    let raw_bor = lg.topics[3].trim_start_matches("0x");
-                    if raw_coll.len() < 40 || raw_debt.len() < 40 || raw_bor.len() < 40 {
-                        continue;
-                    }
-                    let coll_hex = format!("0x{}", &raw_coll[raw_coll.len() - 40..]).to_lowercase();
-                    let debt_hex = format!("0x{}", &raw_debt[raw_debt.len() - 40..]).to_lowercase();
-                    let borrower = format!("0x{}", &raw_bor[raw_bor.len() - 40..]).to_lowercase();
-                    let raw_data = hex::decode(lg.data.trim_start_matches("0x")).unwrap_or_default();
-                    let debt_raw = if raw_data.len() >= 32 {
-                        read_u128_word(&raw_data, 0).unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    let caller = if raw_data.len() >= 96 {
-                        format!("0x{}", hex::encode(&raw_data[76..96])).to_lowercase()
-                    } else {
-                        String::new()
-                    };
-                    let blk = u64::from_str_radix(lg.block_number.trim_start_matches("0x"), 16)
-                        .unwrap_or(to_blk);
-                    let proto = aave_protos
-                        .iter()
-                        .find(|p| p.pool_address.eq_ignore_ascii_case(&lg.address))
-                        .unwrap_or(&aave_protos[0]);
-
-                    let coll_sym = parse_address(&coll_hex)
-                        .ok()
-                        .and_then(|a| self.token_meta.get(&a))
-                        .map(|(s, _, _)| s.clone())
-                        .unwrap_or_else(|| coll_hex[..10].to_string());
-                    let (debt_sym, debt_dec, debt_stable) = parse_address(&debt_hex)
-                        .ok()
-                        .and_then(|a| self.token_meta.get(&a))
-                        .cloned()
-                        .unwrap_or_else(|| (debt_hex[..10].to_string(), 18, false));
-                    let debt_px = if debt_stable {
-                        1.0
-                    } else {
-                        usd_prices.get(&debt_sym).copied().unwrap_or(0.0)
-                    };
-                    let repaid_usd = ((debt_raw as f64) / 10f64.powi(debt_dec as i32)) * debt_px;
-                    let est_bonus_usd = repaid_usd * (self.cfg.default_liq_bonus_bps / 10_000.0);
-
-                    let in_borrower_index = self
-                        .store
-                        .protocols
-                        .get(&proto.name)
-                        .map(|c| c.borrowers.contains(&borrower))
-                        .unwrap_or(false);
-                    let in_hot_list = self
-                        .hot_aave_targets
-                        .iter()
-                        .any(|h| h.borrower_hex.eq_ignore_ascii_case(&borrower));
-
-                    let classification = if !our_liq_lower.is_empty() && caller == our_liq_lower {
-                        "ours_executed"
-                    } else if repaid_usd < self.cfg.min_debt_usd {
-                        "below_min_debt"
-                    } else if est_bonus_usd < 2.0 {
-                        "below_min_profit"
-                    } else if !in_borrower_index {
-                        "not_indexed_borrower"
-                    } else {
-                        "missed_in_scope"
-                    };
-
-                    records.push(ExternalLiqRecord {
-                        ts_ms: now_ms,
-                        chain_id: self.chain_id,
-                        block: blk,
-                        tx_hash: lg.transaction_hash.to_lowercase(),
-                        protocol: proto.name.clone(),
-                        market_id: None,
-                        pair: format!("{}/{}", coll_sym, debt_sym),
-                        borrower,
-                        caller,
-                        repaid_usd: (repaid_usd * 100.0).round() / 100.0,
-                        est_bonus_usd: (est_bonus_usd * 100.0).round() / 100.0,
-                        in_allowlist: true,
-                        in_borrower_index,
-                        in_hot_list,
-                        classification: classification.to_string(),
-                    });
-                }
-            }
-        }
-
-        self.reconcile_head_block = to_blk;
-
+        progress.commit(&checkpoint, &self.reconcile_path, to_blk, &records)?;
         if !records.is_empty() {
-            if let Some(parent) = self.reconcile_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Ok(mut f) = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.reconcile_path)
-            {
-                for r in &records {
-                    if let Ok(line) = serde_json::to_string(r) {
-                        let _ = writeln!(f, "{}", line);
-                    }
-                }
-            }
             let ours = records.iter().filter(|r| r.classification == "ours_executed").count();
             let missed = records.iter().filter(|r| r.classification == "missed_in_scope").count();
             let not_idx = records.iter().filter(|r| r.classification == "not_indexed_borrower").count();
@@ -1322,12 +1262,11 @@ impl LendingScanner {
             );
         }
 
-        Ok(())
+        Ok(to_blk < progress.safe_head)
     }
 
     /// Initializes a new preemptive chunked cold-sweep session on FREE `cold_rpc`.
-    /// Loads Morpho market metadata and live `market()` + `oracle.price()` snapshots (with
-    /// accrued-interest boundary adjustment!) once per sweep, then yields to `step_cold_sweep`.
+    /// Cache static parameters only. Dynamic market and borrower reads share a block.
     async fn start_cold_sweep(
         &mut self,
         rpc: &EvmRpcClient,
@@ -1384,69 +1323,10 @@ impl LendingScanner {
             return Ok(());
         }
 
-        let mut live_mkts: HashMap<[u8; 32], (f64, f64, f64)> = HashMap::new();
-        if !morpho_targets.is_empty() {
-            for (&morpho_addr, mids_set) in &morpho_markets_by_pool {
-                let mids: Vec<[u8; 32]> = mids_set.iter().copied().collect();
-                self.ensure_morpho_markets_loaded(rpc, morpho_addr, &mids, cold_chunk_delay_ms)
-                    .await;
-            }
-            let now_ts = chrono::Utc::now().timestamp().max(0) as u64;
-            for (&morpho_addr, mids_set) in &morpho_markets_by_pool {
-                let known_mids: Vec<[u8; 32]> = mids_set
-                    .iter()
-                    .copied()
-                    .filter(|m| self.morpho_markets.contains_key(m))
-                    .collect();
-                for chunk in known_mids.chunks(45) {
-                    let mut calls = Vec::with_capacity(chunk.len() * 2);
-                    for mid in chunk {
-                        let meta = &self.morpho_markets[mid];
-                        calls.push(Call3 {
-                            target: morpho_addr,
-                            allow_failure: true,
-                            call_data: encode_morpho_market(mid),
-                        });
-                        calls.push(Call3 {
-                            target: meta.oracle,
-                            allow_failure: true,
-                            call_data: SEL_MORPHO_ORACLE_PRICE.to_vec(),
-                        });
-                    }
-                    let Some(results) =
-                        Self::multicall3_cold_retry(rpc, &calls, cold_chunk_delay_ms).await
-                    else {
-                        continue;
-                    };
-                    for (i, mid) in chunk.iter().enumerate() {
-                        let mk_res = &results[i * 2];
-                        let px_res = &results[i * 2 + 1];
-                        if !mk_res.success || !px_res.success {
-                            continue;
-                        }
-                        if let (Ok(mk), Ok(ora_px)) = (
-                            decode_morpho_market(&mk_res.return_data),
-                            decode_morpho_oracle_price(&px_res.return_data),
-                        ) {
-                            if mk.total_borrow_shares > 0.0
-                                && mk.total_borrow_assets > 0.0
-                                && ora_px > 0.0
-                            {
-                                let eff_borrow_assets = accrue_morpho_borrow_assets(
-                                    mk.total_borrow_assets,
-                                    mk.total_supply_assets,
-                                    mk.last_update,
-                                    now_ts,
-                                );
-                                live_mkts.insert(
-                                    *mid,
-                                    (eff_borrow_assets, mk.total_borrow_shares, ora_px),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+        for (&morpho_addr, mids_set) in &morpho_markets_by_pool {
+            let mids: Vec<[u8; 32]> = mids_set.iter().copied().collect();
+            self.ensure_morpho_markets_loaded(rpc, morpho_addr, &mids, cold_chunk_delay_ms)
+                .await;
         }
 
         self.cold_sweep = Some(ColdSweepState {
@@ -1455,7 +1335,7 @@ impl LendingScanner {
             morpho_targets,
             aave_cursor: 0,
             morpho_cursor: 0,
-            live_mkts,
+            incomplete_markets: false,
             active_debt_borrowers: 0,
             candidates: Vec::new(),
             new_hot_aave: Vec::new(),
@@ -1661,14 +1541,30 @@ impl LendingScanner {
             let chunk = &sw.morpho_targets[sw.morpho_cursor..end];
             chunks_this_tick += 1;
 
-            let calls: Vec<Call3> = chunk
-                .iter()
-                .map(|t| Call3 {
-                    target: t.morpho_addr,
-                    allow_failure: true,
-                    call_data: encode_morpho_position(&t.market_id, &t.borrower_addr),
-                })
-                .collect();
+            let mut calls = vec![Call3 {
+                target: self.mc3_addr,
+                allow_failure: true,
+                call_data: SEL_GET_BLOCK_NUMBER.to_vec(),
+            }];
+            let mut markets = Vec::new();
+            let mut seen = HashSet::new();
+            for t in chunk {
+                if !seen.insert(t.market_id) {
+                    continue;
+                }
+                if let Some(meta) = self.morpho_markets.get(&t.market_id) {
+                    markets.push(t.market_id);
+                    calls.extend(market_calls(t.morpho_addr, &t.market_id, &meta.params));
+                } else {
+                    sw.incomplete_markets = true;
+                }
+            }
+            let positions_start = calls.len();
+            calls.extend(chunk.iter().map(|t| Call3 {
+                target: t.morpho_addr,
+                allow_failure: true,
+                call_data: encode_morpho_position(&t.market_id, &t.borrower_addr),
+            }));
             sw.last_chunk_at = Some(Instant::now());
             let (results, _ms) = match rpc.multicall3_aggregate3(&calls).await {
                 Ok(r) => {
@@ -1693,8 +1589,20 @@ impl LendingScanner {
                     return Ok(actionable);
                 }
             };
-            for (t, res) in chunk.iter().zip(results.iter()) {
+            let block = read_u64_word(&results[0].return_data, 0).unwrap_or(sw.block_number);
+            let mut live_mkts = HashMap::new();
+            for (mid, raw) in markets.iter().zip(results[1..positions_start].chunks_exact(3)) {
+                match AccruedMarket::decode(raw) {
+                    Ok(snapshot) => { live_mkts.insert(*mid, snapshot); }
+                    Err(e) => {
+                        sw.incomplete_markets = true;
+                        warn!(block, market = %hex::encode(mid), "cold market skipped: {e}");
+                    }
+                }
+            }
+            for (t, res) in chunk.iter().zip(&results[positions_start..]) {
                 if !res.success || res.return_data.len() < 96 {
+                    sw.incomplete_markets = true;
                     continue;
                 }
                 let Ok(pos) = decode_morpho_position(&res.return_data) else {
@@ -1717,17 +1625,13 @@ impl LendingScanner {
                 };
                 let is_routable = self.configured_tokens.contains(&meta.params.collateral_token)
                     && self.configured_tokens.contains(&meta.params.loan_token);
-                let Some(&(tot_bor_assets, tot_bor_shares, ora_px)) =
-                    sw.live_mkts.get(&t.market_id)
-                else {
+                let Some(market) = live_mkts.get(&t.market_id) else {
                     continue;
                 };
-                let borrowed_assets = (pos.borrow_shares / tot_bor_shares) * tot_bor_assets;
-                if borrowed_assets <= 0.0 {
+                let Ok((borrowed_assets, coll_in_loan, hf)) = market.health(&pos, meta.params.lltv_raw) else {
+                    sw.incomplete_markets = true;
                     continue;
-                }
-                let coll_in_loan = (pos.collateral * ora_px) / 1e36;
-                let hf = (coll_in_loan * meta.lltv) / borrowed_assets;
+                };
                 let loan_px_usd = Self::resolve_morpho_loan_usd_price(meta, usd_prices);
                 if loan_px_usd <= 0.0 {
                     continue;
@@ -1773,7 +1677,7 @@ impl LendingScanner {
                     if let Some(cand) = evaluate_morpho_borrower(
                         &proto_label,
                         &t.borrower_hex,
-                        sw.block_number,
+                        block,
                         meta.lltv,
                         t.flashloan_fee_bps,
                         coll_usd,
@@ -1846,6 +1750,16 @@ impl LendingScanner {
             .filter(|c| c.status == LiquidationStatus::Watch)
             .count();
 
+        // A failed market must not suppress all other markets on first boot.
+        // Retain previous hot entries until a complete sweep can safely prune them.
+        if sw.incomplete_markets || sw.failed_chunks > 0 {
+            let mut seen: HashSet<_> = sw.new_hot_morpho.iter()
+                .map(|t| (t.morpho_addr, t.market_id, t.borrower_addr)).collect();
+            sw.new_hot_morpho.extend(self.hot_morpho_targets.iter().filter(|t| {
+                seen.insert((t.morpho_addr, t.market_id, t.borrower_addr))
+            }).cloned());
+            warn!("incomplete sweep, retaining previous Morpho hot targets");
+        }
         let sweep_healthy = sw.ok_chunks > 0
             && (sw.failed_chunks == 0 || sw.ok_chunks >= sw.failed_chunks * 4);
         if sweep_healthy {
@@ -1878,7 +1792,7 @@ impl LendingScanner {
                 chain_id = self.chain_id,
                 ok_chunks = sw.ok_chunks,
                 failed_chunks = sw.failed_chunks,
-                "[COLD_SWEEP_PARTIAL] preserving previous hot list due to cold_rpc rate limit"
+                "[COLD_SWEEP_PARTIAL] preserving previous hot list due to incomplete reads"
             );
         }
 
@@ -1925,7 +1839,7 @@ impl LendingScanner {
             call_data: SEL_GET_BASEFEE.to_vec(),
         });
 
-        // Pack: [Aave getUserAccountData...] + [Morpho market() + oracle.price()...] + [Morpho position()...]
+        // Pack: [Aave getUserAccountData...] + [Morpho simulated accrual + market() + oracle.price()...] + [Morpho position()...]
         let aave_start = calls.len();
         let aave_len = self.hot_aave_targets.len();
         for t in &self.hot_aave_targets {
@@ -1938,16 +1852,7 @@ impl LendingScanner {
         let mkt_start = calls.len();
         for (morpho_addr, mid) in &hot_mkts {
             let meta = &self.morpho_markets[mid];
-            calls.push(Call3 {
-                target: *morpho_addr,
-                allow_failure: true,
-                call_data: encode_morpho_market(mid),
-            });
-            calls.push(Call3 {
-                target: meta.oracle,
-                allow_failure: true,
-                call_data: SEL_MORPHO_ORACLE_PRICE.to_vec(),
-            });
+            calls.extend(market_calls(*morpho_addr, mid, &meta.params));
         }
         let pos_start = calls.len();
         for mt in &self.hot_morpho_targets {
@@ -1973,7 +1878,6 @@ impl LendingScanner {
             None
         };
         let eff_blk = live_blk.unwrap_or(block_number);
-        let now_ts = chrono::Utc::now().timestamp().max(0) as u64;
         let mut min_hot_hf = f64::INFINITY;
         let mut min_hot_desc = String::new();
 
@@ -2018,27 +1922,12 @@ impl LendingScanner {
             }
         }
 
-        // 2. Decode hot Morpho markets (with conservative accrued-interest boundary adjustment!)
-        let mut live_mkts: HashMap<[u8; 32], (f64, f64, f64)> = HashMap::new();
-        for (i, (_, mid)) in hot_mkts.iter().enumerate() {
-            let mk_res = &results[mkt_start + i * 2];
-            let px_res = &results[mkt_start + i * 2 + 1];
-            if !mk_res.success || !px_res.success {
-                continue;
-            }
-            if let (Ok(mk), Ok(ora_px)) = (
-                decode_morpho_market(&mk_res.return_data),
-                decode_morpho_oracle_price(&px_res.return_data),
-            ) {
-                if mk.total_borrow_shares > 0.0 && mk.total_borrow_assets > 0.0 && ora_px > 0.0 {
-                    let eff_borrow_assets = accrue_morpho_borrow_assets(
-                        mk.total_borrow_assets,
-                        mk.total_supply_assets,
-                        mk.last_update,
-                        now_ts,
-                    );
-                    live_mkts.insert(*mid, (eff_borrow_assets, mk.total_borrow_shares, ora_px));
-                }
+        // Each market was accrued ephemerally in this same eth_call.
+        let mut live_mkts = HashMap::new();
+        for ((_, mid), raw) in hot_mkts.iter().zip(results[mkt_start..pos_start].chunks_exact(3)) {
+            match AccruedMarket::decode(raw) {
+                Ok(snapshot) => { live_mkts.insert(*mid, snapshot); }
+                Err(e) => warn!(block = eff_blk, market = %hex::encode(mid), "hot market skipped: {e}"),
             }
         }
 
@@ -2057,18 +1946,13 @@ impl LendingScanner {
             let Some(meta) = self.morpho_markets.get(&mt.market_id) else {
                 continue;
             };
-            let Some(&(tot_bor_assets, tot_bor_shares, ora_px)) = live_mkts.get(&mt.market_id) else {
+            let Some(market) = live_mkts.get(&mt.market_id) else {
                 continue;
             };
-            let borrowed_assets = (pos.borrow_shares / tot_bor_shares) * tot_bor_assets;
-            if borrowed_assets <= 0.0 {
+            let Ok((borrowed_assets, coll_in_loan, hf)) = market.health(&pos, meta.params.lltv_raw) else {
+                warn!(block = eff_blk, market = %hex::encode(mt.market_id), "invalid Morpho position");
                 continue;
-            }
-            let coll_in_loan = (pos.collateral * ora_px) / 1e36;
-            let hf = (coll_in_loan * meta.lltv) / borrowed_assets;
-            if !hf.is_finite() {
-                continue;
-            }
+            };
             let loan_px_usd = Self::resolve_morpho_loan_usd_price(meta, usd_prices);
             if loan_px_usd <= 0.0 {
                 continue;

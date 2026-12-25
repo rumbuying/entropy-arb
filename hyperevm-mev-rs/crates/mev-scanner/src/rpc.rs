@@ -22,8 +22,14 @@ pub struct EvmRpcClient {
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcResp {
+    #[serde(default, deserialize_with = "present_result")]
     result: Option<Value>,
     error: Option<JsonRpcErr>,
+}
+
+// JSON null means an unmined transaction, while an absent result is malformed.
+fn present_result<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -41,6 +47,8 @@ pub struct EthLog {
     pub block_number: String,
     #[serde(default, rename = "transactionHash")]
     pub transaction_hash: String,
+    #[serde(default, rename = "logIndex")]
+    pub log_index: String,
 }
 
 impl EvmRpcClient {
@@ -126,11 +134,17 @@ impl EvmRpcClient {
         to: &str,
         data: &[u8],
     ) -> Result<(Vec<u8>, f64)> {
-        let data_hex = format!("0x{}", hex::encode(data));
-        let tx_obj = match from {
-            Some(f) => json!({ "from": f, "to": to, "data": data_hex }),
-            None => json!({ "to": to, "data": data_hex }),
-        };
+        self.eth_call_with_gas(from, to, data, None).await
+    }
+
+    pub async fn eth_call_with_gas(
+        &self,
+        from: Option<&str>,
+        to: &str,
+        data: &[u8],
+        gas: Option<u64>,
+    ) -> Result<(Vec<u8>, f64)> {
+        let tx_obj = call_object(from, to, data, gas);
         let (val, ms) = self.call_raw("eth_call", json!([tx_obj, "latest"])).await?;
         let hex_str = val
             .as_str()
@@ -301,4 +315,35 @@ pub fn spawn_evm_ws_new_heads(
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
     })
+}
+
+fn call_object(from: Option<&str>, to: &str, data: &[u8], gas: Option<u64>) -> Value {
+    let mut tx = json!({ "to": to, "data": format!("0x{}", hex::encode(data)) });
+    if let Some(sender) = from {
+        tx["from"] = json!(sender);
+    }
+    if let Some(limit) = gas {
+        tx["gas"] = json!(format!("0x{limit:x}"));
+    }
+    tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_includes_transaction_gas_limit() {
+        let tx = call_object(Some("sender"), "target", &[1, 2], Some(700000));
+        assert_eq!(tx, json!({"from":"sender","to":"target","data":"0x0102","gas":"0xaae60"}));
+        assert!(call_object(None, "target", &[], None).get("gas").is_none());
+    }
+
+    #[test]
+    fn pending_receipt_is_distinct_from_missing_result() {
+        let pending: JsonRpcResp = serde_json::from_value(json!({"result":null})).unwrap();
+        assert_eq!(pending.result, Some(Value::Null));
+        let missing: JsonRpcResp = serde_json::from_value(json!({})).unwrap();
+        assert!(missing.result.is_none());
+    }
 }

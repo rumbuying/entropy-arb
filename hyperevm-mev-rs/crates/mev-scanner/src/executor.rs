@@ -92,6 +92,58 @@ pub fn compute_dynamic_gas_bid(
     })
 }
 
+// A borrower may have several markets with the same display symbol.
+#[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
+struct PositionKey {
+    pool: [u8; 20],
+    market: Option<[u8; 32]>,
+    borrower: [u8; 20],
+}
+
+impl ActionableLiquidation {
+    fn identity(&self) -> (PositionKey, f64) {
+        match self {
+            Self::Morpho { morpho_addr, market_id, borrower, health_factor, .. } => (
+                PositionKey { pool: *morpho_addr, market: Some(*market_id), borrower: *borrower },
+                *health_factor,
+            ),
+            Self::Aave { pool_addr, borrower, health_factor, .. } => (
+                PositionKey { pool: *pool_addr, market: None, borrower: *borrower },
+                *health_factor,
+            ),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Attempts {
+    last: Option<(Instant, bool)>,
+    pending_hash: Option<String>,
+}
+
+impl Attempts {
+    fn eligible(&self, now: Instant, hf: f64, cooldown: Duration) -> bool {
+        if !hf.is_finite() || hf < 0.0 {
+            return false;
+        }
+        match self.last {
+            Some((at, was_healthy)) if now.duration_since(at) < cooldown => {
+                was_healthy && hf < 1.0
+            }
+            _ => true,
+        }
+    }
+
+    fn begin(&mut self, now: Instant, hf: f64) -> bool {
+        if self.pending_hash.is_some() {
+            return false;
+        }
+        self.last = Some((now, hf >= 1.0));
+        true
+    }
+}
+
+
 pub struct LiquidationExecutor {
     cfg: ExecutionConfig,
     chain_id: u64,
@@ -104,7 +156,7 @@ pub struct LiquidationExecutor {
     signer: Option<EvmSigner>,
     token_meta: HashMap<[u8; 20], (String, u8, bool)>,
     aave_reserves: HashMap<[u8; 20], Vec<AaveReserveMeta>>,
-    borrower_last_attempt: HashMap<String, Instant>,
+    attempts: HashMap<PositionKey, Attempts>,
     recent_txs: VecDeque<Instant>,
 }
 
@@ -421,7 +473,7 @@ impl LiquidationExecutor {
             signer,
             token_meta,
             aave_reserves: HashMap::new(),
-            borrower_last_attempt: HashMap::new(),
+            attempts: HashMap::new(),
             recent_txs: VecDeque::new(),
         })
     }
@@ -520,25 +572,27 @@ impl LiquidationExecutor {
             return;
         }
         for item in items {
-            let cooldown_key = match item {
-                ActionableLiquidation::Morpho {
-                    protocol_label,
-                    borrower_hex,
-                    ..
-                } => format!("{}:{}", protocol_label, borrower_hex),
-                ActionableLiquidation::Aave {
-                    protocol_name,
-                    borrower_hex,
-                    ..
-                } => format!("{}:{}", protocol_name, borrower_hex),
-            };
-            if let Some(last) = self.borrower_last_attempt.get(&cooldown_key) {
-                if last.elapsed() < Duration::from_secs(self.cfg.borrower_cooldown_secs) {
-                    continue;
+            let (key, hf) = item.identity();
+            let attempts = self.attempts.entry(key).or_default();
+            let cooldown = Duration::from_secs(self.cfg.borrower_cooldown_secs);
+            if !attempts.eligible(Instant::now(), hf, cooldown) {
+                continue;
+            }
+            // A healthy preflight can itself land on a newer, liquidatable block.
+            // Never bypass a pending transaction, even after the receipt watcher times out.
+            if let Some(hash) = &attempts.pending_hash {
+                match rpc.eth_get_transaction_receipt(hash).await {
+                    Ok(Some(_)) => attempts.pending_hash = None,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        warn!(tx_hash = %hash, "pending liquidation receipt unavailable: {:#}", e);
+                        continue;
+                    }
                 }
             }
-            self.borrower_last_attempt
-                .insert(cooldown_key.clone(), Instant::now());
+            if !attempts.begin(Instant::now(), hf) {
+                continue;
+            }
 
             match item {
                 ActionableLiquidation::Morpho { .. } => {
@@ -556,7 +610,7 @@ impl LiquidationExecutor {
                         )
                         .await
                     {
-                        warn!(key = %cooldown_key, "Morpho liquidation simulation/exec error: {:#}", e);
+                        warn!(?key, "Morpho liquidation simulation/exec error: {:#}", e);
                     }
                 }
                 ActionableLiquidation::Aave { .. } => {
@@ -574,7 +628,7 @@ impl LiquidationExecutor {
                         )
                         .await
                     {
-                        warn!(key = %cooldown_key, "Aave liquidation simulation/exec error: {:#}", e);
+                        warn!(?key, "Aave liquidation simulation/exec error: {:#}", e);
                     }
                 }
             }
@@ -695,6 +749,7 @@ impl LiquidationExecutor {
             *loan_px_usd,
             self.cfg.gas_limit_morpho,
             &candidates,
+            item.identity().0,
             detect_t0,
             pool_sync_ms,
         )
@@ -920,6 +975,7 @@ impl LiquidationExecutor {
             d_px,
             self.cfg.gas_limit_aave,
             &candidates,
+            item.identity().0,
             detect_t0,
             pool_sync_ms,
         )
@@ -943,6 +999,7 @@ impl LiquidationExecutor {
         profit_px_usd: f64,
         gas_limit: u64,
         candidates: &[(Vec<u8>, String)],
+        key: PositionKey,
         detect_t0: Instant,
         pool_sync_ms: f64,
     ) -> Result<()> {
@@ -956,7 +1013,7 @@ impl LiquidationExecutor {
             .map(|(cd, desc)| {
                 let from_ref = from_hex.as_deref();
                 let liq_ref = liq_hex.as_str();
-                async move { (rpc.eth_call_from(from_ref, liq_ref, cd).await, cd, desc) }
+                async move { (rpc.eth_call_with_gas(from_ref, liq_ref, cd, Some(gas_limit)).await, cd, desc) }
             })
             .collect();
 
@@ -1110,6 +1167,7 @@ impl LiquidationExecutor {
         let tx_hash = rpc.eth_send_raw_transaction(&signed.raw_tx).await?;
         let send_ms = send_t0.elapsed().as_secs_f64() * 1000.0;
         let total_to_send_ms = detect_t0.elapsed().as_secs_f64() * 1000.0;
+        self.attempts.entry(key).or_default().pending_hash = Some(tx_hash.clone());
         self.recent_txs.push_back(Instant::now());
 
         info!(
@@ -1404,6 +1462,25 @@ async fn send_telegram_stdin(script_path: &str, msg: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crossing_bypasses_only_a_healthy_probe() {
+        let mut state = Attempts::default();
+        let t = Instant::now();
+        let cooldown = Duration::from_secs(15);
+        assert!(state.begin(t, 1.00045));
+        let shock = t + Duration::from_secs(3);
+        assert!(!state.eligible(shock, 1.0, cooldown));
+        assert!(state.eligible(shock, 0.99999, cooldown));
+        state.pending_hash = Some("tx".into());
+        assert!(!state.begin(shock, 0.99999));
+        assert!(!state.begin(t + cooldown, 0.99999));
+        state.pending_hash = None;
+        assert!(state.begin(shock, 0.99999));
+        assert!(!state.eligible(shock, 0.999, cooldown));
+        assert!(!state.eligible(shock, 1.0001, cooldown));
+        assert!(state.eligible(shock + cooldown, 0.999, cooldown));
+    }
 
     #[test]
     fn test_dynamic_gas_bid_scaling_and_guardrails() {
