@@ -43,6 +43,7 @@ CHAINS = {
         "config_path": ROOT / "config" / "shadow.toml",
         "borrowers_path": ROOT / "data" / "borrowers.json",
         "log_path": ROOT / "logs" / "shadow_opportunities.jsonl",
+        "reconcile_path": ROOT / "logs" / "reconcile_999.jsonl",
         "service": "hyperevm-mev-shadow.service",
         "rpc_env": "HYPEREVM_RPC_URL",
         "deploy_block": 54817483,
@@ -58,6 +59,7 @@ CHAINS = {
         "config_path": ROOT / "config" / "base.toml",
         "borrowers_path": ROOT / "data" / "borrowers_base.json",
         "log_path": ROOT / "logs" / "base_opportunities.jsonl",
+        "reconcile_path": ROOT / "logs" / "reconcile_8453.jsonl",
         "service": "base-mev-liquidator.service",
         "rpc_env": "BASE_RPC_URL",
         "deploy_block": 74963099,
@@ -323,6 +325,76 @@ def _proto_group(proto: str) -> str:
     return proto
 
 
+def _is_executable_proto(proto: str) -> bool:
+    """Euler V2 (HypurrFi) is monitor-only; Aave V3 and Morpho Blue are executable."""
+    return not proto.startswith("HypurrFi")
+
+
+def _asset_family(sym: str) -> str:
+    u = sym.strip().upper()
+    if any(k in u for k in ("USD", "DAI")):
+        return "USD"
+    if "HYPE" in u:
+        return "HYPE"
+    if "ETH" in u:
+        return "ETH"
+    if "BTC" in u:
+        return "BTC"
+    if "SOL" in u:
+        return "SOL"
+    return u
+
+
+def _is_correlated_pair(proto: str) -> bool:
+    if "(" not in proto or ")" not in proto:
+        return False
+    inner = proto.split("(", 1)[1].rsplit(")", 1)[0]
+    if "/" not in inner:
+        return False
+    coll, loan = inner.split("/", 1)
+    return _asset_family(coll) == _asset_family(loan)
+
+
+def _read_reconcile_summary(path: Path) -> dict:
+    rows = _tail_jsonl(path, max_bytes=600_000)
+    dedup: dict[tuple[str, str, str], dict] = {}
+    for r in rows:
+        key = (
+            str(r.get("tx_hash", "")).lower(),
+            str(r.get("borrower", "")).lower(),
+            str(r.get("market_id") or r.get("pair") or "").lower(),
+        )
+        dedup[key] = r
+    items = sorted(dedup.values(), key=lambda x: (-int(x.get("block", 0) or 0), -int(x.get("ts_ms", 0) or 0)))
+    counts = {
+        "ours_executed": 0,
+        "missed_in_scope": 0,
+        "not_indexed_borrower": 0,
+        "below_threshold": 0,
+        "not_in_allowlist": 0,
+    }
+    for x in items:
+        c = str(x.get("classification", ""))
+        if c == "ours_executed":
+            counts["ours_executed"] += 1
+        elif c == "missed_in_scope":
+            counts["missed_in_scope"] += 1
+        elif c == "not_indexed_borrower":
+            counts["not_indexed_borrower"] += 1
+        elif c in ("below_min_debt", "below_min_profit"):
+            counts["below_threshold"] += 1
+        elif c == "not_in_allowlist":
+            counts["not_in_allowlist"] += 1
+    denom = counts["ours_executed"] + counts["missed_in_scope"] + counts["not_indexed_borrower"]
+    return {
+        "total": len(items),
+        "in_scope_denominator": denom,
+        "capture_rate_pct": round(counts["ours_executed"] / denom * 100.0, 1) if denom > 0 else None,
+        **counts,
+        "recent": items[:30],
+    }
+
+
 def _parse_shadow_telemetry(path: Path, cfg: dict) -> dict:
     rows = _tail_jsonl(path)
     now_ms = int(time.time() * 1000)
@@ -369,10 +441,16 @@ def _parse_shadow_telemetry(path: Path, cfg: dict) -> dict:
         dist_pct = ((hf - 1.0) / hf * 100.0) if hf > 0 else 0.0
         age_sec = max(0, int((now_ms - ts_ms) / 1000))
         proto = str(r.get("protocol", ""))
+        executable = _is_executable_proto(proto)
+        correlated = _is_correlated_pair(proto)
+        category = "monitor_only" if not executable else ("correlated" if correlated else "volatile_exec")
         watchlist.append(
             {
                 "protocol": proto,
                 "protocol_group": _proto_group(proto),
+                "executable": executable,
+                "correlated": correlated,
+                "category": category,
                 "borrower": str(r.get("borrower", "")).lower(),
                 "status": str(r.get("event", "B_LIQ_WATCH")),
                 "collateral_usd": round(float(r.get("collateral_usd", 0.0) or 0.0), 2),
@@ -383,8 +461,8 @@ def _parse_shadow_telemetry(path: Path, cfg: dict) -> dict:
                 "close_factor": float(r.get("close_factor", 1.0) or 1.0),
                 "seizable_debt_usd": round(float(r.get("seizable_debt_usd", 0.0) or 0.0), 2),
                 "est_net_profit_usd": round(float(r.get("est_net_profit_usd", 0.0) or 0.0), 2),
-                "is_hot": hf < hot_thresh,
-                "is_ready": hf < 1.0,
+                "is_hot": executable and (hf < hot_thresh),
+                "is_ready": executable and (hf < 1.0),
                 "block": int(r.get("block", 0) or 0),
                 "age_sec": age_sec,
             }
@@ -398,6 +476,10 @@ def _parse_shadow_telemetry(path: Path, cfg: dict) -> dict:
         "watch_count": len(watchlist),
         "ready_count": sum(1 for x in watchlist if x["is_ready"]),
         "hot_count": sum(1 for x in watchlist if x["is_hot"]),
+        "exec_volatile_watch_count": sum(1 for x in watchlist if x["category"] == "volatile_exec"),
+        "exec_volatile_hot_count": sum(1 for x in watchlist if x["category"] == "volatile_exec" and x["is_hot"]),
+        "correlated_watch_count": sum(1 for x in watchlist if x["category"] == "correlated"),
+        "monitor_only_count": sum(1 for x in watchlist if x["category"] == "monitor_only"),
         "min_hf_desc": "",
     }
     if latest_kpi and isinstance(latest_kpi.get("lending"), str):
@@ -424,10 +506,14 @@ def _read_journal_events(unit: str) -> tuple[list[dict], list[str]]:
         "[LIQ_SIM_OK]",
         "[LIQ_SIM_REVERT]",
         "[LIQ_SIM_SKIP_GAS]",
+        "[LIQ_TIER_FILTER]",
         "[LIQ_NO_ROUTE]",
         "[LIQ_ROUTE_READY]",
         "[LIQ_RATE_LIMITED]",
         "[LIQ_TX_TIMEOUT]",
+        "[LIQ_RECONCILE]",
+        "[HOT_POLL_TRACE]",
+        "[COLD_SWEEP_DONE]",
         "SHADOW LIQUIDATION TRIGGERED",
         "verified HyperLiquidator on-chain",
     )
@@ -771,6 +857,7 @@ def build_chain_state(chain_key: str, force: bool = False, allow_blocking_rpc: b
         svc = _read_systemd_status(chain_def["service"])
         borrowers = _read_borrowers_index(chain_def["borrowers_path"], cfg)
         telem = _parse_shadow_telemetry(chain_def["log_path"], cfg)
+        reconcile = _read_reconcile_summary(chain_def["reconcile_path"])
         exec_events, logs_tail = _read_journal_events(chain_def["service"])
 
         latest_kpi = telem.get("latest_kpi") or {}
@@ -855,6 +942,7 @@ def build_chain_state(chain_key: str, force: bool = False, allow_blocking_rpc: b
             },
             "protocols": borrowers["protocols"],
             "watchlist": telem["watchlist"],
+            "reconciliation": reconcile,
             "exec_events": exec_events,
             "logs_tail": logs_tail,
         }

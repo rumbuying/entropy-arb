@@ -60,6 +60,9 @@ pub const TOPIC_AAVE_V3_SUPPLY: &str =
 /// Withdraw(address indexed reserve, address indexed user, address indexed to, uint256 amount)
 pub const TOPIC_AAVE_V3_WITHDRAW: &str =
     "0x3115d1449a7b732c986cba18244e897a450f61e1bb8d589cd2e69e6c8924f9f7";
+/// LiquidationCall(address indexed collateralAsset, address indexed debtAsset, address indexed user, uint256 debtToCover, uint256 liquidatedCollateralAmount, address liquidator, bool receiveAToken)
+pub const TOPIC_AAVE_V3_LIQUIDATION_CALL: &str =
+    "0xe413a321e8681d831f4dbccbca790d2952b56f977908e45be37335533e005286";
 
 /// Euler V2 (EVK) event topic0 hashes (both place account in topics[1])
 /// Borrow(address indexed account, uint256 assets)
@@ -76,6 +79,9 @@ pub const TOPIC_MORPHO_BORROW: &str =
 /// Repay(bytes32 indexed id, address caller, address indexed onBehalf, uint256 assets, uint256 shares)
 pub const TOPIC_MORPHO_REPAY: &str =
     "0x52acb05cebbd3cd39715469f22afbf5a17496295ef3bc9bb5944056c63ccaa09";
+/// Liquidate(bytes32 indexed id, address caller, address indexed borrower, uint256 repaidAssets, uint256 repaidShares, uint256 seizedAssets, uint256 badDebtAssets, uint256 badDebtShares)
+pub const TOPIC_MORPHO_LIQUIDATE: &str =
+    "0xa4946ede45d0c6f06a0f5ce92c9ad3b4751452d2fe0e25010783bcab57a67e41";
 
 #[derive(Debug, Clone)]
 pub struct Call3 {

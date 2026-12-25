@@ -122,13 +122,20 @@ pub async fn run_shadow_scanner(
 
     let mut telemetry = ShadowTelemetry::new(&cfg.scanner.shadow_log_path)?;
     let mut lending = if cfg.lending.enabled {
-        Some(LendingScanner::load(
+        let mut l = LendingScanner::load(
             cfg.network.chain_id,
             &cfg.lending,
             &cfg.tokens,
             &cfg.scanner.borrowers_store_path,
             &cfg.network.multicall3_address,
-        )?)
+        )?;
+        let liq_opt = if cfg.execution.liquidator_contract.trim().is_empty() {
+            None
+        } else {
+            Some(cfg.execution.liquidator_contract.as_str())
+        };
+        l.set_liquidator_address(liq_opt);
+        Some(l)
     } else {
         None
     };
@@ -325,6 +332,7 @@ pub async fn run_shadow_scanner(
                 }
             }
 
+            let detect_t0 = Instant::now();
             match lender
                 .tick(
                     &rpc,
@@ -354,6 +362,7 @@ pub async fn run_shadow_scanner(
                     }
                     if !outcome.actionable.is_empty() {
                         // On-demand fresh pool snapshot on fast Alchemy right before execution!
+                        let ps_t0 = Instant::now();
                         let (exec_blk, exec_bf, exec_pools, exec_usd) = if lean_liq_only {
                             match sync_block_snapshot(&rpc, &cfg, &pools).await {
                                 Ok(fresh) => {
@@ -390,6 +399,11 @@ pub async fn run_shadow_scanner(
                                 usd_prices.clone(),
                             )
                         };
+                        let pool_sync_ms = if lean_liq_only {
+                            ps_t0.elapsed().as_secs_f64() * 1000.0
+                        } else {
+                            0.0
+                        };
                         executor
                             .handle_actionable(
                                 &rpc,
@@ -399,6 +413,8 @@ pub async fn run_shadow_scanner(
                                 &exec_pools,
                                 &exec_usd,
                                 &outcome.actionable,
+                                detect_t0,
+                                pool_sync_ms,
                             )
                             .await;
                     }

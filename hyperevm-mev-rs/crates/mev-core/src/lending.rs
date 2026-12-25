@@ -138,6 +138,42 @@ pub fn evaluate_morpho_borrower(
     })
 }
 
+/// Conservative off-chain estimate of Morpho Blue's pending `_accrueInterest()` between
+/// `last_update_ts` and `now_ts` (zero extra RPC calls!).
+/// Uses utilization-tiered AdaptiveCurveIRM APR bounds so low-activity markets that haven't
+/// been touched for hours don't silently cross `HF < 1.0` ahead of our static storage read.
+pub fn accrue_morpho_borrow_assets(
+    total_borrow_assets: f64,
+    total_supply_assets: f64,
+    last_update_ts: u64,
+    now_ts: u64,
+) -> f64 {
+    if !(total_borrow_assets > 0.0 && total_borrow_assets.is_finite())
+        || last_update_ts == 0
+        || now_ts <= last_update_ts
+    {
+        return total_borrow_assets;
+    }
+    let elapsed_secs = now_ts.saturating_sub(last_update_ts).min(30 * 86_400) as f64;
+    let util = if total_supply_assets > 0.0 {
+        (total_borrow_assets / total_supply_assets).clamp(0.0, 1.0)
+    } else {
+        0.85
+    };
+    // Conservative Morpho AdaptiveCurveIRM APR envelope:
+    // <= 80% util: 4% | 80-90%: 4%->10% | 90-95%: 10%->24% | >95%: 24%->40%
+    let est_apr = if util <= 0.80 {
+        0.04
+    } else if util <= 0.90 {
+        0.04 + ((util - 0.80) / 0.10) * 0.06
+    } else if util <= 0.95 {
+        0.10 + ((util - 0.90) / 0.05) * 0.14
+    } else {
+        0.24 + ((util - 0.95) / 0.05) * 0.16
+    };
+    total_borrow_assets * (1.0 + est_apr * (elapsed_secs / 31_536_000.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,5 +250,16 @@ mod tests {
         assert_eq!(c.close_factor, 1.0);
         // 10000 * (741.14 - 0 - 25) / 10000 - 0.05 = $716.09
         assert!((c.est_net_profit_usd - 716.09).abs() < 0.5);
+    }
+
+    #[test]
+    fn test_morpho_accrued_interest_boundary() {
+        // 92% utilization market untouched for 12 hours -> est APR ~15.6% -> ~2.1bp accrued
+        let raw_borrow = 1_000_000.0;
+        let supply = 1_086_956.0; // ~92% util
+        let accrued = accrue_morpho_borrow_assets(raw_borrow, supply, 1_700_000_000, 1_700_043_200);
+        assert!(accrued > raw_borrow * 1.00018 && accrued < raw_borrow * 1.00030, "got {}", accrued);
+        // Zero elapsed -> unchanged
+        assert_eq!(accrue_morpho_borrow_assets(raw_borrow, supply, 100, 100), raw_borrow);
     }
 }

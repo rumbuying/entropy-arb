@@ -499,11 +499,36 @@
             <th class="num">健康度 HF</th>
             <th class="num">距清算跌幅</th>
             <th class="num">可清算比例</th>
-            <th class="num">预估单笔净利</th>
+            <th class="num" title="按全额负债×理论激励估算，未扣除 DEX 池深度上限；实盘自动按 $2.5k~$150k 分档路由并通过 eth_call 模拟">理论满额估值(未限深度)</th>
             <th class="num">更新</th>
           </tr>
         </thead>
         <tbody id="watchBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Row 4.5: External On-chain Liquidation Reconciliation ($0 Alchemy CU) -->
+  <section class="card">
+    <div class="card-title">
+      <span>全链外部清算对账审计（免费 cold_rpc 周期校验 · 区分范围内机会与小额/非白名单噪声）</span>
+      <span id="reconMeta" class="card-meta">等待首轮对账…</span>
+    </div>
+    <div id="reconChips" class="chips" style="margin-top:0;margin-bottom:10px;"></div>
+    <div class="scroll" style="max-height:240px;">
+      <table>
+        <thead>
+          <tr>
+            <th>区块 / Tx</th>
+            <th>协议 / 币对</th>
+            <th>借款人</th>
+            <th class="num">偿还规模</th>
+            <th class="num">理论毛激励</th>
+            <th>归因分类</th>
+            <th>索引 / 热表</th>
+          </tr>
+        </thead>
+        <tbody id="reconBody"></tbody>
       </table>
     </div>
   </section>
@@ -679,21 +704,31 @@ function renderWatchlist() {
     groupCounts[g] = (groupCounts[g] || 0) + 1;
   });
   const groups = Object.keys(groupCounts).sort();
-  if (curFilter !== 'all' && curFilter !== 'hot' && !groupCounts[curFilter]) {
+  const specialFilters = ['all', 'volatile', 'hot', 'correlated', 'monitor'];
+  if (!specialFilters.includes(curFilter) && !groupCounts[curFilter]) {
     curFilter = 'all';
   }
   const hotCnt = list.filter(x => x.is_hot).length;
+  const volCnt = list.filter(x => x.category === 'volatile_exec').length;
+  const corrCnt = list.filter(x => x.category === 'correlated').length;
+  const monCnt = list.filter(x => x.category === 'monitor_only').length;
   const hotThr = (STATE.config && STATE.config.hot_watch_hf_threshold) || 1.08;
   const filterBtns = [
     `<button class="btn sm ${curFilter === 'all' ? 'active-f' : ''}" data-f="all" onclick="setFilter('all')">全部 (${list.length})</button>`,
+    `<button class="btn sm ${curFilter === 'volatile' ? 'active-f' : ''}" data-f="volatile" onclick="setFilter('volatile')">🎯 可执行波动敞口 (${volCnt})</button>`,
     `<button class="btn sm ${curFilter === 'hot' ? 'active-f' : ''}" data-f="hot" onclick="setFilter('hot')">🔥 高危热表 &lt;${hotThr} (${hotCnt})</button>`,
+    `<button class="btn sm ${curFilter === 'correlated' ? 'active-f' : ''}" data-f="correlated" onclick="setFilter('correlated')">🔗 同质循环/稳币 (${corrCnt})</button>`,
+    ...(monCnt > 0 ? [`<button class="btn sm ${curFilter === 'monitor' ? 'active-f' : ''}" data-f="monitor" onclick="setFilter('monitor')">👁 仅监控 (${monCnt})</button>`] : []),
     ...groups.map(g => `<button class="btn sm ${curFilter === g ? 'active-f' : ''}" data-f="${esc(g)}" onclick="setFilter('${esc(g)}')">${esc(g)} (${groupCounts[g]})</button>`),
   ];
   document.getElementById('watchFilters').innerHTML = filterBtns.join('');
 
   const filtered = list.filter(x => {
     if (curFilter === 'hot' && !x.is_hot) return false;
-    if (curFilter !== 'all' && curFilter !== 'hot' && x.protocol_group !== curFilter) return false;
+    if (curFilter === 'volatile' && x.category !== 'volatile_exec') return false;
+    if (curFilter === 'correlated' && x.category !== 'correlated') return false;
+    if (curFilter === 'monitor' && x.category !== 'monitor_only') return false;
+    if (!specialFilters.includes(curFilter) && x.protocol_group !== curFilter) return false;
     if (q && !x.borrower.includes(q) && !x.protocol.toLowerCase().includes(q)) return false;
     return true;
   });
@@ -701,7 +736,7 @@ function renderWatchlist() {
   const sumDebt = filtered.reduce((s, x) => s + (x.debt_usd || 0), 0);
   const sumProfit = filtered.reduce((s, x) => s + (x.est_net_profit_usd || 0), 0);
   document.getElementById('watchSummaryMeta').textContent =
-    `筛选 ${filtered.length} 仓 · 负债总额 ${fmtUsd(sumDebt, 0)} · 潜在清算净利池 ${fmtUsd(sumProfit, 0)}`;
+    `筛选 ${filtered.length} 仓 · 负债总额 ${fmtUsd(sumDebt, 0)} · 理论满额激励估值(未限池深) ${fmtUsd(sumProfit, 0)}`;
 
   const tbody = document.getElementById('watchBody');
   if (!filtered.length) {
@@ -710,17 +745,22 @@ function renderWatchlist() {
   }
 
   tbody.innerHTML = filtered.map(x => {
-    const stTag = x.is_ready
-      ? '<span class="tag ready">⚡ READY</span>'
-      : (x.is_hot ? '<span class="tag hot">🔥 高危热表</span>' : '<span class="tag watch">观察</span>');
+    const stTag = !x.executable
+      ? '<span class="tag hypurrfi">👁 仅监控</span>'
+      : (x.is_ready
+        ? '<span class="tag ready">⚡ READY</span>'
+        : (x.is_hot ? '<span class="tag hot">🔥 高危热表</span>' : '<span class="tag watch">观察</span>'));
     const pCls = protoTagCls(x.protocol_group);
+    const catBadge = !x.executable
+      ? ' <span class="tag hypurrfi">Euler只读</span>'
+      : (x.correlated ? ' <span class="tag hypurrfi">同质循环</span>' : '');
     const hfCls = x.health_factor < 1.0 ? 'neg' : (x.health_factor < 1.04 ? 'neg' : (x.health_factor < 1.08 ? 'warn-c' : ''));
     const dangerPct = Math.max(4, Math.min(100, ((1.15 - x.health_factor) / 0.15) * 100));
     const fillColor = x.health_factor < 1.03 ? 'var(--red)' : (x.health_factor < 1.08 ? 'var(--yellow)' : 'var(--blue)');
     return `
       <tr>
         <td>${stTag}</td>
-        <td><span class="tag ${pCls}">${esc(x.protocol)}</span></td>
+        <td><span class="tag ${pCls}">${esc(x.protocol)}</span>${catBadge}</td>
         <td class="mono"><a class="link-ext" href="${explorer}/address/${esc(x.borrower)}" target="_blank" rel="noopener">${shortAddr(x.borrower)}</a></td>
         <td class="num">${fmtUsd(x.collateral_usd, 0)}</td>
         <td class="num"><b>${fmtUsd(x.debt_usd, 0)}</b></td>
@@ -732,7 +772,7 @@ function renderWatchlist() {
         </td>
         <td class="num ${x.dist_to_liq_pct < 3 ? 'neg' : (x.dist_to_liq_pct < 7 ? 'warn-c' : 'muted')}">-${Math.max(0, x.dist_to_liq_pct).toFixed(2)}%</td>
         <td class="num muted">${Math.round((x.close_factor || 1) * 100)}%</td>
-        <td class="num pos"><b>${fmtUsd(x.est_net_profit_usd, 2)}</b></td>
+        <td class="num ${x.correlated ? 'muted' : 'pos'}"><b>${fmtUsd(x.est_net_profit_usd, 2)}</b></td>
         <td class="num muted">${fmtAge(x.age_sec)}</td>
       </tr>
     `;
@@ -829,14 +869,14 @@ function renderAll(st) {
   document.getElementById('kpiWatchBig').textContent = `${(ls.active_debt_borrowers || 0).toLocaleString()} 活跃负债`;
   document.getElementById('kpiWatchSub').innerHTML =
     `<span>总索引 <b>${(ls.total_borrowers || 0).toLocaleString()}</b></span>` +
-    `<span>高危热表 <b class="warn-c">${ls.hot_count || 0}</b> · 观察 <b>${ls.watch_count || 0}</b> · 可清 <b class="${(ls.ready_count || 0) > 0 ? 'neg' : ''}">${ls.ready_count || 0}</b></span>`;
+    `<span>波动可执行 <b class="pos">${ls.exec_volatile_watch_count ?? 0}</b> · 同质循环 <b>${ls.correlated_watch_count ?? 0}</b> · 仅监控 <b>${ls.monitor_only_count ?? 0}</b></span>`;
   document.getElementById('kpiSysSub').innerHTML =
-    `<span>内存 <b>${(svc.memory_mb || 0).toFixed(1)} MB</b> · 重启 <b>${svc.restarts || 0}</b></span><span>运行 <b>${fmtDur(svc.uptime_sec)}</b></span>`;
+    `<span>高危热表 <b class="warn-c">${ls.hot_count || 0}</b> · 内存 <b>${(svc.memory_mb || 0).toFixed(1)} MB</b></span><span>运行 <b>${fmtDur(svc.uptime_sec)}</b></span>`;
 
-  // Row 1 KPI 4: Min HF target
+  // Row 1 KPI 4: Min HF target (prefer executable volatile exposure)
   const natPx = sc.native_usd ?? sc.hype_usd ?? 0;
   document.getElementById('kpiHypePx').textContent = `${nativeSym} ${fmtUsd(natPx, nativeSym === 'ETH' ? 2 : 3)}`;
-  const top = wl[0];
+  const top = wl.find(x => x.category === 'volatile_exec') || wl[0];
   if (top) {
     const hfEl = document.getElementById('kpiMinHf');
     hfEl.textContent = top.health_factor.toFixed(4);
@@ -844,12 +884,12 @@ function renderAll(st) {
     document.getElementById('kpiMinDesc').innerHTML =
       `<span><b>${esc(top.protocol)}</b> ${shortAddr(top.borrower)}</span><span>距清算 <b class="${top.dist_to_liq_pct < 2 ? 'neg' : 'warn-c'}">-${Math.max(0, top.dist_to_liq_pct).toFixed(2)}%</b></span>`;
     document.getElementById('kpiMinProfit').innerHTML =
-      `<span>负债 <b>${fmtUsd(top.debt_usd, 0)}</b></span><span>预估净利 <b class="pos">${fmtUsd(top.est_net_profit_usd, 2)}</b></span>`;
+      `<span>负债 <b>${fmtUsd(top.debt_usd, 0)}</b></span><span>理论满额估值 <b class="pos">${fmtUsd(top.est_net_profit_usd, 2)}</b></span>`;
   } else {
     document.getElementById('kpiMinHf').textContent = '--';
     document.getElementById('kpiMinHf').className = 'big';
     document.getElementById('kpiMinDesc').innerHTML = `<span>${esc(ls.min_hf_desc || '暂无 HF < 1.15 目标')}</span>`;
-    document.getElementById('kpiMinProfit').innerHTML = '<span>负债 <b>$--</b></span><span>预估净利 <b>$--</b></span>';
+    document.getElementById('kpiMinProfit').innerHTML = '<span>负债 <b>$--</b></span><span>理论满额估值 <b>$--</b></span>';
   }
 
   // Row 2 Left: Contract & Risk Params
@@ -922,6 +962,42 @@ function renderAll(st) {
   }).join('') : '<div class="empty-state">暂无清算仿真或广播事件</div>';
 
   renderWatchlist();
+
+  // Row 4.5: External Liquidation Reconciliation
+  const rec = st.reconciliation || { total: 0, in_scope_denominator: 0, recent: [] };
+  const capStr = rec.capture_rate_pct != null ? `范围内捕获率 ${rec.capture_rate_pct}% (${rec.ours_executed || 0}/${rec.in_scope_denominator})` : '范围内有效机会 0 笔';
+  document.getElementById('reconMeta').textContent = `已审计 ${rec.total || 0} 笔外部清算 · ${capStr}`;
+  document.getElementById('reconChips').innerHTML = [
+    `<span class="chip"><b class="pos">我方成交</b> ${rec.ours_executed || 0}</span>`,
+    `<span class="chip"><b class="${(rec.missed_in_scope || 0) > 0 ? 'neg' : ''}">范围内漏单</b> ${rec.missed_in_scope || 0}</span>`,
+    `<span class="chip"><b class="warn-c">未入索引</b> ${rec.not_indexed_borrower || 0}</span>`,
+    `<span class="chip"><b>低于门槛/小额</b> ${rec.below_threshold || 0}</span>`,
+    `<span class="chip muted"><b>非白名单市场</b> ${rec.not_in_allowlist || 0}</span>`,
+  ].join('');
+  const clsMap = {
+    ours_executed: ['ok', '我方成交'],
+    missed_in_scope: ['ready', '范围内漏单'],
+    not_indexed_borrower: ['hot', '未入索引'],
+    below_min_debt: ['watch', '低于最小负债'],
+    below_min_profit: ['watch', '毛利<$2'],
+    not_in_allowlist: ['hypurrfi', '非白名单市场'],
+  };
+  const recRows = rec.recent || [];
+  document.getElementById('reconBody').innerHTML = recRows.length ? recRows.map(x => {
+    const [tCls, tLbl] = clsMap[x.classification] || ['hypurrfi', x.classification];
+    return `
+      <tr>
+        <td class="mono"><a class="link-ext" href="${explorer}/tx/${esc(x.tx_hash)}" target="_blank" rel="noopener">#${x.block} · ${shortAddr(x.tx_hash)} ↗</a></td>
+        <td><span class="tag ${protoTagCls(x.protocol)}">${esc(x.protocol)}</span> <span class="mono">${esc(x.pair)}</span></td>
+        <td class="mono"><a class="link-ext" href="${explorer}/address/${esc(x.borrower)}" target="_blank" rel="noopener">${shortAddr(x.borrower)}</a></td>
+        <td class="num">${fmtUsd(x.repaid_usd || 0, 2)}</td>
+        <td class="num muted">${fmtUsd(x.est_bonus_usd || 0, 2)}</td>
+        <td><span class="tag ${tCls}">${tLbl}</span></td>
+        <td class="mono muted">${x.in_borrower_index ? '已索引' : '未索引'} / ${x.in_hot_list ? '热表' : '-'}</td>
+      </tr>
+    `;
+  }).join('') : '<tr><td colspan="7" class="empty-state">本轮对账窗口内暂无外部清算事件（每 5 分钟通过免费节点自动扫描一次）</td></tr>';
+
   renderLogs();
 
   document.getElementById('footSync').textContent =

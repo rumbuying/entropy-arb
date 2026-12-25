@@ -39,6 +39,8 @@ pub struct EthLog {
     pub data: String,
     #[serde(rename = "blockNumber")]
     pub block_number: String,
+    #[serde(default, rename = "transactionHash")]
+    pub transaction_hash: String,
 }
 
 impl EvmRpcClient {
