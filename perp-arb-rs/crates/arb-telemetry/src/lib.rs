@@ -161,6 +161,18 @@ impl SideMarkoutEwma {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RiskHealthSnapshot {
+    pub global_unhedged_exposure_usd: f64,
+    pub max_global_exposure_usd: f64,
+    pub top_unhedged_symbols: Vec<(String, f64)>,
+    pub daily_pnl_usd: f64,
+    pub daily_loss_limit_usd: f64,
+    pub venue_circuits_open: Vec<String>,
+    pub paused_symbols: Vec<(String, i64)>,
+    pub updated_ts_us: i64,
+}
+
 pub struct Telemetry {
     writer_tx: mpsc::UnboundedSender<TelemetryMsg>,
     pub counters: Arc<MetricsCounters>,
@@ -174,6 +186,10 @@ pub struct Telemetry {
     side_markouts: RwLock<HashMap<(String, Side), SideMarkoutEwma>>,
     /// Snapshot of custom gauges for Prometheus/health output
     gauges: RwLock<HashMap<String, f64>>,
+    /// Detailed Level-4 halt reason + epoch-us timestamp (if halted)
+    halt_info: RwLock<Option<(String, i64)>>,
+    /// Latest live risk/exposure/breaker snapshot exposed on `/health`
+    risk_snapshot: RwLock<RiskHealthSnapshot>,
     tg_client: Option<(reqwest::Client, String, String)>,
 }
 
@@ -230,6 +246,8 @@ impl Telemetry {
             global_5s_markout: RwLock::new(VecDeque::with_capacity(32)),
             side_markouts: RwLock::new(HashMap::new()),
             gauges: RwLock::new(HashMap::new()),
+            halt_info: RwLock::new(None),
+            risk_snapshot: RwLock::new(RiskHealthSnapshot::default()),
             tg_client,
         });
 
@@ -449,6 +467,21 @@ impl Telemetry {
         self.gauges.write().insert(name.to_string(), val);
     }
 
+    /// Record a Level-4 halt reason + timestamp. Returns `true` on the first transition (`false -> true`).
+    pub fn record_halt(&self, reason: String) -> bool {
+        {
+            let mut h = self.halt_info.write();
+            if h.is_none() {
+                *h = Some((reason, now_us()));
+            }
+        }
+        !self.counters.halted.swap(true, Ordering::SeqCst)
+    }
+
+    pub fn update_risk_snapshot(&self, snap: RiskHealthSnapshot) {
+        *self.risk_snapshot.write() = snap;
+    }
+
     pub fn notify_telegram(&self, text: String) {
         self.notify_telegram_key("arb.general", text);
     }
@@ -498,8 +531,16 @@ impl Telemetry {
     pub fn render_health_json(&self) -> String {
         let (p50, p95, nlat) = self.latency_percentiles_ms();
         let c = &self.counters;
+        let (halt_reason, halt_ts_us) = match self.halt_info.read().as_ref() {
+            Some((r, ts)) => (Some(r.clone()), Some(*ts)),
+            None => (None, None),
+        };
+        let risk_snap = self.risk_snapshot.read().clone();
         serde_json::json!({
             "halted": c.halted.load(Ordering::Relaxed),
+            "halt_reason": halt_reason,
+            "halt_ts_us": halt_ts_us,
+            "risk_snapshot": risk_snap,
             "maker_places": c.maker_places.load(Ordering::Relaxed),
             "maker_modifies": c.maker_modifies.load(Ordering::Relaxed),
             "maker_fills": c.maker_fills.load(Ordering::Relaxed),
@@ -595,5 +636,36 @@ mod tests {
         let mut good = SideMarkoutEwma::default();
         good.update(8.0, 0, 600.0);
         assert_eq!(good.decayed_widen_bps(0, 0.6, 10.0, 600.0), 0.0);
+    }
+
+    #[tokio::test]
+    async fn test_record_halt_and_risk_snapshot_in_health_json() {
+        let (_tx, rx) = watch::channel(false);
+        let tmp_dir = std::env::temp_dir().join(format!("arb_tel_halt_test_{}", std::process::id()));
+        let tel = Telemetry::start(tmp_dir.to_str().unwrap(), "", false, rx);
+        tel.update_risk_snapshot(RiskHealthSnapshot {
+            global_unhedged_exposure_usd: 298.5,
+            max_global_exposure_usd: 700.0,
+            top_unhedged_symbols: vec![("CC".into(), 298.5)],
+            daily_pnl_usd: -4.2,
+            daily_loss_limit_usd: 35.0,
+            venue_circuits_open: vec!["hl-main".into()],
+            paused_symbols: vec![("ONDO".into(), 180)],
+            updated_ts_us: 123456,
+        });
+        // First transition false -> true returns true; second call returns false and preserves original reason
+        assert!(tel.record_halt("LEVEL-4 HALT: global unhedged exposure $756.52 > $700.00".into()));
+        assert!(!tel.record_halt("second reason ignored".into()));
+        let v: serde_json::Value = serde_json::from_str(&tel.render_health_json()).unwrap();
+        assert_eq!(v["halted"], true);
+        assert_eq!(
+            v["halt_reason"],
+            "LEVEL-4 HALT: global unhedged exposure $756.52 > $700.00"
+        );
+        assert!(v["halt_ts_us"].as_i64().unwrap_or(0) > 0);
+        assert_eq!(v["risk_snapshot"]["global_unhedged_exposure_usd"], 298.5);
+        assert_eq!(v["risk_snapshot"]["top_unhedged_symbols"][0][0], "CC");
+        assert_eq!(v["risk_snapshot"]["venue_circuits_open"][0], "hl-main");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

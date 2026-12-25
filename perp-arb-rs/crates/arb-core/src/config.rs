@@ -59,6 +59,17 @@ pub struct CarryStrategyConfig {
     /// Minimum seconds between passive BBO refreshes on a resting Carry Maker order (ultra-low write cadence)
     #[serde(default = "default_carry_maker_requote_secs")]
     pub maker_requote_interval_secs: u64,
+    /// Instant Toxic Pull (bps): cancel resting Carry Maker ALO immediately if Binance Futures jumps >= this
+    /// adversely against our resting side (exploits HL Cancel-First priority!). <= 0 disables.
+    #[serde(default = "default_carry_maker_leader_toxic_pull_bps")]
+    pub maker_leader_toxic_pull_bps: f64,
+    /// Favorable Fast Chase (bps): if Binance runs >= this in the favorable direction after >= 2s resting,
+    /// fast-requote instead of waiting the full 10s interval behind BBO. <= 0 disables.
+    #[serde(default = "default_carry_maker_leader_chase_bps")]
+    pub maker_leader_chase_bps: f64,
+    /// Post-toxic-pull settle wait (ms) so slow DEX BBO (hl-main/popdex) absorbs the Binance jump before re-quoting
+    #[serde(default = "default_carry_maker_toxic_settle_ms")]
+    pub maker_toxic_settle_ms: u64,
     /// When a routine Maker exit times out unfilled, fall back to Taker IOC so exits never stall
     #[serde(default = "default_true")]
     pub maker_fallback_to_taker_on_close: bool,
@@ -126,6 +137,60 @@ pub struct CarryStrategyConfig {
     /// Dynamic notional down-scaling floor (USD) when a tight margin pool cannot fit full target notional (0 = disabled)
     #[serde(default = "default_carry_min_scaled_notional_usd")]
     pub min_scaled_notional_usd: f64,
+    /// Two-sided extreme funding risk: bleeding paying-leg APR (%) above which progressive score discount & 12h payback cap start
+    #[serde(default = "default_carry_bleeding_leg_warn_apr")]
+    pub bleeding_leg_warn_apr_pct: f64,
+    /// Deep bleeding-leg APR (%) threshold (e.g. short leg < -50% or long leg > +50%) triggering spread/bleed ratio gate & size cap
+    #[serde(default = "default_carry_deep_bleeding_leg_apr")]
+    pub deep_bleeding_leg_apr_pct: f64,
+    /// Minimum required live_apr / bleeding_leg_apr ratio when bleeding_leg_apr >= deep_bleeding_leg_apr_pct (0 = disabled)
+    #[serde(default = "default_carry_bleeding_min_spread_ratio")]
+    pub bleeding_leg_min_spread_ratio: f64,
+    /// Hard ceiling on single paying-leg bleeding APR (%) — blocks entry into extreme two-sided traps like -142% vs -171% (0 = disabled)
+    #[serde(default = "default_carry_max_bleeding_leg_apr")]
+    pub max_bleeding_leg_apr_pct: f64,
+    /// Two-sided gross absolute funding sum (`|short_apr| + |long_apr|`) above which additional score haircut applies (0 = disabled)
+    #[serde(default = "default_carry_gross_funding_warn_apr")]
+    pub gross_funding_warn_apr_pct: f64,
+    /// Severe persistent funding-flip exit APR (%) that bypasses `hist24 < 0` after `severe_flip_min_streak` stale scans (0 = disabled)
+    #[serde(default = "default_carry_severe_flip_exit_apr")]
+    pub severe_flip_exit_apr_pct: f64,
+    /// Consecutive 5-min stale/inverted scans required before `funding_flip_severe` fires (default 12 = 60 min)
+    #[serde(default = "default_carry_severe_flip_min_streak")]
+    pub severe_flip_min_streak: u32,
+    /// Minimum hold hours before zombie 0%-APR escape (`apr_decay_zombie`) may trigger
+    #[serde(default = "default_carry_zombie_min_hours")]
+    pub zombie_exit_min_hours: f64,
+    /// Consecutive 5-min stale scans required for zombie escape (default 72 = 6 hours of dead APR)
+    #[serde(default = "default_carry_zombie_min_streak")]
+    pub zombie_exit_min_streak: u32,
+    /// Low-APR profit harvest (`low_apr_take_profit`): consecutive 5-min stale (<3% live APR) scans required (0 = disabled, default 6 = 30 min)
+    #[serde(default = "default_carry_low_apr_tp_min_streak")]
+    pub low_apr_tp_min_streak: u32,
+    /// Low-APR profit harvest Path 1: min hold hours when net RT basis alone is already >= `low_apr_tp_min_net_basis_bps`
+    #[serde(default = "default_carry_low_apr_tp_min_hold_hours")]
+    pub low_apr_tp_min_hold_hours: f64,
+    /// Low-APR profit harvest Path 1: min net basis after RT fees (bps) required to lock profit early on dead APR
+    #[serde(default = "default_carry_low_apr_tp_min_net_basis_bps")]
+    pub low_apr_tp_min_net_basis_bps: f64,
+    /// Low-APR profit harvest Path 2: min hold hours to harvest positive unrealized basis + accrued funding regardless of lagging 24h APR
+    #[serde(default = "default_carry_low_apr_tp_harvest_min_hours")]
+    pub low_apr_tp_harvest_min_hours: f64,
+    /// Low-APR profit harvest Path 2: min total realized net profit (net basis + accrued funding, bps) required to harvest on dead APR
+    #[serde(default = "default_carry_low_apr_tp_min_total_net_bps")]
+    pub low_apr_tp_min_total_net_bps: f64,
+    /// Dynamic adverse entry-basis allowance (bps) for durable high-APR (>= 45% hist, <= 10bp RT fee, non-bleeding) pairs
+    #[serde(default = "default_carry_high_apr_max_adverse_basis")]
+    pub high_apr_max_adverse_basis_bps: f64,
+    /// Dynamic adverse entry-basis allowance (bps) when hist >= 60% or involving an idle pool (>= 75% free margin) with hist >= 45%
+    #[serde(default = "default_carry_idle_pool_max_adverse_basis")]
+    pub idle_pool_max_adverse_basis_bps: f64,
+    /// Consecutive Maker open timeouts on the same pair before applying a cooldown (0 = disabled)
+    #[serde(default = "default_carry_maker_skip_cooldown_streak")]
+    pub maker_skip_cooldown_streak: u32,
+    /// Cooldown duration (seconds) after hitting `maker_skip_cooldown_streak` so other candidates get the 55s Maker slot
+    #[serde(default = "default_carry_maker_skip_cooldown_secs")]
+    pub maker_skip_cooldown_secs: u64,
     /// Curated liquid Carry universe (strictly disjoint from Mode B & ignored_symbols)
     #[serde(default)]
     pub candidates: Vec<CarryCandidateConfig>,
@@ -150,6 +215,9 @@ impl Default for CarryStrategyConfig {
             maker_exec_enabled: false,
             maker_wait_secs: default_carry_maker_wait_secs(),
             maker_requote_interval_secs: default_carry_maker_requote_secs(),
+            maker_leader_toxic_pull_bps: default_carry_maker_leader_toxic_pull_bps(),
+            maker_leader_chase_bps: default_carry_maker_leader_chase_bps(),
+            maker_toxic_settle_ms: default_carry_maker_toxic_settle_ms(),
             maker_fallback_to_taker_on_close: true,
             maker_open_taker_fallback_buffer_bps: default_carry_maker_open_fallback_buf(),
             min_entry_apr_pct: default_carry_min_entry_apr(),
@@ -172,6 +240,24 @@ impl Default for CarryStrategyConfig {
             basis_entry_min_hist_apr_pct: 0.0,
             capital_balance_bonus_apr: default_carry_capital_balance_bonus_apr(),
             min_scaled_notional_usd: default_carry_min_scaled_notional_usd(),
+            bleeding_leg_warn_apr_pct: default_carry_bleeding_leg_warn_apr(),
+            deep_bleeding_leg_apr_pct: default_carry_deep_bleeding_leg_apr(),
+            bleeding_leg_min_spread_ratio: default_carry_bleeding_min_spread_ratio(),
+            max_bleeding_leg_apr_pct: default_carry_max_bleeding_leg_apr(),
+            gross_funding_warn_apr_pct: default_carry_gross_funding_warn_apr(),
+            severe_flip_exit_apr_pct: default_carry_severe_flip_exit_apr(),
+            severe_flip_min_streak: default_carry_severe_flip_min_streak(),
+            zombie_exit_min_hours: default_carry_zombie_min_hours(),
+            zombie_exit_min_streak: default_carry_zombie_min_streak(),
+            low_apr_tp_min_streak: default_carry_low_apr_tp_min_streak(),
+            low_apr_tp_min_hold_hours: default_carry_low_apr_tp_min_hold_hours(),
+            low_apr_tp_min_net_basis_bps: default_carry_low_apr_tp_min_net_basis_bps(),
+            low_apr_tp_harvest_min_hours: default_carry_low_apr_tp_harvest_min_hours(),
+            low_apr_tp_min_total_net_bps: default_carry_low_apr_tp_min_total_net_bps(),
+            high_apr_max_adverse_basis_bps: default_carry_high_apr_max_adverse_basis(),
+            idle_pool_max_adverse_basis_bps: default_carry_idle_pool_max_adverse_basis(),
+            maker_skip_cooldown_streak: default_carry_maker_skip_cooldown_streak(),
+            maker_skip_cooldown_secs: default_carry_maker_skip_cooldown_secs(),
             candidates: Vec::new(),
         }
     }
@@ -195,6 +281,12 @@ pub struct CarryCandidateConfig {
     pub popdex_symbol: Option<String>,
     #[serde(default)]
     pub bulk_symbol: Option<String>,
+    #[serde(default)]
+    pub backpack_symbol: Option<String>,
+    #[serde(default)]
+    pub ondo_symbol: Option<String>,
+    #[serde(default)]
+    pub xyz_symbol: Option<String>,
 }
 
 fn default_asset_class_crypto() -> AssetClass {
@@ -390,6 +482,12 @@ pub struct SymbolConfig {
     pub popdex_symbol: Option<String>,
     #[serde(default)]
     pub bulk_symbol: Option<String>,
+    #[serde(default)]
+    pub backpack_symbol: Option<String>,
+    #[serde(default)]
+    pub ondo_symbol: Option<String>,
+    #[serde(default)]
+    pub xyz_symbol: Option<String>,
 }
 
 fn default_lighter_so() -> String { "vendor/lighter/lighter-signer-linux-amd64.so".into() }
@@ -444,6 +542,9 @@ fn default_carry_auto_max_equity() -> usize { 15 }
 fn default_carry_auto_min_vol() -> f64 { 100_000.0 }
 fn default_carry_maker_wait_secs() -> u64 { 25 }
 fn default_carry_maker_requote_secs() -> u64 { 8 }
+fn default_carry_maker_leader_toxic_pull_bps() -> f64 { 3.0 }
+fn default_carry_maker_leader_chase_bps() -> f64 { 5.0 }
+fn default_carry_maker_toxic_settle_ms() -> u64 { 800 }
 fn default_carry_maker_open_fallback_buf() -> f64 { 3.0 }
 fn default_carry_min_entry_apr() -> f64 { 20.0 }
 fn default_carry_min_hist_apr() -> f64 { 15.0 }
@@ -464,5 +565,23 @@ fn default_carry_basis_entry_min_net_bps() -> f64 { 12.0 }
 fn default_carry_basis_entry_min_live_apr() -> f64 { 5.0 }
 fn default_carry_capital_balance_bonus_apr() -> f64 { 8.0 }
 fn default_carry_min_scaled_notional_usd() -> f64 { 100.0 }
+fn default_carry_bleeding_leg_warn_apr() -> f64 { 40.0 }
+fn default_carry_deep_bleeding_leg_apr() -> f64 { 50.0 }
+fn default_carry_bleeding_min_spread_ratio() -> f64 { 0.60 }
+fn default_carry_max_bleeding_leg_apr() -> f64 { 120.0 }
+fn default_carry_gross_funding_warn_apr() -> f64 { 160.0 }
+fn default_carry_severe_flip_exit_apr() -> f64 { -30.0 }
+fn default_carry_severe_flip_min_streak() -> u32 { 12 }
+fn default_carry_zombie_min_hours() -> f64 { 24.0 }
+fn default_carry_zombie_min_streak() -> u32 { 72 }
+fn default_carry_low_apr_tp_min_streak() -> u32 { 6 }
+fn default_carry_low_apr_tp_min_hold_hours() -> f64 { 4.0 }
+fn default_carry_low_apr_tp_min_net_basis_bps() -> f64 { 4.0 }
+fn default_carry_low_apr_tp_harvest_min_hours() -> f64 { 12.0 }
+fn default_carry_low_apr_tp_min_total_net_bps() -> f64 { 8.0 }
+fn default_carry_high_apr_max_adverse_basis() -> f64 { 3.5 }
+fn default_carry_idle_pool_max_adverse_basis() -> f64 { 4.0 }
+fn default_carry_maker_skip_cooldown_streak() -> u32 { 3 }
+fn default_carry_maker_skip_cooldown_secs() -> u64 { 900 }
 fn default_log_dir() -> String { "logs".into() }
 fn default_metrics_bind() -> String { "127.0.0.1:9100".into() }

@@ -56,6 +56,7 @@ impl EntryBasisStore {
             "lighter-main" => Some(VenueId::LighterMain),
             "entropy-io" => Some(VenueId::EntropyIo),
             "hl-main" => Some(VenueId::HlMain),
+            "hl-xyz" => Some(VenueId::HlXyz),
             "binance-f" => Some(VenueId::BinanceF),
             _ => None,
         }
@@ -293,12 +294,15 @@ impl ArbEngine {
                     excluded.insert(sym.to_uppercase());
                 }
             }
+            let mode_b_syms: HashSet<String> =
+                sym_map.keys().map(|s| s.to_uppercase()).collect();
             Some(FundingCarryEngine::new(
                 cfg.carry.clone(),
                 cfg.general.book_stale_ms,
                 shadow_mode,
                 &cfg.telemetry.log_dir,
                 excluded,
+                mode_b_syms,
                 ignored_venue_sets,
                 Arc::clone(&books),
                 Arc::clone(&specs),
@@ -355,8 +359,11 @@ impl ArbEngine {
                 "lighter-rh" | "lighter_rh" => Some(VenueId::LighterRh),
                 "popdex" => Some(VenueId::PopDex),
                 "bulk" => Some(VenueId::Bulk),
+                "backpack" => Some(VenueId::Backpack),
+                "ondo" => Some(VenueId::Ondo),
                 "hl-main" => Some(VenueId::HlMain),
                 "entropy-io" => Some(VenueId::EntropyIo),
+                "hl-xyz" => Some(VenueId::HlXyz),
                 _ => None,
             };
             if let Some(v) = vid {
@@ -409,9 +416,46 @@ impl ArbEngine {
     fn next_cloid(&self, venue: VenueId) -> String {
         let id = self.cloid_seq.fetch_add(1, Ordering::Relaxed) + 1;
         match venue {
-            VenueId::EntropyIo | VenueId::HlMain => format!("0x{:032x}", id),
+            VenueId::EntropyIo | VenueId::HlMain | VenueId::HlXyz => format!("0x{:032x}", id),
             _ => format!("arb-{id}"),
         }
+    }
+
+    /// Pre-snapshot hedge mid prices under a single short `books.read()` scope so callers
+    /// (`housekeep_fast`, `check_global_breakers`, `step_markouts`) NEVER acquire `books.read()`
+    /// while holding `risk.lock()` or `telemetry` locks (prevents 3-way AB-BA deadlock with WS writers!).
+    fn snapshot_hedge_mids(&self, symbols: &[String]) -> HashMap<String, f64> {
+        let books = self.books.read();
+        let mut mids = HashMap::with_capacity(symbols.len().max(self.sym_map.len()));
+        for sym in symbols {
+            if let Some(sc) = self.sym_map.get(sym) {
+                if let Some(b) = books
+                    .get(&(sc.primary_hedge, sym.clone()))
+                    .and_then(|b| b.bbo())
+                {
+                    mids.insert(sym.clone(), b.mid);
+                    continue;
+                }
+            }
+            for v in [
+                VenueId::HlMain,
+                VenueId::LighterMain,
+                VenueId::LighterRh,
+                VenueId::Arcus,
+                VenueId::EntropyIo,
+                VenueId::HlXyz,
+                VenueId::PopDex,
+                VenueId::Bulk,
+                VenueId::Backpack,
+                VenueId::Ondo,
+            ] {
+                if let Some(b) = books.get(&(v, sym.clone())).and_then(|b| b.bbo()) {
+                    mids.insert(sym.clone(), b.mid);
+                    break;
+                }
+            }
+        }
+        mids
     }
 
     fn lookup_hedge_mid(&self, symbol: &str) -> Option<f64> {
@@ -430,8 +474,11 @@ impl ArbEngine {
             VenueId::LighterRh,
             VenueId::Arcus,
             VenueId::EntropyIo,
+            VenueId::HlXyz,
             VenueId::PopDex,
             VenueId::Bulk,
+            VenueId::Backpack,
+            VenueId::Ondo,
         ] {
             if let Some(b) = books.get(&(v, symbol.to_string())).and_then(|b| b.bbo()) {
                 return Some(b.mid);
@@ -499,6 +546,33 @@ impl ArbEngine {
             carry.spawn(shutdown.clone());
         }
 
+        // Independent OS-thread watchdog: if the Tokio main event loop ever stalls for >=180s,
+        // exit with code 1 so systemd (`Restart=on-failure`) auto-recovers in 10s instead of hanging!
+        let heartbeat_us = Arc::new(std::sync::atomic::AtomicI64::new(now_us()));
+        let watchdog_stop = Arc::new(AtomicBool::new(false));
+        {
+            let hb = Arc::clone(&heartbeat_us);
+            let stop = Arc::clone(&watchdog_stop);
+            let _ = std::thread::Builder::new()
+                .name("arb-watchdog".into())
+                .spawn(move || {
+                    while !stop.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_secs(15));
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let age_s = (now_us() - hb.load(Ordering::Acquire)).max(0) / 1_000_000;
+                        if age_s >= 180 {
+                            eprintln!(
+                                "[WATCHDOG] FATAL: ArbEngine event loop stalled for {}s (>= 180s) — exiting(1) for systemd auto-recovery!",
+                                age_s
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+                });
+        }
+
         // Background timers: reconcile (15s), markout/heartbeat/dust (250ms), status log (30s)
         let mut reconcile_iv =
             tokio::time::interval(Duration::from_secs(self.cfg.general.reconcile_sec.max(5)));
@@ -532,6 +606,7 @@ impl ArbEngine {
 
                 // 4. 250ms housekeeping: markouts, dust flush, stuck OMS expiry, quote aging
                 _ = fast_housekeep_iv.tick() => {
+                    heartbeat_us.store(now_us(), Ordering::Release);
                     self.housekeep_fast(&tracked).await;
                 }
 
@@ -553,10 +628,12 @@ impl ArbEngine {
 
                 // 6. Periodic concise status line
                 _ = status_iv.tick() => {
+                    heartbeat_us.store(now_us(), Ordering::Release);
                     self.log_status(&tracked);
                 }
             }
         }
+        watchdog_stop.store(true, Ordering::Release);
 
         // Graceful shutdown: lock out new quotes, cancel all resting orders, wait 600ms
         // for any in-flight spawned place/modify RPC to land, then cancel_all a second time!
@@ -606,6 +683,7 @@ impl ArbEngine {
                     .lock()
                     .insert((f.venue, f.symbol), f.hourly_rate);
             }
+            MarketEvent::Trade { .. } => {}
             MarketEvent::BookUpdated {
                 venue,
                 symbol,
@@ -751,35 +829,46 @@ impl ArbEngine {
     }
 
     fn update_basis_trackers(&self, sc: &SymbolConfig, ts_us: i64) {
-        let books = self.books.read();
-        let hedge_bbo = books
-            .get(&(sc.primary_hedge, sc.symbol.clone()))
-            .and_then(|b| b.bbo());
-        let Some(hb) = hedge_bbo else {
-            return;
+        let (hb_mid, maker_mids): (f64, Vec<(VenueId, f64)>) = {
+            let books = self.books.read();
+            let Some(hb) = books
+                .get(&(sc.primary_hedge, sc.symbol.clone()))
+                .and_then(|b| b.bbo())
+            else {
+                return;
+            };
+            let mm = sc
+                .maker_venues
+                .iter()
+                .filter_map(|&mv| {
+                    books
+                        .get(&(mv, sc.symbol.clone()))
+                        .and_then(|b| b.bbo())
+                        .map(|mb| (mv, mb.mid))
+                })
+                .collect();
+            (hb.mid, mm)
         };
 
-        for &mv in &sc.maker_venues {
-            if let Some(mb) = books.get(&(mv, sc.symbol.clone())).and_then(|b| b.bbo()) {
-                let obs_bps = (mb.mid / hb.mid - 1.0) * 1e4;
-                {
-                    let mut bmap = self.basis.lock();
-                    let tracker = bmap
-                        .entry((mv, sc.primary_hedge, sc.symbol.clone()))
-                        .or_insert_with(|| {
-                            DualEwmaBasis::new(
-                                self.cfg.maker.fast_basis_halflife_sec,
-                                self.cfg.maker.slow_basis_halflife_sec,
-                            )
-                        });
-                    tracker.update(obs_bps, ts_us);
-                }
-                if sc.primary_hedge.is_usdg() && !mv.is_usdg() {
-                    let mut ut = self.usdg_tracker.lock();
-                    ut.update_symbol(&sc.symbol, mb.mid, hb.mid);
-                    self.telemetry
-                        .set_gauge("arb_implied_usdc_over_usdg_bps", ut.implied_usdc_over_usdg_bps);
-                }
+        for (mv, mb_mid) in maker_mids {
+            let obs_bps = (mb_mid / hb_mid - 1.0) * 1e4;
+            {
+                let mut bmap = self.basis.lock();
+                let tracker = bmap
+                    .entry((mv, sc.primary_hedge, sc.symbol.clone()))
+                    .or_insert_with(|| {
+                        DualEwmaBasis::new(
+                            self.cfg.maker.fast_basis_halflife_sec,
+                            self.cfg.maker.slow_basis_halflife_sec,
+                        )
+                    });
+                tracker.update(obs_bps, ts_us);
+            }
+            if sc.primary_hedge.is_usdg() && !mv.is_usdg() {
+                let mut ut = self.usdg_tracker.lock();
+                ut.update_symbol(&sc.symbol, mb_mid, hb_mid);
+                self.telemetry
+                    .set_gauge("arb_implied_usdc_over_usdg_bps", ut.implied_usdc_over_usdg_bps);
             }
         }
     }
@@ -1229,15 +1318,14 @@ impl ArbEngine {
         }
         let hedge_venue = sc.primary_hedge;
         let stale_ms = self.cfg.general.book_stale_ms;
-        let (hedge_bbo, hedge_spec) = {
+        let hedge_bbo = {
             let books = self.books.read();
-            let hb = books
+            books
                 .get(&(hedge_venue, sc.symbol.clone()))
                 .filter(|b| b.is_fresh(stale_ms))
-                .and_then(|b| b.bbo());
-            let hs = self.specs.read().get(&(hedge_venue, sc.symbol.clone())).cloned();
-            (hb, hs)
+                .and_then(|b| b.bbo())
         };
+        let hedge_spec = self.specs.read().get(&(hedge_venue, sc.symbol.clone())).cloned();
         let (Some(hbbo), Some(hspec)) = (hedge_bbo, hedge_spec) else {
             // Hedge book is blind/crossed/stale -> immediately pull all resting maker quotes on this symbol!
             if !self.shadow_mode {
@@ -1322,15 +1410,14 @@ impl ArbEngine {
             if !self.shadow_mode && (!madp.supports_maker() || !madp.is_ready_to_trade()) {
                 continue;
             }
-            let (maker_bbo, maker_spec) = {
+            let maker_bbo = {
                 let books = self.books.read();
-                let mb = books
+                books
                     .get(&(mv, sc.symbol.clone()))
                     .filter(|b| b.is_fresh(stale_ms))
-                    .and_then(|b| b.bbo());
-                let ms = self.specs.read().get(&(mv, sc.symbol.clone())).cloned();
-                (mb, ms)
+                    .and_then(|b| b.bbo())
             };
+            let maker_spec = self.specs.read().get(&(mv, sc.symbol.clone())).cloned();
             let (Some(mbbo), Some(mspec)) = (maker_bbo, maker_spec) else {
                 // Maker book is blind/crossed/stale -> immediately pull resting quotes on this venue/symbol!
                 if !self.shadow_mode {
@@ -1952,9 +2039,12 @@ impl ArbEngine {
     }
 
     async fn housekeep_fast(self: &Arc<Self>, tracked: &[String]) {
+        // Pre-snapshot hedge mid prices BEFORE acquiring telemetry or risk locks (prevents AB-BA deadlock!)
+        let mids = self.snapshot_hedge_mids(tracked);
+
         // 1. Step 1s / 5s / 30s Markout tracker (updates per-side EWMA markouts on 1s markout!)
         self.telemetry.step_markouts(
-            |sym| self.lookup_hedge_mid(sym),
+            |sym| mids.get(sym).copied(),
             self.cfg.maker.markout_idle_halflife_sec,
         );
 
@@ -1964,13 +2054,16 @@ impl ArbEngine {
             warn!("[OMS] reclaimed {} stuck in-flight order slot(s)", expired);
         }
 
-        // 3. Check Level-4 global stop-loss / exposure breaker
-        let halt_msg = self
-            .risk
-            .lock()
-            .check_global_breakers(tracked, |s| self.lookup_hedge_mid(s));
+        // 3. Check Level-4 global stop-loss / exposure breaker (ZERO nested books.read() inside risk.lock()!)
+        let (halt_msg, risk_snap) = {
+            let mut rm = self.risk.lock();
+            let msg = rm.check_global_breakers(tracked, |s| mids.get(s).copied());
+            let snap = rm.build_health_snapshot(tracked, |s| mids.get(s).copied());
+            (msg, snap)
+        };
+        self.telemetry.update_risk_snapshot(risk_snap);
         if let Some(reason) = halt_msg {
-            if !self.telemetry.counters.halted.swap(true, Ordering::SeqCst) {
+            if self.telemetry.record_halt(reason.clone()) {
                 error!("{}", reason);
                 if !self.shadow_mode {
                     self.emergency_cancel_all_makers("level4_halt").await;
@@ -2078,10 +2171,13 @@ impl ArbEngine {
                     VenueId::Arcus,
                     VenueId::EntropyIo,
                     VenueId::HlMain,
+                    VenueId::HlXyz,
                     VenueId::LighterRh,
                     VenueId::LighterMain,
                     VenueId::PopDex,
                     VenueId::Bulk,
+                    VenueId::Backpack,
+                    VenueId::Ondo,
                 ] {
                     let q = rm.position(v, sym);
                     if q.abs() > 1e-9 {
@@ -2149,16 +2245,31 @@ impl ArbEngine {
                 let arc = rm.position(VenueId::Arcus, sym);
                 let ent = rm.position(VenueId::EntropyIo, sym);
                 let hlm = rm.position(VenueId::HlMain, sym);
+                let xyz = rm.position(VenueId::HlXyz, sym);
                 let lrh = rm.position(VenueId::LighterRh, sym);
                 let lmn = rm.position(VenueId::LighterMain, sym);
                 let pdx = rm.position(VenueId::PopDex, sym);
                 let blk = rm.position(VenueId::Bulk, sym);
-                if arc.abs() + ent.abs() + hlm.abs() + lrh.abs() + lmn.abs() + pdx.abs() + blk.abs()
+                let bpk = rm.position(VenueId::Backpack, sym);
+                let ond = rm.position(VenueId::Ondo, sym);
+                if arc.abs()
+                    + ent.abs()
+                    + hlm.abs()
+                    + xyz.abs()
+                    + lrh.abs()
+                    + lmn.abs()
+                    + pdx.abs()
+                    + blk.abs()
+                    + bpk.abs()
+                    + ond.abs()
                     > 1e-9
                 {
                     let mut p = String::new();
                     if hlm.abs() > 1e-9 {
                         p.push_str(&format!("H:{hlm:+.4} "));
+                    }
+                    if xyz.abs() > 1e-9 {
+                        p.push_str(&format!("X:{xyz:+.4} "));
                     }
                     if lmn.abs() > 1e-9 {
                         p.push_str(&format!("LM:{lmn:+.4} "));
@@ -2168,6 +2279,12 @@ impl ArbEngine {
                     }
                     if blk.abs() > 1e-9 {
                         p.push_str(&format!("B:{blk:+.4} "));
+                    }
+                    if bpk.abs() > 1e-9 {
+                        p.push_str(&format!("BP:{bpk:+.4} "));
+                    }
+                    if ond.abs() > 1e-9 {
+                        p.push_str(&format!("ON:{ond:+.4} "));
                     }
                     ps.push(format!("{sym}({p}A:{arc:+.4} E:{ent:+.4} L:{lrh:+.4} net:{net:+.4})"));
                 }
@@ -2253,5 +2370,83 @@ mod tests {
         assert!(reloaded.get_for_pos(VenueId::Arcus, "NVDA", -0.5).is_none());
 
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn test_disjoint_books_risk_specs_locking_never_deadlocks_under_ws_writers() {
+        use arb_core::{OrderBook, RiskConfig};
+        use parking_lot::RwLock;
+        use std::sync::atomic::AtomicUsize;
+
+        let books: SharedBooks = Arc::new(RwLock::new(HashMap::new()));
+        let specs: SharedSpecs = Arc::new(RwLock::new(HashMap::new()));
+        let risk_cfg: RiskConfig = toml::from_str("").unwrap();
+        let risk = Arc::new(Mutex::new(RiskManager::new(risk_cfg, Vec::new())));
+        let done = Arc::new(AtomicUsize::new(0));
+
+        // Seed one book + spec
+        {
+            let mut ob = OrderBook::default();
+            ob.apply_snapshot(vec![(100.0, 50.0)], vec![(100.1, 50.0)], 1);
+            books.write().insert((VenueId::LighterMain, "BTC".into()), ob);
+        }
+
+        let iters = 5_000usize;
+        let b1 = Arc::clone(&books);
+        let d1 = Arc::clone(&done);
+        // Thread 1: high-frequency WS book writer (triggers parking_lot write-preferring lock_shared_slow!)
+        let t_ws = std::thread::spawn(move || {
+            for i in 0..iters {
+                let mut g = b1.write();
+                if let Some(ob) = g.get_mut(&(VenueId::LighterMain, "BTC".into())) {
+                    ob.apply_snapshot(vec![(100.0, 50.0 + (i % 5) as f64)], vec![(100.1, 50.0)], i as u64);
+                }
+            }
+            d1.fetch_add(1, Ordering::Release);
+        });
+
+        // Thread 2: Carry score_specific_pair pattern (strictly disjoint specs -> books -> risk)
+        let b2 = Arc::clone(&books);
+        let s2 = Arc::clone(&specs);
+        let r2 = Arc::clone(&risk);
+        let d2 = Arc::clone(&done);
+        let t_carry = std::thread::spawn(move || {
+            for _ in 0..iters {
+                let _has_spec = { s2.read().contains_key(&(VenueId::LighterMain, "BTC".into())) };
+                let _mid = {
+                    b2.read()
+                        .get(&(VenueId::LighterMain, "BTC".into()))
+                        .and_then(|b| b.bbo())
+                        .map(|b| b.mid)
+                };
+                let _free = { r2.lock().effective_free_margin_ratio(VenueId::LighterMain) };
+            }
+            d2.fetch_add(1, Ordering::Release);
+        });
+
+        // Thread 3: Engine housekeep_fast pattern (snapshot mids first, THEN check_global_breakers under risk.lock())
+        let b3 = Arc::clone(&books);
+        let r3 = Arc::clone(&risk);
+        let d3 = Arc::clone(&done);
+        let t_eng = std::thread::spawn(move || {
+            let tracked = vec!["BTC".to_string()];
+            for _ in 0..iters {
+                let mids: HashMap<String, f64> = {
+                    let g = b3.read();
+                    let mut m = HashMap::new();
+                    if let Some(b) = g.get(&(VenueId::LighterMain, "BTC".into())).and_then(|b| b.bbo()) {
+                        m.insert("BTC".to_string(), b.mid);
+                    }
+                    m
+                };
+                let _ = r3.lock().check_global_breakers(&tracked, |s| mids.get(s).copied());
+            }
+            d3.fetch_add(1, Ordering::Release);
+        });
+
+        t_ws.join().expect("ws writer thread panicked");
+        t_carry.join().expect("carry thread panicked");
+        t_eng.join().expect("engine thread panicked");
+        assert_eq!(done.load(Ordering::Acquire), 3);
     }
 }

@@ -36,6 +36,31 @@ const TIF_IOC: i32 = 0;
 const DEFAULT_IOC_EXPIRY: i64 = 0;
 const AUTH_REFRESH_SEC: u64 = 50 * 60;
 const NONCE_ERROR_CODE: i64 = 21104;
+/// Maximum markets subscribed per Lighter WS connection (stays well under Lighter's 100-channel/conn cap).
+const LIGHTER_WS_SHARD_MAX_MARKETS: usize = 50;
+
+/// Normalize Lighter 1000x meme symbols (`1000PEPE` -> `KPEPE`, etc.) to the unified canonical symbol
+/// matching Hyperliquid / Arcus / PopDEX (all verified 1:1 mark-price scale).
+pub fn lighter_canonical_symbol(raw: &str) -> String {
+    match raw.trim().to_uppercase().as_str() {
+        "1000PEPE" => "KPEPE".to_string(),
+        "1000BONK" => "KBONK".to_string(),
+        "1000SHIB" => "KSHIB".to_string(),
+        "1000FLOKI" => "KFLOKI".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Reverse alias from canonical `K*` meme symbol to Lighter's native `1000*` symbol.
+pub fn lighter_native_alias(canon: &str) -> Option<&'static str> {
+    match canon.trim().to_uppercase().as_str() {
+        "KPEPE" => Some("1000PEPE"),
+        "KBONK" => Some("1000BONK"),
+        "KSHIB" => Some("1000SHIB"),
+        "KFLOKI" => Some("1000FLOKI"),
+        _ => None,
+    }
+}
 
 /// Sliding 60-second order budget enforcing Lighter's ~40/min ceiling with a dedicated hedge reserve.
 pub struct LighterRateLimiter {
@@ -113,6 +138,8 @@ pub struct LighterRhAdapter {
     /// Single-process atomic nonce initialized from `/api/v1/nextNonce`
     nonce: AtomicI64,
     nonce_init: AtomicBool,
+    /// Last successful `/api/v1/nextNonce` sync timestamp (epoch us) for 0ms hot-path warm checks
+    nonce_synced_us: AtomicI64,
     nonce_refresh_lock: tokio::sync::Mutex<()>,
     /// Serializes sign + submit so nonces arrive strictly in-order and failed local signs never burn a nonce!
     submit_lock: tokio::sync::Mutex<()>,
@@ -125,6 +152,9 @@ pub struct LighterRhAdapter {
     /// Pending order terminal settlements keyed by client_order_index
     pending_orders: Arc<Mutex<HashMap<i64, oneshot::Sender<TerminalOrderInfo>>>>,
     terminal_cache: Arc<Mutex<HashMap<i64, TerminalOrderInfo>>>,
+    /// Shared cross-shard WS subscribe pacer so public + private shards never burst past
+    /// Lighter's IP/account WS message limit (`30009 Too Many Websocket Messages!`).
+    ws_sub_pacer: Arc<tokio::sync::Mutex<Instant>>,
     pub rate_limiter: Arc<LighterRateLimiter>,
 }
 
@@ -180,6 +210,7 @@ impl LighterRhAdapter {
             private_ready: Arc::new(AtomicBool::new(false)),
             nonce: AtomicI64::new(0),
             nonce_init: AtomicBool::new(false),
+            nonce_synced_us: AtomicI64::new(0),
             nonce_refresh_lock: tokio::sync::Mutex::new(()),
             submit_lock: tokio::sync::Mutex::new(()),
             coi_seq: AtomicI64::new(now_ms().max(1)),
@@ -188,7 +219,37 @@ impl LighterRhAdapter {
             pending_sendtx: Arc::new(Mutex::new(HashMap::new())),
             pending_orders: Arc::new(Mutex::new(HashMap::new())),
             terminal_cache: Arc::new(Mutex::new(HashMap::new())),
+            ws_sub_pacer: Arc::new(tokio::sync::Mutex::new(
+                Instant::now() - Duration::from_secs(1),
+            )),
             rate_limiter: Arc::new(LighterRateLimiter::new(rpm_hard, rpm_hedge_reserve)),
+        }
+    }
+
+    /// Global per-adapter WS subscribe pacer: enforces >= 90ms between ANY two WS `subscribe`
+    /// frames across all public & private shards (<= ~11 msgs/s total), completely avoiding
+    /// Lighter's `30009 Too Many Websocket Messages!` rate limit while never blocking `read.next()`.
+    async fn pace_ws_subscribe(&self) {
+        const MIN_SUB_INTERVAL: Duration = Duration::from_millis(90);
+        let mut last = self.ws_sub_pacer.lock().await;
+        let now = Instant::now();
+        if *last > now {
+            tokio::time::sleep(*last - now).await;
+            *last = Instant::now() + MIN_SUB_INTERVAL;
+            return;
+        }
+        let elapsed = now.duration_since(*last);
+        if elapsed < MIN_SUB_INTERVAL {
+            tokio::time::sleep(MIN_SUB_INTERVAL - elapsed).await;
+        }
+        *last = Instant::now();
+    }
+
+    async fn backoff_ws_subscribe(&self, extra: Duration) {
+        let mut last = self.ws_sub_pacer.lock().await;
+        let target = Instant::now() + extra;
+        if *last < target {
+            *last = target;
         }
     }
 
@@ -238,11 +299,42 @@ impl LighterRhAdapter {
         Some((maker_bps, taker_bps))
     }
 
+    async fn fetch_market_imf_map(&self) -> HashMap<i64, f64> {
+        let resp = match self
+            .http
+            .get(format!("{}/api/v1/orderBookDetails", self.rest_url))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                warn!(
+                    "[{}] orderBookDetails HTTP {} — using conservative fallback leverage",
+                    self.venue,
+                    r.status()
+                );
+                return HashMap::new();
+            }
+            Err(e) => {
+                warn!(
+                    "[{}] orderBookDetails failed: {} — using conservative fallback leverage",
+                    self.venue, e
+                );
+                return HashMap::new();
+            }
+        };
+        let Ok(body) = resp.json::<Value>().await else {
+            return HashMap::new();
+        };
+        parse_lighter_imf_map(&body)
+    }
+
     pub async fn load_markets(&self, symbols: &[(String, Option<String>)]) -> Result<Vec<String>> {
         if symbols.is_empty() {
             return Ok(Vec::new());
         }
         let (acct_maker_bps, acct_taker_bps) = self.fetch_account_fee_bps().await.unwrap_or((0.0, 0.0));
+        let imf_by_mid = self.fetch_market_imf_map().await;
         let body: Value = self
             .http
             .get(format!("{}/api/v1/orderBooks", self.rest_url))
@@ -258,7 +350,14 @@ impl LighterRhAdapter {
 
         let mut loaded = Vec::new();
         for (sym, ov) in symbols {
-            let want = ov.as_deref().unwrap_or(sym.as_str()).to_uppercase();
+            let want = ov
+                .as_deref()
+                .map(|s| s.to_uppercase())
+                .unwrap_or_else(|| {
+                    lighter_native_alias(sym)
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| sym.to_uppercase())
+                });
             let found = obs.iter().find(|ob| {
                 ob.get("status").and_then(|s| s.as_str()) == Some("active")
                     && ob.get("market_type").and_then(|s| s.as_str()).unwrap_or("perp") == "perp"
@@ -300,6 +399,21 @@ impl LighterRhAdapter {
                     * 1e4)
                     .max(acct_maker_bps);
 
+                // Lighter orderBookDetails reports default_initial_margin_fraction in 1e-4 units
+                // (e.g. 5000 = 50% IMR / 2x on Lighter-RH, 3333 = 33.3% / 3x for CASHCAT on Lighter-Main).
+                let max_leverage = imf_by_mid
+                    .get(&mid)
+                    .copied()
+                    .filter(|&imf| imf > 0.0 && imf.is_finite())
+                    .map(|imf| (10_000.0 / imf).max(1.0))
+                    .unwrap_or_else(|| {
+                        if self.venue == VenueId::LighterRh {
+                            2.0
+                        } else {
+                            5.0
+                        }
+                    });
+
                 let spec = InstrumentSpec {
                     venue: self.venue,
                     symbol: sym.clone(),
@@ -313,8 +427,9 @@ impl LighterRhAdapter {
                     min_notional: min_quote,
                     maker_fee_bps: maker_fee,
                     taker_fee_bps: taker_fee,
-                    max_leverage: 10.0,
+                    max_leverage,
                     use_hl_sigfig: false,
+                    tick_tiers: Vec::new(),
                 };
                 self.specs
                     .write()
@@ -326,8 +441,8 @@ impl LighterRhAdapter {
                 self.id_to_sym.write().insert(mid, sym.clone());
                 self.sym_to_id.write().insert(sym.clone(), mid);
                 info!(
-                    "[{}] loaded {} -> {} market_id={} px_dec={} sz_dec={} min_base={} min_ntl=${} fee={}/{}bp",
-                    self.venue, sym, want, mid, px_dec, sz_dec, min_base, min_quote, maker_fee, taker_fee
+                    "[{}] loaded {} -> {} market_id={} px_dec={} sz_dec={} min_base={} min_ntl=${} fee={}/{}bp max_lev={:.1}x",
+                    self.venue, sym, want, mid, px_dec, sz_dec, min_base, min_quote, maker_fee, taker_fee, max_leverage
                 );
                 loaded.push(sym.clone());
             } else {
@@ -356,9 +471,14 @@ impl LighterRhAdapter {
             .get("nonce")
             .and_then(|v| v.as_i64())
             .ok_or_else(|| anyhow!("nextNonce response missing nonce: {}", body))?;
-        self.nonce.store(next, Ordering::SeqCst);
-        self.nonce_init.store(true, Ordering::SeqCst);
-        info!("[{}] nonce synced -> {}", self.venue, next);
+        let prev = self.nonce.swap(next, Ordering::SeqCst);
+        let was_init = self.nonce_init.swap(true, Ordering::SeqCst);
+        self.nonce_synced_us.store(now_us(), Ordering::Release);
+        if !was_init || prev != next {
+            info!("[{}] nonce synced -> {}", self.venue, next);
+        } else {
+            debug!("[{}] nonce warm ({})", self.venue, next);
+        }
         Ok(next)
     }
 
@@ -466,116 +586,296 @@ impl LighterRhAdapter {
     fn spawn_public_ws(
         self: &Arc<Self>,
         market_tx: mpsc::UnboundedSender<MarketEvent>,
-        mut shutdown: watch::Receiver<bool>,
+        shutdown: watch::Receiver<bool>,
     ) {
-        let this = Arc::clone(self);
-        tokio::spawn(async move {
-            let mut backoff_ms = 500u64;
-            while !*shutdown.borrow() {
-                match tokio_tungstenite::connect_async(&this.ws_url).await {
-                    Ok((ws_stream, _)) => {
-                        backoff_ms = 500;
-                        info!("[{}] public WS connected", this.venue);
-                        let (mut sink, mut read) = ws_stream.split();
-                        let mut nonces: HashMap<i64, (Option<i64>, bool)> = HashMap::new();
-
-                        {
-                            let mut books = this.books.write();
-                            for ((v, _), b) in books.iter_mut() {
-                                if *v == this.venue {
-                                    b.clear();
-                                }
-                            }
-                        }
-
-                        let mut ping_iv = tokio::time::interval(Duration::from_secs(15));
-                        ping_iv.tick().await;
-                        loop {
-                            tokio::select! {
-                                _ = shutdown.changed() => {
-                                    if *shutdown.borrow() { break; }
-                                }
-                                _ = ping_iv.tick() => {
-                                    if sink.send(Message::Ping(vec![])).await.is_err() {
-                                        break;
+        let mut all_ids: Vec<i64> = self.sym_to_id.read().values().copied().collect();
+        all_ids.sort_unstable();
+        all_ids.dedup();
+        let shards: Vec<Vec<i64>> = if all_ids.is_empty() {
+            vec![Vec::new()]
+        } else {
+            all_ids
+                .chunks(LIGHTER_WS_SHARD_MAX_MARKETS)
+                .map(|c| c.to_vec())
+                .collect()
+        };
+        let num_shards = shards.len();
+        for (shard_idx, shard_ids) in shards.into_iter().enumerate() {
+            let this = Arc::clone(self);
+            let market_tx = market_tx.clone();
+            let mut shutdown = shutdown.clone();
+            let is_primary = shard_idx == 0;
+            tokio::spawn(async move {
+                let mut backoff_ms = 500u64;
+                let shard_syms = |this: &Arc<Self>, ids: &[i64]| -> Vec<String> {
+                    let map = this.id_to_sym.read();
+                    ids.iter().filter_map(|id| map.get(id).cloned()).collect()
+                };
+                while !*shutdown.borrow() {
+                    match tokio_tungstenite::connect_async(&this.ws_url).await {
+                        Ok((ws_stream, _)) => {
+                            backoff_ms = 500;
+                            info!(
+                                "[{}] public WS shard {}/{} connected ({} markets)",
+                                this.venue,
+                                shard_idx + 1,
+                                num_shards,
+                                shard_ids.len()
+                            );
+                            let (mut ws_sink, mut read) = ws_stream.split();
+                            let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+                            let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                            let writer = tokio::spawn(async move {
+                                let mut ping_iv = tokio::time::interval(Duration::from_secs(15));
+                                ping_iv.tick().await;
+                                loop {
+                                    tokio::select! {
+                                        maybe_txt = out_rx.recv() => {
+                                            match maybe_txt {
+                                                Some(txt) => {
+                                                    if ws_sink.send(Message::Text(txt)).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                                None => break,
+                                            }
+                                        }
+                                        maybe_pong = pong_rx.recv() => {
+                                            if let Some(p) = maybe_pong {
+                                                if ws_sink.send(Message::Pong(p)).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        _ = ping_iv.tick() => {
+                                            if ws_sink.send(Message::Ping(vec![])).await.is_err() {
+                                                break;
+                                            }
+                                        }
                                     }
                                 }
-                                frame = read.next() => {
-                                    match frame {
-                                        Some(Ok(Message::Text(txt))) => {
-                                            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                                                let t = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
-                                                match t {
-                                                    "connected" => {
-                                                        let ids: Vec<i64> = this.sym_to_id.read().values().copied().collect();
-                                                        for mid in ids {
+                            });
+
+                            let mut nonces: HashMap<i64, (Option<i64>, bool)> = HashMap::new();
+                            let mut connected_at: Option<Instant> = None;
+                            let mut resub_attempts: HashMap<i64, u8> = HashMap::new();
+                            let mut sub_task: Option<tokio::task::JoinHandle<()>> = None;
+
+                            {
+                                let syms = shard_syms(&this, &shard_ids);
+                                let mut books = this.books.write();
+                                for sym in syms {
+                                    if let Some(b) = books.get_mut(&(this.venue, sym)) {
+                                        b.clear();
+                                    }
+                                }
+                            }
+
+                            let mut watchdog_iv = tokio::time::interval(Duration::from_secs(20));
+                            watchdog_iv.tick().await;
+                            loop {
+                                tokio::select! {
+                                    _ = shutdown.changed() => {
+                                        if *shutdown.borrow() { break; }
+                                    }
+                                    _ = watchdog_iv.tick() => {
+                                        // Wait >= 30s after connected so paced cross-shard subscriptions (~11.5s) finish first!
+                                        if connected_at.map(|t| t.elapsed() >= Duration::from_secs(30)).unwrap_or(false) {
+                                            let blind: Vec<(i64, String)> = {
+                                                let map = this.id_to_sym.read();
+                                                let books = this.books.read();
+                                                shard_ids
+                                                    .iter()
+                                                    .filter_map(|&mid| {
+                                                        let sym = map.get(&mid)?;
+                                                        let has_bbo = books
+                                                            .get(&(this.venue, sym.clone()))
+                                                            .and_then(|b| b.bbo())
+                                                            .is_some();
+                                                        if has_bbo { None } else { Some((mid, sym.clone())) }
+                                                    })
+                                                    .collect()
+                                            };
+                                            if !blind.is_empty() {
+                                                let half_blind = shard_ids.len() >= 4 && blind.len() * 2 >= shard_ids.len();
+                                                let all_retried = blind.iter().all(|(mid, _)| resub_attempts.get(mid).copied().unwrap_or(0) >= 1);
+                                                if half_blind && all_retried {
+                                                    warn!(
+                                                        "[{}] public WS shard {}/{} still {}/{} markets blind after resubscribe — forcing reconnect",
+                                                        this.venue, shard_idx + 1, num_shards, blind.len(), shard_ids.len()
+                                                    );
+                                                    break;
+                                                }
+                                                let to_resub: Vec<(i64, String)> = blind
+                                                    .into_iter()
+                                                    .filter(|(mid, _)| resub_attempts.get(mid).copied().unwrap_or(0) < 2)
+                                                    .collect();
+                                                if !to_resub.is_empty() {
+                                                    let sample: Vec<&str> = to_resub.iter().take(6).map(|(_, s)| s.as_str()).collect();
+                                                    warn!(
+                                                        "[{}] public WS shard {}/{} blind-book watchdog: {} markets missing BBO ({:?}) — resubscribing",
+                                                        this.venue, shard_idx + 1, num_shards, to_resub.len(), sample
+                                                    );
+                                                    let mut mids_resub = Vec::with_capacity(to_resub.len());
+                                                    for (mid, _) in to_resub {
+                                                        *resub_attempts.entry(mid).or_insert(0) += 1;
+                                                        mids_resub.push(mid);
+                                                    }
+                                                    let this_sub = Arc::clone(&this);
+                                                    let tx_sub = out_tx.clone();
+                                                    tokio::spawn(async move {
+                                                        for mid in mids_resub {
+                                                            this_sub.pace_ws_subscribe().await;
                                                             let sub = json!({
                                                                 "type": "subscribe",
                                                                 "channel": format!("order_book/{mid}")
                                                             });
-                                                            let _ = sink.send(Message::Text(sub.to_string())).await;
-                                                        }
-                                                        this.public_ready.store(true, Ordering::SeqCst);
-                                                        let _ = market_tx.send(MarketEvent::StreamUp(this.venue));
-                                                    }
-                                                    "ping" => {
-                                                        let _ = sink.send(Message::Text(r#"{"type":"pong"}"#.into())).await;
-                                                        let mut books = this.books.write();
-                                                        for ((vid, _), b) in books.iter_mut() {
-                                                            if *vid == this.venue {
-                                                                b.touch();
+                                                            if tx_sub.send(sub.to_string()).is_err() {
+                                                                break;
                                                             }
                                                         }
-                                                    }
-                                                    "subscribed/order_book" => {
-                                                        this.handle_book_msg(&v, true, &mut nonces, &market_tx);
-                                                    }
-                                                    "update/order_book" => {
-                                                        if let Some(resub_mid) = this.handle_book_msg(&v, false, &mut nonces, &market_tx) {
-                                                            warn!("[{}] diff gap on market_id={} — resubscribing", this.venue, resub_mid);
-                                                            let _ = sink.send(Message::Text(json!({"type":"unsubscribe","channel":format!("order_book/{resub_mid}")}).to_string())).await;
-                                                            let _ = sink.send(Message::Text(json!({"type":"subscribe","channel":format!("order_book/{resub_mid}")}).to_string())).await;
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                    frame = read.next() => {
+                                        match frame {
+                                            Some(Ok(Message::Text(txt))) => {
+                                                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                                                    if let Some(err_obj) = v.get("error") {
+                                                        warn!(
+                                                            "[{}] public WS shard {}/{} server error: {}",
+                                                            this.venue, shard_idx + 1, num_shards, err_obj
+                                                        );
+                                                        if err_obj.get("code").and_then(|c| c.as_i64()) == Some(30009) {
+                                                            this.backoff_ws_subscribe(Duration::from_secs(3)).await;
                                                         }
+                                                        continue;
                                                     }
-                                                    _ => {}
+                                                    let t = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                                                    match t {
+                                                        "connected" => {
+                                                            connected_at = Some(Instant::now());
+                                                            resub_attempts.clear();
+                                                            if let Some(h) = sub_task.take() {
+                                                                h.abort();
+                                                            }
+                                                            let this_sub = Arc::clone(&this);
+                                                            let tx_sub = out_tx.clone();
+                                                            let ids_sub = shard_ids.clone();
+                                                            sub_task = Some(tokio::spawn(async move {
+                                                                for mid in ids_sub {
+                                                                    this_sub.pace_ws_subscribe().await;
+                                                                    let sub = json!({
+                                                                        "type": "subscribe",
+                                                                        "channel": format!("order_book/{mid}")
+                                                                    });
+                                                                    if tx_sub.send(sub.to_string()).is_err() {
+                                                                        break;
+                                                                    }
+                                                                }
+                                                            }));
+                                                            if is_primary {
+                                                                this.public_ready.store(true, Ordering::SeqCst);
+                                                                let _ = market_tx.send(MarketEvent::StreamUp(this.venue));
+                                                            }
+                                                        }
+                                                        "ping" => {
+                                                            let _ = out_tx.send(r#"{"type":"pong"}"#.into());
+                                                            let syms = shard_syms(&this, &shard_ids);
+                                                            let mut books = this.books.write();
+                                                            for sym in syms {
+                                                                if let Some(b) = books.get_mut(&(this.venue, sym)) {
+                                                                    b.touch();
+                                                                }
+                                                            }
+                                                        }
+                                                        "subscribed/order_book" => {
+                                                            this.handle_book_msg(&v, true, &mut nonces, &market_tx);
+                                                        }
+                                                        "update/order_book" => {
+                                                            if let Some(resub_mid) = this.handle_book_msg(&v, false, &mut nonces, &market_tx) {
+                                                                warn!("[{}] diff gap on market_id={} — resubscribing", this.venue, resub_mid);
+                                                                let this_sub = Arc::clone(&this);
+                                                                let tx_sub = out_tx.clone();
+                                                                tokio::spawn(async move {
+                                                                    this_sub.pace_ws_subscribe().await;
+                                                                    let _ = tx_sub.send(json!({"type":"unsubscribe","channel":format!("order_book/{resub_mid}")}).to_string());
+                                                                    this_sub.pace_ws_subscribe().await;
+                                                                    let _ = tx_sub.send(json!({"type":"subscribe","channel":format!("order_book/{resub_mid}")}).to_string());
+                                                                });
+                                                            }
+                                                        }
+                                                        _ => {}
+                                                    }
                                                 }
                                             }
-                                        }
-                                        Some(Ok(Message::Ping(p))) => {
-                                            let _ = sink.send(Message::Pong(p)).await;
-                                        }
-                                        Some(Ok(Message::Pong(_))) => {
-                                            let mut books = this.books.write();
-                                            for ((vid, _), b) in books.iter_mut() {
-                                                if *vid == this.venue {
-                                                    b.touch();
+                                            Some(Ok(Message::Ping(p))) => {
+                                                let _ = pong_tx.send(p);
+                                            }
+                                            Some(Ok(Message::Pong(_))) => {
+                                                let syms = shard_syms(&this, &shard_ids);
+                                                let mut books = this.books.write();
+                                                for sym in syms {
+                                                    if let Some(b) = books.get_mut(&(this.venue, sym)) {
+                                                        b.touch();
+                                                    }
                                                 }
                                             }
+                                            Some(Ok(Message::Close(_))) | None => break,
+                                            Some(Err(e)) => {
+                                                warn!(
+                                                    "[{}] public WS shard {}/{} error: {}",
+                                                    this.venue,
+                                                    shard_idx + 1,
+                                                    num_shards,
+                                                    e
+                                                );
+                                                break;
+                                            }
+                                            _ => {}
                                         }
-                                        Some(Ok(Message::Close(_))) | None => break,
-                                        Some(Err(e)) => {
-                                            warn!("[{}] public WS error: {}", this.venue, e);
-                                            break;
-                                        }
-                                        _ => {}
                                     }
                                 }
                             }
+                            if let Some(h) = sub_task.take() {
+                                h.abort();
+                            }
+                            writer.abort();
+                            {
+                                let syms = shard_syms(&this, &shard_ids);
+                                let mut books = this.books.write();
+                                for sym in syms {
+                                    if let Some(b) = books.get_mut(&(this.venue, sym)) {
+                                        b.clear();
+                                    }
+                                }
+                            }
+                            if is_primary {
+                                this.public_ready.store(false, Ordering::SeqCst);
+                                let _ = market_tx.send(MarketEvent::StreamDown(this.venue));
+                            }
                         }
-                        this.public_ready.store(false, Ordering::SeqCst);
-                        let _ = market_tx.send(MarketEvent::StreamDown(this.venue));
+                        Err(e) => {
+                            warn!(
+                                "[{}] public WS shard {}/{} connect err: {} — retry in {}ms",
+                                this.venue,
+                                shard_idx + 1,
+                                num_shards,
+                                e,
+                                backoff_ms
+                            );
+                        }
                     }
-                    Err(e) => {
-                        warn!("[{}] public WS connect err: {} — retry in {}ms", this.venue, e, backoff_ms);
+                    if *shutdown.borrow() {
+                        break;
                     }
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    backoff_ms = (backoff_ms * 2).min(15_000);
                 }
-                if *shutdown.borrow() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                backoff_ms = (backoff_ms * 2).min(15_000);
-            }
-        });
+            });
+        }
     }
 
     /// Returns `Some(market_id)` if a nonce gap was detected and resubscribe is required.
@@ -686,9 +986,13 @@ impl LighterRhAdapter {
     fn spawn_private_ws(
         self: &Arc<Self>,
         private_tx: mpsc::UnboundedSender<PrivateEvent>,
-        mut shutdown: watch::Receiver<bool>,
+        shutdown: watch::Receiver<bool>,
     ) {
+        // Use Lighter's unified `account_all_orders/{account_index}` channel (1 single channel on 1 WS
+        // instead of 126 per-market `account_orders` channels across 3 sockets!). This cuts boot WS
+        // subscribes from 252 -> 127 on lighter-main, staying cleanly under Lighter's 200 msgs/min cap!
         let this = Arc::clone(self);
+        let mut shutdown = shutdown;
         tokio::spawn(async move {
             let mut backoff_ms = 500u64;
             while !*shutdown.borrow() {
@@ -710,7 +1014,10 @@ impl LighterRhAdapter {
                         let connected_at = Instant::now();
                         let mut last_rx = Instant::now();
                         let mut planned_refresh = false;
-                        info!("[{}] private WS connected", this.venue);
+                        info!(
+                            "[{}] private WS connected (account_all_orders/{})",
+                            this.venue, signer.account_index
+                        );
                         let (mut ws_sink, mut ws_read) = ws_stream.split();
                         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
                         let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -757,7 +1064,10 @@ impl LighterRhAdapter {
                                 }
                                 _ = refresh_iv.tick() => {
                                     if last_rx.elapsed() > Duration::from_secs(45) {
-                                        warn!("[{}] private WS ping timeout (>45s silent) — reconnecting", this.venue);
+                                        warn!(
+                                            "[{}] private WS ping timeout (>45s silent) — reconnecting",
+                                            this.venue
+                                        );
                                         break;
                                     }
                                     if connected_at.elapsed() >= Duration::from_secs(AUTH_REFRESH_SEC)
@@ -773,25 +1083,36 @@ impl LighterRhAdapter {
                                         Some(Ok(Message::Text(txt))) => {
                                             last_rx = Instant::now();
                                             if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                                                if let Some(err_obj) = v.get("error") {
+                                                    // Still route jsonapi/sendtx error replies by id first!
+                                                    if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
+                                                        if let Some(tx) = this.pending_sendtx.lock().remove(id) {
+                                                            let _ = tx.send(v);
+                                                            continue;
+                                                        }
+                                                    }
+                                                    warn!("[{}] private WS server error: {}", this.venue, err_obj);
+                                                    continue;
+                                                }
                                                 let t = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
                                                 match t {
                                                     "connected" => {
-                                                        let ids: Vec<i64> = this.sym_to_id.read().values().copied().collect();
-                                                        for mid in ids {
-                                                            let sub = json!({
-                                                                "type": "subscribe",
-                                                                "channel": format!("account_orders/{mid}/{}", signer.account_index),
-                                                                "auth": auth_token
-                                                            });
-                                                            let _ = out_tx.send(sub.to_string());
-                                                        }
+                                                        let sub = json!({
+                                                            "type": "subscribe",
+                                                            "channel": format!("account_all_orders/{}", signer.account_index),
+                                                            "auth": auth_token
+                                                        });
+                                                        let _ = out_tx.send(sub.to_string());
                                                     }
                                                     "ping" => {
                                                         let _ = out_tx.send(r#"{"type":"pong"}"#.into());
                                                     }
-                                                    "subscribed/account_orders" | "update/account_orders" => {
+                                                    "subscribed/account_all_orders"
+                                                    | "update/account_all_orders"
+                                                    | "subscribed/account_orders"
+                                                    | "update/account_orders" => {
                                                         if !this.private_ready.swap(true, Ordering::SeqCst) {
-                                                            info!("[{}] account_orders stream ready", this.venue);
+                                                            info!("[{}] account_all_orders stream ready", this.venue);
                                                             let _ = private_tx.send(PrivateEvent::StreamReady(this.venue));
                                                         }
                                                         this.handle_account_orders(&v, &private_tx);
@@ -831,13 +1152,15 @@ impl LighterRhAdapter {
                         if planned_refresh && !*shutdown.borrow() {
                             // Planned 50-minute auth-token rotation with zero pending orders (~30ms reconnect):
                             // do NOT emit StreamDown or fire Level-3 emergency cancel across unrelated venues!
-                            // If reconnect fails on the next iteration, the Err branch emits StreamDown.
                             continue;
                         }
                         let _ = private_tx.send(PrivateEvent::StreamDown(this.venue));
                     }
                     Err(e) => {
-                        warn!("[{}] private WS connect err: {} — retry in {}ms", this.venue, e, backoff_ms);
+                        warn!(
+                            "[{}] private WS connect err: {} — retry in {}ms",
+                            this.venue, e, backoff_ms
+                        );
                         let _ = private_tx.send(PrivateEvent::StreamDown(this.venue));
                     }
                 }
@@ -898,8 +1221,12 @@ impl LighterRhAdapter {
                 if let Some(tx) = self.pending_orders.lock().remove(&coi) {
                     let _ = tx.send(info.clone());
                 }
-                // Emit OrderUpdateEvent for telemetry/OMS awareness
-                let mid = o.get("market_index").and_then(|v| v.as_i64()).unwrap_or(-1);
+                // Emit OrderUpdateEvent for telemetry/OMS awareness (supports both market_index and market_id)
+                let mid = o
+                    .get("market_index")
+                    .or_else(|| o.get("market_id"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(-1);
                 if let Some(sym) = self.id_to_sym.read().get(&mid).cloned() {
                     let is_ask = o.get("is_ask").and_then(|v| v.as_bool()).unwrap_or(false);
                     let _ = private_tx.send(PrivateEvent::OrderUpdate(OrderUpdateEvent {
@@ -1317,15 +1644,34 @@ impl ExchangeAdapter for LighterRhAdapter {
     }
 
     async fn sync_nonce_before_hedge(&self) {
-        if self.signer.is_some() {
-            if let Err(e) = self.refresh_nonce().await {
-                debug!("[{}] pre-hedge nonce sync warning: {}", self.venue, e);
+        if self.signer.is_none() {
+            return;
+        }
+        // Zero-latency hot path: skip the 140ms blocking REST `/api/v1/nextNonce` when local nonce
+        // was already initialized & refreshed within the last 60s (kept warm every 35s during
+        // background reconcile + pre-warmed before Maker placement; `send_taker_ioc` retains
+        // automatic 1-shot 21104 invalid-nonce refresh+retry if a co-located process bumped it!).
+        const NONCE_WARM_TTL_US: i64 = 60_000_000;
+        if self.nonce_init.load(Ordering::Acquire) {
+            let age_us = now_us() - self.nonce_synced_us.load(Ordering::Acquire);
+            if (0..=NONCE_WARM_TTL_US).contains(&age_us) {
+                return;
             }
+        }
+        if let Err(e) = self.refresh_nonce().await {
+            debug!("[{}] pre-hedge nonce sync warning: {}", self.venue, e);
         }
     }
 
     async fn fetch_account_snapshot(&self) -> Result<AccountSnapshot> {
         let signer = self.signer.as_ref().ok_or_else(|| anyhow!("no signer"))?;
+        // Opportunistically pre-warm Lighter nonce off the hot path every 35s when idle
+        // (never blocks or contends with an active order submission via `try_lock`).
+        if now_us() - self.nonce_synced_us.load(Ordering::Acquire) >= 35_000_000 {
+            if let Ok(_idle_guard) = self.submit_lock.try_lock() {
+                let _ = self.refresh_nonce().await;
+            }
+        }
         let body: Value = self
             .http
             .get(format!("{}/api/v1/account", self.rest_url))
@@ -1408,6 +1754,36 @@ fn parse_account_fee_bps(body: &Value) -> Option<(f64, f64, String)> {
         .unwrap_or("unknown")
         .to_string();
     Some((maker_bps, taker_bps, tier))
+}
+
+/// Parses Lighter `/api/v1/orderBookDetails` into `market_id -> initial_margin_fraction` (1e-4 units,
+/// e.g. `5000` = 50% IMR / 2x on Lighter-RH, `3333` = 33.3% / 3x for CASHCAT on Lighter-Main).
+pub(crate) fn parse_lighter_imf_map(body: &Value) -> HashMap<i64, f64> {
+    let mut out = HashMap::new();
+    let Some(arr) = body.get("order_book_details").and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for row in arr {
+        let Some(mid) = row.get("market_id").and_then(|v| v.as_i64()) else {
+            continue;
+        };
+        let parse_num = |key: &str| -> Option<f64> {
+            row.get(key).and_then(|v| {
+                v.as_f64()
+                    .or_else(|| v.as_i64().map(|n| n as f64))
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+            })
+        };
+        let imf = parse_num("default_initial_margin_fraction")
+            .filter(|&x| x > 0.0 && x.is_finite())
+            .or_else(|| {
+                parse_num("min_initial_margin_fraction").filter(|&x| x > 0.0 && x.is_finite())
+            });
+        if let Some(v) = imf {
+            out.insert(mid, v);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1497,5 +1873,20 @@ mod tests {
         assert_eq!(tier0, "standard");
         assert_eq!(m0, 0.0);
         assert_eq!(t0, 0.0);
+    }
+
+    #[test]
+    fn test_lighter_imf_map_parsing() {
+        let body = json!({
+            "order_book_details": [
+                {"market_id": 36, "symbol": "CASHCAT", "default_initial_margin_fraction": 5000, "min_initial_margin_fraction": 3333},
+                {"market_id": 221, "symbol": "CASHCAT", "default_initial_margin_fraction": 3333, "min_initial_margin_fraction": 3333},
+                {"market_id": 27, "symbol": "AAVE", "default_initial_margin_fraction": "1000", "min_initial_margin_fraction": 1000}
+            ]
+        });
+        let map = parse_lighter_imf_map(&body);
+        assert_eq!(map.get(&36).copied(), Some(5000.0));
+        assert_eq!(map.get(&221).copied(), Some(3333.0));
+        assert_eq!(map.get(&27).copied(), Some(1000.0));
     }
 }

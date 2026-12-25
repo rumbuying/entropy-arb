@@ -1,0 +1,164 @@
+# ==============================================================================
+# Hyperliquid Pure-Maker MM Engine v2 (`hl-mm`)
+# Empirically calibrated against live fills of:
+#   - 0x215df04b: 100% pure-Maker (0% Taker) on top-turnover io:* (io:NVDA / io:ANTH)
+#   - 0x7ec66f20: Outer-layer Spike-Catching Mean-Reversion Maker (+9.5bp P50, 2.9s hold)
+#                 on HL Main alts (ZEC/STRK/MON) + Trade.xyz 0.30bp thin books
+# ==============================================================================
+
+[general]
+shadow_capital_usd = 3500.0
+state_path = "logs/mm/state.json"
+fills_path = "logs/mm/fills.jsonl"
+equity_path = "logs/mm/equity.jsonl"
+status_log_interval_sec = 30
+state_flush_interval_ms = 2000
+equity_flush_interval_sec = 60
+
+[risk]
+# Hard daily drawdown breaker (matches 0x215df04b's ~$46 max 7d DD profile)
+max_daily_loss_usd = 45.0
+# Total gross inventory across all symbols
+max_total_gross_notional_usd = 3500.0
+# Stop quoting if either Maker or Leader book is older than this
+max_book_stale_ms = 6000
+# Extreme tail-risk stop-loss only (75bp) — NEVER premature whipsaw stops!
+hard_stop_loss_bps = 75.0
+# Freeze symbol new entries for 10 min after any hard-stop flatten (prevents re-entering pumps!)
+hard_stop_cooldown_sec = 600
+# 0.0 = DISABLED! Matches 0x215df04b's 0.0% Taker ratio (never force-cross at 180s!)
+max_hold_sec = 0.0
+allow_emergency_ioc = true
+
+[quota]
+# HL cumulative quota governor: target < 0.35 req/$1 vol (well below HL's 1.0 cap)
+poll_interval_sec = 15
+soft_usage_pct = 0.80
+hard_reserve_requests = 300
+throttle_multiplier = 3.0
+
+[shadow]
+# Simulated Tokyo order placement latency (prevents lookahead bias)
+order_latency_ms = 18
+# Conservative back-of-queue assumption when joining existing BBO
+join_queue_fraction = 1.0
+# FALSE in v2: strictly match against REAL live exchange trade prints only (no phantom book_cross fills!)
+allow_strict_book_cross = false
+
+# ------------------------------------------------------------------------------
+# Track 1: io-maker (0x215df04b replica — 0.30bp Growth Mode pure Maker on top io:*)
+# Anchored to Trade.xyz (`xyz:*`, ratio-normalized so io:ANTH <-> xyz:ANT works cleanly!)
+# ------------------------------------------------------------------------------
+[track_io]
+enabled = true
+spike_catcher = false
+clip_notional_usd = 150.0
+max_sym_notional_usd = 240.0
+min_entry_spread_bps = 0.65
+min_half_spread_bps = 0.70
+edge_bps = 0.40
+vol_mult = 0.70
+step_inside_spread_bps = 3.2
+inv_skew_bps = 3.0
+exit_tighten_start_sec = 20.0
+exit_tighten_full_sec = 120.0
+# Tightened from 1.6bp -> 0.90bp so even 1bp xyz moves pull vulnerable io quote BEFORE snipers!
+toxic_pull_bps = 0.90
+toxic_cooldown_ms = 2200
+# Block same-side re-entry for 2.5s after a fill (prevents single-sweep close+flip!)
+post_fill_cooldown_ms = 2500
+# Halt new entries if io and xyz decouple by >25bp (prevents shorting decoupled pre-IPO pumps!)
+max_dislocation_bps = 25.0
+min_requote_ms = 650
+requote_deadband_bps = 0.85
+basis_fast_halflife_sec = 25.0
+basis_slow_halflife_sec = 240.0
+# Focused ONLY on io:* symbols where xyz:* is strictly the 5x-35x DEEPER true Leader
+# (removed ANDURIL where io $12.6M >> xyz $0.9M was inverted!)
+symbols = [
+    "NVDA",
+    "ANTH",
+    "SNDK",
+    "SOXL",
+    "DRAM",
+]
+# Ratio-normalized Leader symbol mapping (`io:ANTH` ~$2786 <-> `xyz:ANT` ~$158, both Anthropic!)
+[track_io.leader_overrides]
+ANTH = "ANT"
+
+# ------------------------------------------------------------------------------
+# Track 2: alt-spike (0x7ec66f20 HL Main Spike-Catching Mean-Reversion Maker, 1.50bp)
+# Rests 9.5~16bp OUTSIDE Binance Futures fair value to catch thin-book retail sweeps,
+# then passively unwinds right at Binance Fair Value in 2~15s (+6~20bp net, <0.25 req/$v)!
+# ------------------------------------------------------------------------------
+[track_alt]
+enabled = true
+spike_catcher = true
+clip_notional_usd = 150.0
+max_sym_notional_usd = 450.0
+min_entry_spread_bps = 0.0
+min_half_spread_bps = 2.0
+spike_entry_offset_bps = 7.0
+exit_target_edge_bps = 0.40
+edge_bps = 0.50
+vol_mult = 1.10
+step_inside_spread_bps = 2.5
+inv_skew_bps = 4.0
+exit_tighten_start_sec = 10.0
+exit_tighten_full_sec = 60.0
+toxic_pull_bps = 6.5
+toxic_cooldown_ms = 2500
+post_fill_cooldown_ms = 4000
+# v2.2 ultra-low quota burn for outer spike-catcher layer (target req/$v < 0.50!)
+min_requote_ms = 3000
+requote_deadband_bps = 5.0
+basis_fast_halflife_sec = 25.0
+basis_slow_halflife_sec = 240.0
+# Curated proven high-Markout winners ONLY (dropped quota-burning STRK/ZEC/ONDO/LIT/FARTCOIN)
+symbols = [
+    "SUPER",
+    "MON",
+    "RESOLV",
+    "MORPHO",
+    "VIRTUAL",
+    "WIF",
+]
+
+# ------------------------------------------------------------------------------
+# Track 3: xyz-spike — DISABLED in v2.2 (unanchored self-EMA had negative Markout
+# during directional selloffs; live capital should stick to external-leader tracks!)
+# ------------------------------------------------------------------------------
+[track_xyz]
+enabled = false
+spike_catcher = true
+clip_notional_usd = 150.0
+max_sym_notional_usd = 450.0
+min_entry_spread_bps = 0.0
+min_half_spread_bps = 0.80
+spike_entry_offset_bps = 7.5
+exit_target_edge_bps = 0.40
+edge_bps = 0.40
+vol_mult = 1.00
+step_inside_spread_bps = 2.2
+inv_skew_bps = 3.0
+exit_tighten_start_sec = 12.0
+exit_tighten_full_sec = 75.0
+toxic_pull_bps = 3.5
+toxic_cooldown_ms = 2000
+post_fill_cooldown_ms = 4000
+min_requote_ms = 1200
+requote_deadband_bps = 2.5
+basis_fast_halflife_sec = 15.0
+basis_slow_halflife_sec = 90.0
+symbols = [
+    "ANT",
+    "NVDA",
+    "SNDK",
+    "USAR",
+    "MINIMAX",
+    "ZHIPU",
+    "MU",
+    "CRCL",
+    "SOXL",
+    "TSLA",
+]

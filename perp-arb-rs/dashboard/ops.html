@@ -1,0 +1,886 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>entropy · 运维与熔断管理中心</title>
+<script>
+(function () {
+  try {
+    var t = localStorage.getItem("entropy-theme")
+      || localStorage.getItem("arb-rs-theme")
+      || localStorage.getItem("grid-rs-theme")
+      || localStorage.getItem("vol-rs-theme");
+    if (t === "dark") document.documentElement.classList.add("dark");
+  } catch (e) {}
+})();
+</script>
+<style>
+  :root {
+    --bg: #f6f8fb;
+    --header-bg: rgba(255, 255, 255, 0.86);
+    --panel: #ffffff;
+    --panel-soft: #f8fafd;
+    --panel-hover: #f2f6fc;
+    --border: #e7ecf3;
+    --border-strong: #d5dde8;
+    --line: #eef2f7;
+    --shadow: 0 1px 2px rgba(15, 23, 42, 0.03), 0 8px 24px rgba(15, 23, 42, 0.035);
+    --text: #0f172a;
+    --dim: #526071;
+    --muted: #8b98a9;
+    --accent: #0d9488;
+    --accent-soft: rgba(13, 148, 136, 0.10);
+    --green: #059669;
+    --green-soft: rgba(5, 150, 105, 0.10);
+    --red: #dc2626;
+    --red-soft: rgba(220, 38, 38, 0.10);
+    --yellow: #b45309;
+    --yellow-soft: rgba(217, 119, 6, 0.12);
+    --blue: #2563eb;
+    --blue-soft: rgba(37, 99, 235, 0.10);
+    --purple: #7c3aed;
+    --purple-soft: rgba(124, 58, 237, 0.10);
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+    --radius: 12px;
+  }
+  html.dark {
+    --bg: #0b0e13;
+    --header-bg: rgba(15, 19, 27, 0.88);
+    --panel: #111620;
+    --panel-soft: #0d1119;
+    --panel-hover: #171d2a;
+    --border: #1e2533;
+    --border-strong: #2c3649;
+    --line: #181f2c;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.28), 0 8px 24px rgba(0, 0, 0, 0.22);
+    --text: #e6ebf2;
+    --dim: #94a3b8;
+    --muted: #64748b;
+    --accent: #2dd4bf;
+    --accent-soft: rgba(45, 212, 191, 0.13);
+    --green: #34d399;
+    --green-soft: rgba(52, 211, 153, 0.13);
+    --red: #f87171;
+    --red-soft: rgba(248, 113, 113, 0.14);
+    --yellow: #fbbf24;
+    --yellow-soft: rgba(251, 191, 36, 0.14);
+    --blue: #60a5fa;
+    --blue-soft: rgba(96, 165, 250, 0.13);
+    --purple: #a78bfa;
+    --purple-soft: rgba(167, 139, 250, 0.13);
+  }
+
+  * { box-sizing: border-box; }
+  html { background: var(--bg); color-scheme: light; }
+  html.dark { color-scheme: dark; }
+  body {
+    margin: 0; min-height: 100vh;
+    background: var(--bg); color: var(--text);
+    font: 13.5px/1.55 var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: inherit; text-decoration: none; }
+
+  header {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    min-height: 56px; padding: 8px 24px;
+    border-bottom: 1px solid var(--border);
+    background: var(--header-bg);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    position: sticky; top: 0; z-index: 30;
+  }
+  .brand { display: inline-flex; align-items: center; gap: 8px; margin-right: 4px; }
+  .mark {
+    width: 11px; height: 11px; border-radius: 3px;
+    background: linear-gradient(135deg, var(--accent), var(--blue));
+  }
+  header b { font-size: 15px; font-weight: 600; letter-spacing: -.2px; }
+  header .sub { color: var(--muted); font-size: 12px; }
+  .spacer { flex: 1; }
+
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
+    background: var(--panel-soft); border: 1px solid var(--border);
+    font-family: var(--mono); font-variant-numeric: tabular-nums;
+    white-space: nowrap; transition: all .15s ease;
+  }
+  .pill:hover { border-color: var(--border-strong); color: var(--text); }
+  .pill.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .pill.on { background: var(--green-soft); border-color: transparent; color: var(--green); }
+  .pill.bad { background: var(--red-soft); border-color: transparent; color: var(--red); }
+  .pill.info { background: var(--blue-soft); border-color: transparent; color: var(--blue); }
+  .pill.warn { background: var(--yellow-soft); border-color: transparent; color: var(--yellow); }
+  .pill .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+
+  .clock { font-family: var(--mono); font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; }
+
+  .btn {
+    background: var(--panel); color: var(--dim); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 12px; font-size: 12px; cursor: pointer;
+    font-family: var(--sans); font-weight: 500; transition: all .15s ease;
+    display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) { color: var(--text); border-color: var(--border-strong); background: var(--panel-soft); }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .btn.sm { padding: 4px 9px; font-size: 11.5px; border-radius: 6px; }
+  .btn.primary { background: var(--accent); color: #fff; border-color: transparent; }
+  .btn.primary:hover:not(:disabled) { filter: brightness(0.95); background: var(--accent); color: #fff; }
+  .btn.ok { background: var(--green); color: #fff; border-color: transparent; }
+  .btn.ok:hover:not(:disabled) { filter: brightness(0.95); background: var(--green); color: #fff; }
+  .btn.warn { background: var(--yellow-soft); color: var(--yellow); border-color: rgba(217,119,6,0.28); }
+  .btn.warn:hover:not(:disabled) { background: rgba(217,119,6,0.18); color: var(--yellow); }
+  .btn.danger { background: var(--red-soft); color: var(--red); border-color: rgba(220,38,38,0.28); }
+  .btn.danger:hover:not(:disabled) { background: rgba(220,38,38,0.18); color: var(--red); }
+  .btn.danger-solid { background: var(--red); color: #fff; border-color: transparent; }
+  .btn.danger-solid:hover:not(:disabled) { filter: brightness(0.94); background: var(--red); color: #fff; }
+
+  main { max-width: 1320px; margin: 0 auto; padding: 20px 24px 56px; }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 18px 20px; box-shadow: var(--shadow);
+    margin-bottom: 16px; min-width: 0;
+  }
+  .card-title {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    font-size: 13px; font-weight: 600; color: var(--text); margin-bottom: 12px;
+  }
+  .card-meta { font-family: var(--mono); font-size: 11.5px; color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+
+  /* Hero Breaker Diagnostic Card */
+  .hero-banner {
+    border-radius: var(--radius); padding: 18px 20px; margin-bottom: 16px;
+    border: 1px solid var(--border); background: var(--panel); box-shadow: var(--shadow);
+    display: flex; flex-direction: column; gap: 14px;
+  }
+  .hero-banner.state-halted {
+    border-color: rgba(220, 38, 38, 0.45);
+    background: linear-gradient(180deg, var(--red-soft), var(--panel) 65%);
+  }
+  .hero-banner.state-stopped {
+    border-color: rgba(217, 119, 6, 0.45);
+    background: linear-gradient(180deg, var(--yellow-soft), var(--panel) 65%);
+  }
+  .hero-banner.state-ok {
+    border-color: rgba(5, 150, 105, 0.30);
+    background: linear-gradient(180deg, var(--green-soft), var(--panel) 55%);
+  }
+  .hero-top {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  }
+  .hero-title {
+    font-size: 17px; font-weight: 700; letter-spacing: -.25px;
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  }
+  .hero-sub {
+    margin-top: 6px; font-size: 12.5px; color: var(--dim);
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    font-family: var(--mono); font-variant-numeric: tabular-nums;
+  }
+  .hero-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  .halt-reason-box {
+    display: none; padding: 12px 14px; border-radius: 9px;
+    background: var(--red-soft); border: 1px solid rgba(220, 38, 38, 0.35);
+    color: var(--red); font-family: var(--mono); font-size: 12.5px; line-height: 1.5;
+  }
+  .halt-reason-box.show { display: block; }
+  .halt-reason-box .lbl {
+    font-family: var(--sans); font-size: 11.5px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: .3px; margin-bottom: 4px; display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
+  .halt-reason-box .hint {
+    font-family: var(--sans); font-size: 12px; color: var(--text); margin-top: 8px; opacity: .9;
+  }
+
+  .risk-grid {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px;
+  }
+  .risk-box {
+    background: var(--panel-soft); border: 1px solid var(--border);
+    border-radius: 9px; padding: 11px 13px;
+  }
+  .risk-box .rk { font-size: 11.5px; color: var(--muted); display: flex; justify-content: space-between; gap: 6px; }
+  .risk-box .rv {
+    font-family: var(--mono); font-size: 18px; font-weight: 700; margin-top: 4px;
+    font-variant-numeric: tabular-nums;
+  }
+  .risk-box .rs { margin-top: 6px; font-size: 11.5px; color: var(--dim); font-family: var(--mono); word-break: break-word; }
+  .bar-wrap {
+    margin-top: 7px; height: 5px; border-radius: 99px; background: var(--line); overflow: hidden;
+  }
+  .bar-fill { height: 100%; border-radius: 99px; background: var(--accent); transition: width .25s ease; }
+  .bar-fill.warn { background: var(--yellow); }
+  .bar-fill.bad { background: var(--red); }
+
+  /* Service Table */
+  .scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { padding: 9px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; }
+  th { color: var(--muted); font-weight: 500; font-size: 11.5px; white-space: nowrap; }
+  tbody tr:hover { background: var(--panel-hover); }
+  tbody tr:last-child td { border-bottom: 0; }
+  .num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .pos { color: var(--green); }
+  .neg { color: var(--red); }
+  .warn-c { color: var(--yellow); }
+  .muted { color: var(--muted); }
+  .svc-name { font-weight: 600; display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .svc-unit { font-family: var(--mono); font-size: 11px; color: var(--muted); font-weight: 400; }
+  .svc-desc { font-size: 11.5px; color: var(--dim); margin-top: 2px; }
+  .act-row { display: inline-flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+
+  .tag {
+    display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 5px;
+    font-size: 11px; font-weight: 600; white-space: nowrap;
+    background: var(--panel-soft); border: 1px solid var(--border); color: var(--dim);
+  }
+  .tag.critical { background: var(--red-soft); border-color: transparent; color: var(--red); }
+  .tag.warn { background: var(--yellow-soft); border-color: transparent; color: var(--yellow); }
+  .tag.info { background: var(--blue-soft); border-color: transparent; color: var(--blue); }
+  .tag.ok { background: var(--green-soft); border-color: transparent; color: var(--green); }
+  .tag.trading { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
+
+  /* Two-Column Diagnostics */
+  .grid-2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 16px; margin-bottom: 16px; }
+
+  .event-list {
+    display: flex; flex-direction: column; gap: 8px;
+    max-height: 440px; overflow-y: auto; padding-right: 4px;
+  }
+  .ev-item {
+    padding: 9px 11px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel-soft);
+  }
+  .ev-item.critical { border-left: 3px solid var(--red); }
+  .ev-item.warn { border-left: 3px solid var(--yellow); }
+  .ev-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+  .ev-msg { font-family: var(--mono); font-size: 11.5px; color: var(--text); word-break: break-all; line-height: 1.45; }
+
+  /* Log Viewer */
+  .log-toolbar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px;
+  }
+  select, input[type="text"] {
+    background: var(--panel-soft); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 5px 9px; font-size: 12px; font-family: var(--sans);
+    outline: none;
+  }
+  select:focus, input[type="text"]:focus { border-color: var(--accent); }
+  .log-box {
+    background: #0d1117; color: #cbd5e1; border-radius: 9px; border: 1px solid var(--border);
+    padding: 12px 14px; font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
+    max-height: 440px; overflow: auto; white-space: pre-wrap; word-break: break-all;
+  }
+  .log-line.err { color: #fca5a5; background: rgba(220, 38, 38, 0.14); padding: 1px 4px; border-radius: 3px; }
+  .log-line.wrn { color: #fde68a; }
+  .log-line.ok { color: #6ee7b7; }
+
+  /* Modal */
+  .modal-mask {
+    display: none; position: fixed; inset: 0; z-index: 60;
+    background: rgba(15, 23, 42, 0.52); backdrop-filter: blur(4px);
+    align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal-mask.show { display: flex; }
+  .modal {
+    width: 100%; max-width: 460px; background: var(--panel);
+    border: 1px solid var(--border-strong); border-radius: 14px;
+    padding: 20px 22px; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+  }
+  .modal h3 { margin: 0 0 8px; font-size: 16px; display: flex; align-items: center; gap: 8px; }
+  .modal p { margin: 0 0 12px; font-size: 13px; color: var(--dim); line-height: 1.6; }
+  .modal .warn-note {
+    padding: 10px 12px; border-radius: 8px; font-size: 12px; margin-bottom: 12px;
+    background: var(--yellow-soft); color: var(--yellow); border: 1px solid rgba(217,119,6,0.25);
+  }
+  .modal input[type="text"] { width: 100%; margin-bottom: 14px; padding: 8px 10px; }
+  .modal-foot { display: flex; justify-content: flex-end; gap: 8px; }
+
+  /* Toast */
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; z-index: 70;
+    max-width: 420px; padding: 11px 15px; border-radius: 10px;
+    font-size: 12.5px; font-weight: 500; box-shadow: 0 12px 32px rgba(0,0,0,0.28);
+    background: var(--panel); border: 1px solid var(--border-strong); color: var(--text);
+    display: none;
+  }
+  .toast.show { display: block; }
+  .toast.ok { border-color: var(--green); color: var(--green); }
+  .toast.bad { border-color: var(--red); color: var(--red); }
+
+  @media (max-width: 1080px) {
+    .risk-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-2 { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 640px) {
+    .risk-grid { grid-template-columns: 1fr; }
+    header { padding: 8px 14px; }
+    main { padding: 14px 12px 40px; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <a href="/" class="brand">
+    <span class="mark"></span>
+    <b>entropy</b>
+    <span class="sub">运维与熔断管理</span>
+  </a>
+  <a href="/" class="pill">门户</a>
+  <a href="/ledger/" class="pill">总账本</a>
+  <a href="/arb/" class="pill">套利</a>
+  <a href="/grid/" class="pill">网格</a>
+  <a href="/vol/" class="pill">刷量</a>
+  <a href="/mev/" class="pill">清算</a>
+  <a href="/ledger/notifications" class="pill">🔔 通知设置</a>
+  <a href="/arb/ops" class="pill active"><span class="dot"></span>⚙️ 运维管理</a>
+  <span class="spacer"></span>
+  <span class="clock" id="clock">--:--:--</span>
+  <button class="btn sm" id="btnRefresh" type="button" onclick="refreshAll(true)">刷新</button>
+  <button class="btn sm" id="themeBtn" type="button" onclick="toggleTheme()">深色模式</button>
+</header>
+
+<main>
+  <!-- Section 1: 套利引擎熔断诊断与快捷启停 -->
+  <section class="hero-banner" id="heroBanner">
+    <div class="hero-top">
+      <div>
+        <div class="hero-title">
+          <span>Rust 套利引擎 (perp-arb-rs)</span>
+          <span class="pill" id="heroPill"><span class="dot"></span>检测中…</span>
+        </div>
+        <div class="hero-sub" id="heroMeta">正在同步 systemd 状态与实时风控快照…</div>
+      </div>
+      <div class="hero-actions">
+        <button class="btn ok" id="btnArbStart" type="button" onclick="openConfirm('perp-arb-rs.service','start')">▶ 启动引擎</button>
+        <button class="btn warn" id="btnArbStop" type="button" onclick="openConfirm('perp-arb-rs.service','stop')">⏸ 暂停停止</button>
+        <button class="btn primary" id="btnArbRestart" type="button" onclick="openConfirm('perp-arb-rs.service','restart')">🔄 重启恢复</button>
+        <a class="btn" href="/arb/">查看套利看板 →</a>
+      </div>
+    </div>
+
+    <div class="halt-reason-box" id="haltReasonBox">
+      <div class="lbl">
+        <span>🚨 熔断触发原因（LEVEL-4 HALT）</span>
+        <span id="haltTsText">--</span>
+      </div>
+      <div id="haltReasonText">--</div>
+      <div class="hint" id="haltHintText">提示：重启套利引擎会清空内存熔断锁并重新对账所有交易所持仓。请先核对下方「未对冲敞口明细」与「近期熔断/安全告警」，确认异常已消除后再点击「🔄 重启恢复」。</div>
+    </div>
+
+    <div class="risk-grid">
+      <div class="risk-box">
+        <div class="rk"><span>全局未对冲敞口 (Level-4)</span><span id="rkExpLim">上限 $--</span></div>
+        <div class="rv" id="rkExpVal">--</div>
+        <div class="bar-wrap"><div class="bar-fill" id="rkExpBar" style="width:0%"></div></div>
+        <div class="rs" id="rkExpTop">Top 敞口标的：--</div>
+      </div>
+
+      <div class="risk-box">
+        <div class="rk"><span>本轮净盈亏 vs 日止损 (Level-4)</span><span id="rkLossLim">止损 -$--</span></div>
+        <div class="rv" id="rkPnlVal">--</div>
+        <div class="bar-wrap"><div class="bar-fill" id="rkLossBar" style="width:0%"></div></div>
+        <div class="rs" id="rkPnlSub">连续超限 &gt;10s 触发熔断</div>
+      </div>
+
+      <div class="risk-box">
+        <div class="rk"><span>交易所断路器 (Level-3)</span><span id="rkCircuitCnt">--</span></div>
+        <div class="rv" id="rkCircuitVal">--</div>
+        <div class="rs" id="rkCircuitSub">监控 HL / Lighter / Arcus / PopDEX / Bulk 私有流</div>
+      </div>
+
+      <div class="risk-box">
+        <div class="rk"><span>单标的冷却暂停 (Level-2)</span><span id="rkPauseCnt">--</span></div>
+        <div class="rv" id="rkPauseVal">--</div>
+        <div class="rs" id="rkPauseSub">防爆平仓 / 回滚 / 孤儿平仓后临时冷却</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 2: 全平台服务启停控制矩阵 -->
+  <section class="card">
+    <div class="card-title">
+      <span>全平台服务启停控制</span>
+      <span class="card-meta" id="svcSummary">仅允许白名单 systemd 服务 · 所有操作写入审计日志</span>
+    </div>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>服务名称</th>
+            <th>状态</th>
+            <th class="num">PID</th>
+            <th class="num">已运行</th>
+            <th class="num">内存 / CPU</th>
+            <th class="num">重启次数</th>
+            <th style="text-align:right">运维操作</th>
+          </tr>
+        </thead>
+        <tbody id="svcTbody">
+          <tr><td colspan="7" class="muted" style="text-align:center;padding:24px;">正在读取服务状态…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Section 3: 熔断/告警事件时间线 + 实时日志 -->
+  <div class="grid-2">
+    <section class="card" style="margin-bottom:0">
+      <div class="card-title">
+        <span>套利熔断与安全告警事件</span>
+        <span class="card-meta" id="evCount">0 条事件</span>
+      </div>
+      <div class="event-list" id="eventList">
+        <div class="muted" style="text-align:center;padding:24px;">正在扫描 run-24h.log…</div>
+      </div>
+    </section>
+
+    <section class="card" style="margin-bottom:0">
+      <div class="card-title">
+        <span>实时日志诊断</span>
+        <span class="card-meta" id="logMeta">--</span>
+      </div>
+      <div class="log-toolbar">
+        <select id="logSvc" onchange="loadLogs()">
+          <option value="perp-arb-rs.service">perp-arb-rs (套利引擎)</option>
+          <option value="perp-grid-rs.service">perp-grid-rs (网格引擎)</option>
+          <option value="perp-vol-rs.service">perp-vol-rs (刷量引擎)</option>
+          <option value="entropy-ledger.service">entropy-ledger (总账本)</option>
+          <option value="entropy-tick-recorder.service">entropy-tick-recorder (行情录制)</option>
+          <option value="perp-arb-web.service">perp-arb-web (监控面板)</option>
+        </select>
+        <select id="logLevel" onchange="loadLogs()">
+          <option value="all">全部级别</option>
+          <option value="safety">熔断 / 安全事件</option>
+          <option value="warn">WARN + ERROR</option>
+          <option value="error">仅 ERROR / HALT</option>
+          <option value="carry">Carry 开平仓 / 成交</option>
+        </select>
+        <input id="logSearch" type="text" placeholder="关键词过滤 (如 CC / HALT / ONDO)" style="flex:1;min-width:140px" onkeydown="if(event.key==='Enter')loadLogs()">
+        <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--dim);cursor:pointer">
+          <input type="checkbox" id="logHideStatus" checked onchange="loadLogs()"> 隐藏 STATUS
+        </label>
+        <button class="btn sm" type="button" onclick="loadLogs()">拉取日志</button>
+      </div>
+      <div class="log-box" id="logBox">加载中…</div>
+    </section>
+  </div>
+
+  <!-- Section 4: 操作审计记录 -->
+  <section class="card">
+    <div class="card-title">
+      <span>运维操作审计日志</span>
+      <span class="card-meta">记录于 logs/ops_audit.jsonl</span>
+    </div>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>时间 (CST)</th>
+            <th>目标服务</th>
+            <th>操作</th>
+            <th>结果</th>
+            <th>状态变更</th>
+            <th class="num">耗时</th>
+            <th>备注 / 来源</th>
+          </tr>
+        </thead>
+        <tbody id="auditTbody">
+          <tr><td colspan="7" class="muted" style="text-align:center;padding:18px;">暂无网页端运维操作记录</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<!-- Confirm Modal -->
+<div class="modal-mask" id="confirmMask" onclick="if(event.target===this)closeConfirm()">
+  <div class="modal">
+    <h3 id="cmTitle">确认运维操作</h3>
+    <p id="cmDesc">--</p>
+    <div class="warn-note" id="cmWarn">--</div>
+    <input type="text" id="cmNote" placeholder="可选备注（如：核实 CC 敞口后重启恢复）" maxlength="180">
+    <div class="modal-foot">
+      <button class="btn" type="button" onclick="closeConfirm()">取消</button>
+      <button class="btn primary" id="cmSubmit" type="button" onclick="submitAction()">确认执行</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const API_BASE = location.pathname.replace(/\/(ops|admin|ops\.html)\/?$/, "");
+let lastState = null;
+let pendingAction = null;
+let busy = false;
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function fmtDur(sec) {
+  if (!sec || sec <= 0) return "--";
+  const s = Math.floor(sec);
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h ${m}m`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m ${s % 60}s`;
+}
+
+function showToast(msg, kind = "ok") {
+  const el = $("toast");
+  el.textContent = msg;
+  el.className = "toast show " + kind;
+  clearTimeout(el._t);
+  el._t = setTimeout(() => { el.className = "toast"; }, 4800);
+}
+
+function updateThemeBtn() {
+  const dark = document.documentElement.classList.contains("dark");
+  $("themeBtn").textContent = dark ? "浅色模式" : "深色模式";
+}
+function toggleTheme() {
+  const dark = document.documentElement.classList.toggle("dark");
+  try {
+    const v = dark ? "dark" : "light";
+    localStorage.setItem("entropy-theme", v);
+    localStorage.setItem("arb-rs-theme", v);
+  } catch (e) {}
+  updateThemeBtn();
+}
+updateThemeBtn();
+
+function tickClock() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  $("clock").textContent = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+setInterval(tickClock, 1000);
+tickClock();
+
+function renderState(d) {
+  lastState = d;
+  const svc = d.arb_service || {};
+  const brk = d.arb_breaker || {};
+  const rcfg = d.risk_cfg || {};
+  const snap = brk.risk_snapshot || null;
+
+  // 1. Hero Banner
+  const banner = $("heroBanner");
+  const pill = $("heroPill");
+  const reasonBox = $("haltReasonBox");
+  if (brk.halted) {
+    banner.className = "hero-banner state-halted";
+    pill.className = "pill bad";
+    pill.innerHTML = `<span class="dot"></span>HALTED 已熔断`;
+    reasonBox.className = "halt-reason-box show";
+    $("haltReasonText").textContent = brk.halt_reason || "引擎已进入 Level-4 熔断（请在下方告警事件或日志中确认具体错误行）";
+    $("haltTsText").textContent = brk.halt_ts_cst ? `触发时间：${brk.halt_ts_cst}` : "";
+  } else if (!svc.active) {
+    banner.className = "hero-banner state-stopped";
+    pill.className = "pill warn";
+    pill.innerHTML = `<span class="dot"></span>已停止 (${esc(svc.state || "inactive")})`;
+    reasonBox.className = "halt-reason-box";
+  } else {
+    banner.className = "hero-banner state-ok";
+    pill.className = "pill on";
+    pill.innerHTML = `<span class="dot"></span>运行正常 · PID ${svc.pid || "--"}`;
+    reasonBox.className = "halt-reason-box";
+  }
+
+  const metaParts = [
+    `状态: ${svc.state || "--"}/${svc.sub_state || "--"}`,
+    `已运行: ${fmtDur(svc.uptime_sec)}`,
+    `内存: ${(svc.memory_mb || 0).toFixed(1)} MB`,
+    `CPU: ${(svc.cpu_sec || 0).toFixed(0)}s`,
+    `重启计数: ${svc.restarts || 0}`,
+  ];
+  if (brk.latest_log_halt && !brk.halted) {
+    metaParts.push(`最近一次历史熔断: ${brk.latest_log_halt.ts_cst}`);
+  }
+  $("heroMeta").textContent = metaParts.join(" · ");
+
+  $("btnArbStart").disabled = busy || !!svc.active;
+  $("btnArbStop").disabled = busy || !svc.active;
+  $("btnArbRestart").disabled = busy;
+  $("btnArbRestart").className = brk.halted ? "btn danger-solid" : "btn primary";
+  $("btnArbRestart").textContent = brk.halted ? "🔄 解除熔断并重启" : "🔄 重启引擎";
+
+  // 2. Live Risk Snapshot Gauges
+  const maxExp = Number((snap && snap.max_global_exposure_usd) || rcfg.max_global_exposure_usd || 700);
+  const curExp = snap ? Number(snap.global_unhedged_exposure_usd || 0) : null;
+  $("rkExpLim").textContent = `上限 $${maxExp.toFixed(0)}`;
+  if (curExp != null) {
+    $("rkExpVal").textContent = `$${curExp.toFixed(2)}`;
+    const pct = Math.min(100, (curExp / Math.max(1, maxExp)) * 100);
+    $("rkExpVal").className = "rv " + (pct >= 80 ? "neg" : (pct >= 50 ? "warn-c" : "pos"));
+    const bar = $("rkExpBar");
+    bar.style.width = `${pct.toFixed(1)}%`;
+    bar.className = "bar-fill " + (pct >= 80 ? "bad" : (pct >= 50 ? "warn" : ""));
+    const tops = (snap.top_unhedged_symbols || []);
+    $("rkExpTop").textContent = tops.length > 0
+      ? "Top 敞口: " + tops.slice(0, 4).map(([s, u]) => `${s} $${Number(u).toFixed(1)}`).join(" · ")
+      : "所有标的均已严格对冲（净敞口 < $0.50）";
+  } else {
+    $("rkExpVal").textContent = svc.active ? "等待快照…" : "--";
+    $("rkExpVal").className = "rv muted";
+    $("rkExpBar").style.width = "0%";
+    $("rkExpTop").textContent = svc.active ? "请确认 arb-bot 已升级到最新版本" : "引擎已停止";
+  }
+
+  const lossLim = Number((snap && snap.daily_loss_limit_usd) || rcfg.daily_loss_limit_usd || 35);
+  const curPnl = snap ? Number(snap.daily_pnl_usd || 0) : null;
+  $("rkLossLim").textContent = `止损 -$${lossLim.toFixed(0)}`;
+  if (curPnl != null) {
+    $("rkPnlVal").textContent = `${curPnl >= 0 ? "+" : "-"}$${Math.abs(curPnl).toFixed(2)}`;
+    $("rkPnlVal").className = "rv " + (curPnl >= 0 ? "pos" : "neg");
+    const ddPct = Math.min(100, Math.max(0, (-curPnl / Math.max(1, lossLim)) * 100));
+    const lbar = $("rkLossBar");
+    lbar.style.width = `${ddPct.toFixed(1)}%`;
+    lbar.className = "bar-fill " + (ddPct >= 70 ? "bad" : (ddPct >= 35 ? "warn" : ""));
+    $("rkPnlSub").textContent = `已触发回撤占比 ${ddPct.toFixed(1)}%（持续 >10s 才熔断）`;
+  } else {
+    $("rkPnlVal").textContent = "--";
+    $("rkPnlVal").className = "rv muted";
+    $("rkLossBar").style.width = "0%";
+    $("rkPnlSub").textContent = svc.active ? "等待健康端点同步" : "引擎已停止";
+  }
+
+  const circuits = (snap && snap.venue_circuits_open) || [];
+  $("rkCircuitCnt").textContent = snap ? `${circuits.length} 所断路` : "--";
+  if (snap) {
+    $("rkCircuitVal").textContent = circuits.length === 0 ? "全部正常" : circuits.join(", ");
+    $("rkCircuitVal").className = "rv " + (circuits.length === 0 ? "pos" : "neg");
+    $("rkCircuitSub").textContent = circuits.length === 0
+      ? "6 所私有流与行情流全部连通"
+      : "断路期间暂停对应交易所开仓，恢复后自动闭合";
+  } else {
+    $("rkCircuitVal").textContent = "--";
+    $("rkCircuitVal").className = "rv muted";
+  }
+
+  const paused = (snap && snap.paused_symbols) || [];
+  $("rkPauseCnt").textContent = snap ? `${paused.length} 个标的` : "--";
+  if (snap) {
+    $("rkPauseVal").textContent = paused.length === 0 ? "全部放行" : `${paused.length} 个冷却中`;
+    $("rkPauseVal").className = "rv " + (paused.length === 0 ? "pos" : "warn-c");
+    $("rkPauseSub").textContent = paused.length === 0
+      ? "当前无标的处于 Level-2 冷却暂停"
+      : paused.slice(0, 5).map(([s, sec]) => `${s} (${fmtDur(sec)})`).join(" · ");
+  } else {
+    $("rkPauseVal").textContent = "--";
+    $("rkPauseVal").className = "rv muted";
+  }
+
+  // 3. Service Control Table
+  const svcs = d.services || [];
+  const activeCnt = svcs.filter((x) => x.active).length;
+  $("svcSummary").textContent = `${activeCnt} / ${svcs.length} 个服务运行中 · 严格白名单控制`;
+  $("svcTbody").innerHTML = svcs.map((s) => {
+    const isHalted = s.unit === "perp-arb-rs.service" && s.halted;
+    const statusPill = isHalted
+      ? `<span class="pill bad"><span class="dot"></span>已熔断</span>`
+      : s.active
+        ? `<span class="pill on"><span class="dot"></span>运行中</span>`
+        : s.state === "failed"
+          ? `<span class="pill bad"><span class="dot"></span>失败</span>`
+          : `<span class="pill warn"><span class="dot"></span>已停止 (${esc(s.state)})</span>`;
+    const grpTag = s.group === "trading"
+      ? `<span class="tag trading">交易引擎</span>`
+      : `<span class="tag">基础设施</span>`;
+    const linkHtml = s.dashboard_href && s.dashboard_href !== "/arb/ops"
+      ? `<a href="${esc(s.dashboard_href)}" class="svc-unit" style="color:var(--accent)">打开看板 ↗</a>`
+      : "";
+    const startBtn = `<button class="btn sm ok" ${busy || s.active ? "disabled" : ""} onclick="openConfirm('${esc(s.unit)}','start')">启动</button>`;
+    const stopBtn = s.can_stop
+      ? `<button class="btn sm warn" ${busy || !s.active ? "disabled" : ""} onclick="openConfirm('${esc(s.unit)}','stop')">暂停</button>`
+      : `<button class="btn sm" disabled title="禁止停止当前运维面板自身">受保护</button>`;
+    const restartBtn = `<button class="btn sm primary" ${busy ? "disabled" : ""} onclick="openConfirm('${esc(s.unit)}','restart')">重启</button>`;
+    const logBtn = `<button class="btn sm" onclick="focusLogs('${esc(s.unit)}')">日志</button>`;
+    return `<tr>
+      <td>
+        <div class="svc-name">${grpTag}<span>${esc(s.label)}</span><span class="svc-unit">${esc(s.unit)}</span>${linkHtml}</div>
+        <div class="svc-desc">${esc(s.desc)}</div>
+      </td>
+      <td>${statusPill}</td>
+      <td class="num">${s.pid || "--"}</td>
+      <td class="num">${s.active ? fmtDur(s.uptime_sec) : "--"}</td>
+      <td class="num">${(s.memory_mb || 0).toFixed(1)} MB / ${(s.cpu_sec || 0).toFixed(0)}s</td>
+      <td class="num">${s.restarts || 0}</td>
+      <td style="text-align:right"><div class="act-row">${startBtn}${stopBtn}${restartBtn}${logBtn}</div></td>
+    </tr>`;
+  }).join("");
+
+  // 4. Breaker & Safety Events Timeline
+  const evs = d.breaker_events || [];
+  $("evCount").textContent = `最近 ${evs.length} 条关键事件`;
+  if (evs.length === 0) {
+    $("eventList").innerHTML = `<div class="muted" style="text-align:center;padding:28px;">当前日志窗口内无熔断或安全告警事件</div>`;
+  } else {
+    $("eventList").innerHTML = evs.map((e) => {
+      const cls = e.severity === "critical" ? "critical" : "warn";
+      return `<div class="ev-item ${cls}">
+        <div class="ev-head">
+          <span class="tag ${cls}">${esc(e.category)}</span>
+          <span class="card-meta">${esc(e.ts_cst)}</span>
+        </div>
+        <div class="ev-msg">${esc(e.message)}</div>
+      </div>`;
+    }).join("");
+  }
+
+  // 5. Audit Log
+  const audit = d.audit_log || [];
+  if (audit.length === 0) {
+    $("auditTbody").innerHTML = `<tr><td colspan="7" class="muted" style="text-align:center;padding:18px;">暂无网页端运维操作记录</td></tr>`;
+  } else {
+    const actMap = { start: "启动", stop: "暂停停止", restart: "重启" };
+    $("auditTbody").innerHTML = audit.map((a) => {
+      const okTag = a.ok ? `<span class="tag ok">成功</span>` : `<span class="tag critical">失败</span>`;
+      const noteText = a.error ? `${a.note ? a.note + " · " : ""}错误: ${a.error}` : (a.note || a.remote_ip || "--");
+      return `<tr>
+        <td class="mono">${esc(a.ts_cst || "--")}</td>
+        <td><b>${esc(a.label || a.unit)}</b> <span class="svc-unit">${esc(a.unit)}</span></td>
+        <td><span class="tag info">${esc(actMap[a.action] || a.action)}</span></td>
+        <td>${okTag}</td>
+        <td class="mono">${esc(a.before_state || "?")} (PID ${a.before_pid || 0}) → ${esc(a.after_state || "?")} (PID ${a.after_pid || 0})</td>
+        <td class="num">${a.elapsed_ms != null ? a.elapsed_ms + " ms" : "--"}</td>
+        <td style="max-width:260px;word-break:break-word">${esc(noteText)}</td>
+      </tr>`;
+    }).join("");
+  }
+}
+
+async function refreshState() {
+  try {
+    const r = await fetch(`${API_BASE}/api/ops/state`, { cache: "no-store" });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const data = await r.json();
+    renderState(data);
+  } catch (e) {
+    $("heroMeta").textContent = `状态拉取失败: ${e.message}`;
+  }
+}
+
+async function loadLogs() {
+  const svc = $("logSvc").value;
+  const level = $("logLevel").value;
+  const q = $("logSearch").value.trim();
+  const hideStatus = $("logHideStatus").checked ? "1" : "0";
+  const qs = new URLSearchParams({ service: svc, lines: "160", level, q, hide_status: hideStatus });
+  try {
+    const r = await fetch(`${API_BASE}/api/ops/logs?${qs.toString()}`, { cache: "no-store" });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const data = await r.json();
+    $("logMeta").textContent = `${data.source || svc} · 匹配 ${data.total_matched || 0} 行，显示最新 ${(data.lines || []).length} 行`;
+    const box = $("logBox");
+    const lines = data.lines || [];
+    if (lines.length === 0) {
+      box.innerHTML = `<span class="muted">（当前过滤条件下无日志输出）</span>`;
+    } else {
+      box.innerHTML = lines.map((ln) => {
+        let cls = "log-line";
+        if (ln.includes(" ERROR ") || ln.includes("LEVEL-4 HALT") || ln.includes("FATAL")) cls += " err";
+        else if (ln.includes(" WARN ")) cls += " wrn";
+        else if (ln.includes("CARRY-OPEN-OK") || ln.includes("CARRY-CLOSE-OK") || ln.includes("preflight sync complete")) cls += " ok";
+        return `<div class="${cls}">${esc(ln)}</div>`;
+      }).join("");
+      box.scrollTop = box.scrollHeight;
+    }
+  } catch (e) {
+    $("logBox").textContent = `日志加载失败: ${e.message}`;
+  }
+}
+
+function focusLogs(unit) {
+  $("logSvc").value = unit;
+  loadLogs();
+  $("logBox").scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+async function refreshAll(withLogs = false) {
+  await refreshState();
+  if (withLogs) await loadLogs();
+}
+
+function openConfirm(unit, action) {
+  const svc = (lastState && lastState.services || []).find((s) => s.unit === unit) || { unit, label: unit };
+  const actLabel = { start: "启动服务", stop: "暂停 / 停止服务", restart: "重启服务" }[action] || action;
+  pendingAction = { unit, action, label: svc.label };
+  $("cmTitle").textContent = `${actLabel} · ${svc.label}`;
+  $("cmDesc").textContent = `即将对 ${svc.unit} 执行 systemctl ${action} 操作。`;
+  let warnMsg = "";
+  if (unit === "perp-arb-rs.service" && action === "stop") {
+    warnMsg = "⚠️ 停止套利引擎时，程序会通过 SIGINT 优雅撤销所有在途 Maker 挂单并落盘持仓状态；链上已有对冲仓位会保持原样，停止期间不会自动开平仓或防爆守护。";
+  } else if (unit === "perp-arb-rs.service" && action === "restart") {
+    warnMsg = "🔄 重启会优雅撤单、重新同步 6 所账户与持仓，并重置内存中的 Level-4 熔断锁（如刚发生熔断，请确认风险已排除）。";
+  } else if (unit === "perp-arb-web.service" && action === "restart") {
+    warnMsg = "🔄 监控面板将在 1 秒内重启，页面会短暂断开 2~3 秒后自动恢复刷新。";
+  } else if (action === "stop") {
+    warnMsg = "⚠️ 停止该服务将中断其后台策略或数据采集，链上已有仓位不会被自动平仓。";
+  } else {
+    warnMsg = "✅ 操作完成后会自动刷新服务状态并写入审计日志。";
+  }
+  $("cmWarn").textContent = warnMsg;
+  $("cmNote").value = "";
+  const sub = $("cmSubmit");
+  sub.disabled = false;
+  sub.className = "btn " + (action === "stop" ? "danger-solid" : (action === "start" ? "ok" : "primary"));
+  sub.textContent = `确认${actLabel}`;
+  $("confirmMask").classList.add("show");
+  setTimeout(() => $("cmNote").focus(), 50);
+}
+
+function closeConfirm() {
+  if (busy) return;
+  pendingAction = null;
+  $("confirmMask").classList.remove("show");
+}
+
+async function submitAction() {
+  if (!pendingAction || busy) return;
+  const { unit, action } = pendingAction;
+  const note = $("cmNote").value.trim();
+  busy = true;
+  $("cmSubmit").disabled = true;
+  $("cmSubmit").textContent = "执行中…";
+  try {
+    const r = await fetch(`${API_BASE}/api/ops/service`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ service: unit, action, note }),
+    });
+    const data = await r.json();
+    if (!r.ok || !data.ok) {
+      showToast(data.error || `操作失败 (HTTP ${r.status})`, "bad");
+    } else {
+      showToast(data.message || "操作成功", "ok");
+    }
+  } catch (e) {
+    showToast(`请求异常: ${e.message}`, "bad");
+  } finally {
+    busy = false;
+    pendingAction = null;
+    $("confirmMask").classList.remove("show");
+    await refreshState();
+    await loadLogs();
+  }
+}
+
+refreshAll(true);
+setInterval(refreshState, 5000);
+</script>
+</body>
+</html>

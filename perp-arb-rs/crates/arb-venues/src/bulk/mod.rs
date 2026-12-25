@@ -28,12 +28,15 @@ pub const BULK_MAINNET_WS: &str = "wss://mainnet-ws1.bulk.trade";
 
 pub fn bulk_canonical_symbol(raw: &str) -> String {
     let s = raw.trim().to_uppercase();
-    for suf in ["-USD", "-USDT", "-USDC", "-PERP"] {
-        if let Some(stripped) = s.strip_suffix(suf) {
-            return stripped.to_string();
-        }
+    let stripped = ["-USD", "-USDT", "-USDC", "-PERP"]
+        .iter()
+        .find_map(|suf| s.strip_suffix(suf))
+        .unwrap_or(&s);
+    match stripped {
+        // Bulk lists SpaceX pre-IPO under SPACEX-USD at exact 1:1 mark-price scale with Arcus/Lighter/PopDEX SPCX
+        "SPACEX" => "SPCX".to_string(),
+        other => other.to_string(),
     }
-    s
 }
 
 #[derive(Debug, Clone)]
@@ -147,7 +150,10 @@ impl BulkAdapter {
             let native = ovr
                 .as_deref()
                 .map(|s| s.to_uppercase())
-                .unwrap_or_else(|| format!("{cu}-USD"));
+                .unwrap_or_else(|| match cu.as_str() {
+                    "SPCX" => "SPACEX-USD".to_string(),
+                    _ => format!("{cu}-USD"),
+                });
             wanted.insert(native, cu);
         }
 
@@ -197,6 +203,7 @@ impl BulkAdapter {
                 taker_fee_bps: 3.5,
                 max_leverage: max_lev,
                 use_hl_sigfig: false,
+                tick_tiers: Vec::new(),
             };
             self.specs.write().insert((VenueId::Bulk, canon.clone()), spec);
             self.books

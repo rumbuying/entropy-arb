@@ -425,6 +425,7 @@ impl PopDexAdapter {
                 taker_fee_bps: taker_bps,
                 max_leverage,
                 use_hl_sigfig: false,
+                tick_tiers: Vec::new(),
             };
             self.specs.write().insert((VenueId::PopDex, cu.clone()), spec);
             self.sym_meta.write().insert(

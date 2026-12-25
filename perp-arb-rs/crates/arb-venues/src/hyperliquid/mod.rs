@@ -53,6 +53,8 @@ pub struct HyperliquidAdapter {
     /// only ONE adapter (`entropy-io`) adds `(spot.total - spot.hold)` to `equity_usd`
     /// so total equity is 100% invariant with zero double-counting!
     include_spot_in_equity: bool,
+    /// Opt-in public `trades` WS channel subscription (used by `hl-mm` shadow fill simulator).
+    subscribe_trades: bool,
 }
 
 impl HyperliquidAdapter {
@@ -86,11 +88,17 @@ impl HyperliquidAdapter {
             private_ready: Arc::new(AtomicBool::new(false)),
             known_cloids: Arc::new(Mutex::new(HashMap::new())),
             include_spot_in_equity: true,
+            subscribe_trades: false,
         }
     }
 
     pub fn with_spot_in_equity(mut self, include: bool) -> Self {
         self.include_spot_in_equity = include;
+        self
+    }
+
+    pub fn with_public_trades(mut self, enabled: bool) -> Self {
+        self.subscribe_trades = enabled;
         self
     }
 
@@ -200,18 +208,22 @@ impl HyperliquidAdapter {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false)
                         || a.get("marginMode").and_then(|v| v.as_str()) == Some("noCross");
-                    found = Some((name.to_string(), asset_id, sz_dec, max_lev, only_iso));
+                    let growth_enabled = a.get("growthMode").and_then(|v| v.as_str()) == Some("enabled");
+                    found = Some((name.to_string(), asset_id, sz_dec, max_lev, only_iso, growth_enabled));
                     break;
                 }
             }
 
-            if let Some((coin, asset_id, sz_dec, max_lev, only_iso)) = found {
+            if let Some((coin, asset_id, sz_dec, max_lev, only_iso, growth_enabled)) = found {
                 let min_base = 10f64.powi(-(sz_dec as i32));
                 let (maker_fee, taker_fee) = if self.dex.is_empty() {
                     (1.5, 4.5)
-                } else {
-                    // Verified from live hl:io fills: 0.30bp maker / 0.90bp taker
+                } else if growth_enabled {
+                    // Verified from live HIP-3 Growth Mode fills (`io:*` and `xyz:*`): 0.30bp maker / 0.90bp taker
                     (0.30, 0.90)
+                } else {
+                    // Standard non-growth HIP-3 fee schedule (2x base = 3.0bp maker / 9.0bp taker)
+                    (3.0, 9.0)
                 };
                 let spec = InstrumentSpec {
                     venue: self.venue,
@@ -228,6 +240,7 @@ impl HyperliquidAdapter {
                     taker_fee_bps: taker_fee,
                     max_leverage: max_lev,
                     use_hl_sigfig: true,
+                    tick_tiers: Vec::new(),
                 };
                 self.specs.write().insert((self.venue, sym.clone()), spec);
                 self.books
@@ -308,7 +321,7 @@ impl HyperliquidAdapter {
                             }
                         }
 
-                        // Subscribe public l2Book + activeAssetCtx for all loaded coins
+                        // Subscribe public l2Book + activeAssetCtx (+ opt-in trades) for all loaded coins
                         let coins: Vec<String> = this.sym_to_coin.read().values().cloned().collect();
                         for coin in &coins {
                             let sub_book = json!({
@@ -321,6 +334,13 @@ impl HyperliquidAdapter {
                                 "subscription": {"type": "activeAssetCtx", "coin": coin}
                             });
                             let _ = out_tx.send(sub_ctx.to_string());
+                            if this.subscribe_trades {
+                                let sub_tr = json!({
+                                    "method": "subscribe",
+                                    "subscription": {"type": "trades", "coin": coin}
+                                });
+                                let _ = out_tx.send(sub_tr.to_string());
+                            }
                         }
 
                         // Subscribe private streams if signer is configured
@@ -497,6 +517,44 @@ impl HyperliquidAdapter {
                     symbol: sym,
                     recv_ts_us: recv_ts,
                 });
+            }
+            "trades" => {
+                if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
+                    let map = self.coin_to_sym.read();
+                    for t in arr {
+                        let coin = t.get("coin").and_then(|c| c.as_str()).unwrap_or("");
+                        let Some(sym) = map.get(coin).cloned() else {
+                            continue;
+                        };
+                        let px = t
+                            .get("px")
+                            .and_then(|x| x.as_str())
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.0);
+                        let sz = t
+                            .get("sz")
+                            .and_then(|x| x.as_str())
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.0);
+                        if px <= 0.0 || sz <= 0.0 {
+                            continue;
+                        }
+                        let side = match t.get("side").and_then(|s| s.as_str()) {
+                            Some("B") => Side::Buy,
+                            _ => Side::Sell,
+                        };
+                        let ts_ms = t.get("time").and_then(|x| x.as_i64()).unwrap_or_else(now_ms);
+                        let _ = market_tx.send(MarketEvent::Trade {
+                            venue: self.venue,
+                            symbol: sym,
+                            side,
+                            price: px,
+                            qty: sz,
+                            ts_ms,
+                            recv_ts_us: recv_ts,
+                        });
+                    }
+                }
             }
             "activeAssetCtx" => {
                 if let Some(data) = v.get("data") {
@@ -888,6 +946,374 @@ impl HyperliquidAdapter {
             err: Some(format!("unknown HL status: {}", st)),
             rtt_us,
         }
+    }
+
+    fn parse_single_status(st: &Value, cloid: String, rtt_us: i64) -> SubmitOutcome {
+        if let Some(resting) = st.get("resting") {
+            let oid = resting.get("oid").and_then(|x| x.as_u64()).map(|x| x.to_string());
+            return SubmitOutcome {
+                status: OrderStatus::Open,
+                order_id: oid,
+                client_order_id: cloid,
+                filled_qty: 0.0,
+                avg_px: None,
+                rate_limited: false,
+                err: None,
+                rtt_us,
+            };
+        }
+        if let Some(filled) = st.get("filled") {
+            let oid = filled.get("oid").and_then(|x| x.as_u64()).map(|x| x.to_string());
+            let sz = filled
+                .get("totalSz")
+                .and_then(|x| x.as_str())
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            let avg = filled
+                .get("avgPx")
+                .and_then(|x| x.as_str())
+                .and_then(|s| s.parse::<f64>().ok());
+            return SubmitOutcome {
+                status: OrderStatus::Filled,
+                order_id: oid,
+                client_order_id: cloid,
+                filled_qty: sz,
+                avg_px: avg,
+                rate_limited: false,
+                err: None,
+                rtt_us,
+            };
+        }
+        if let Some(err) = st.get("error").and_then(|e| e.as_str()) {
+            let low = err.to_lowercase();
+            if low.contains("post only") || low.contains("immediately match") {
+                return SubmitOutcome {
+                    status: OrderStatus::WouldCross,
+                    order_id: None,
+                    client_order_id: cloid,
+                    filled_qty: 0.0,
+                    avg_px: None,
+                    rate_limited: false,
+                    err: None,
+                    rtt_us,
+                };
+            }
+            let rl = Self::is_rate_limit_text(err);
+            return SubmitOutcome {
+                status: OrderStatus::Rejected,
+                order_id: None,
+                client_order_id: cloid,
+                filled_qty: 0.0,
+                avg_px: None,
+                rate_limited: rl,
+                err: Some(err.to_string()),
+                rtt_us,
+            };
+        }
+        SubmitOutcome {
+            status: OrderStatus::Unknown,
+            order_id: None,
+            client_order_id: cloid,
+            filled_qty: 0.0,
+            avg_px: None,
+            rate_limited: false,
+            err: Some(format!("unknown HL status: {}", st)),
+            rtt_us,
+        }
+    }
+
+    fn parse_batch_statuses(body: &Value, cloids: &[String], rtt_us: i64) -> Vec<SubmitOutcome> {
+        if body.get("status").and_then(|s| s.as_str()) == Some("err") {
+            let msg = body
+                .get("response")
+                .map(|r| r.to_string())
+                .unwrap_or_else(|| "err".into());
+            let rl = Self::is_rate_limit_text(&msg);
+            let dup_nonce = msg.to_lowercase().contains("duplicate nonce");
+            return cloids
+                .iter()
+                .map(|c| SubmitOutcome {
+                    status: if dup_nonce || rl {
+                        OrderStatus::Unknown
+                    } else {
+                        OrderStatus::Rejected
+                    },
+                    order_id: None,
+                    client_order_id: c.clone(),
+                    filled_qty: 0.0,
+                    avg_px: None,
+                    rate_limited: rl,
+                    err: Some(msg.clone()),
+                    rtt_us,
+                })
+                .collect();
+        }
+        let arr = body
+            .get("response")
+            .and_then(|r| r.get("data"))
+            .and_then(|d| d.get("statuses"))
+            .and_then(|s| s.as_array());
+        cloids
+            .iter()
+            .enumerate()
+            .map(|(i, c)| match arr.and_then(|a| a.get(i)) {
+                Some(st) => Self::parse_single_status(st, c.clone(), rtt_us),
+                None => SubmitOutcome {
+                    status: OrderStatus::Unknown,
+                    order_id: None,
+                    client_order_id: c.clone(),
+                    filled_qty: 0.0,
+                    avg_px: None,
+                    rate_limited: false,
+                    err: Some(format!("missing status[{}]: {}", i, body)),
+                    rtt_us,
+                },
+            })
+            .collect()
+    }
+
+    /// Place multiple ALO maker orders in ONE single Hyperliquid API request (2x quota efficiency).
+    pub async fn batch_place_maker_alo(&self, reqs: Vec<MakerOrderReq>) -> Vec<SubmitOutcome> {
+        if reqs.is_empty() {
+            return Vec::new();
+        }
+        let mut wires = Vec::with_capacity(reqs.len());
+        let mut cloids = Vec::with_capacity(reqs.len());
+        let mut metas: Vec<(String, u32)> = Vec::with_capacity(reqs.len());
+        {
+            let specs = self.specs.read();
+            for req in &reqs {
+                let Some(spec) = specs.get(&(self.venue, req.symbol.clone())) else {
+                    return reqs
+                        .iter()
+                        .map(|r| SubmitOutcome {
+                            status: OrderStatus::Rejected,
+                            order_id: None,
+                            client_order_id: r.client_order_id.clone(),
+                            filled_qty: 0.0,
+                            avg_px: None,
+                            rate_limited: false,
+                            err: Some(format!("spec missing for {}", r.symbol)),
+                            rtt_us: 0,
+                        })
+                        .collect();
+                };
+                let is_buy = matches!(req.side, Side::Buy);
+                let px = spec.round_price(req.price, !is_buy);
+                let qty = spec.floor_qty(req.qty);
+                let cloid = self.ensure_hl_cloid(&req.client_order_id);
+                wires.push(HlOrderWire {
+                    a: spec.market_id as u32,
+                    b: is_buy,
+                    p: spec.format_price(px),
+                    s: spec.format_qty(qty),
+                    r: req.reduce_only,
+                    t: HlOrderTypeWire {
+                        limit: HlLimitTif { tif: "Alo".into() },
+                    },
+                    c: Some(cloid.clone()),
+                });
+                cloids.push(cloid);
+                metas.push((req.symbol.clone(), spec.market_id as u32));
+            }
+        }
+        let action = HlOrderAction {
+            kind: "order",
+            orders: wires,
+            grouping: "na",
+        };
+        match self.send_action(action).await {
+            Ok((body, rtt)) => {
+                let outs = Self::parse_batch_statuses(&body, &cloids, rtt);
+                let mut kc = self.known_cloids.lock();
+                for ((sym, aid), out) in metas.into_iter().zip(outs.iter()) {
+                    if out.status == OrderStatus::Open {
+                        kc.entry(sym)
+                            .or_default()
+                            .push((aid, out.client_order_id.clone()));
+                    }
+                }
+                outs
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let rl = Self::is_rate_limit_text(&msg);
+                cloids
+                    .into_iter()
+                    .map(|c| SubmitOutcome {
+                        status: if rl { OrderStatus::Unknown } else { OrderStatus::Rejected },
+                        order_id: None,
+                        client_order_id: c,
+                        filled_qty: 0.0,
+                        avg_px: None,
+                        rate_limited: rl,
+                        err: Some(msg.clone()),
+                        rtt_us: 0,
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// Modify multiple resting ALO maker orders in ONE single `batchModify` request (2x quota efficiency).
+    pub async fn batch_modify_maker(&self, reqs: Vec<ModifyOrderReq>) -> Vec<SubmitOutcome> {
+        if reqs.is_empty() {
+            return Vec::new();
+        }
+        let mut modifies = Vec::with_capacity(reqs.len());
+        let mut cloids = Vec::with_capacity(reqs.len());
+        let mut metas: Vec<(String, u32, String)> = Vec::with_capacity(reqs.len());
+        {
+            let specs = self.specs.read();
+            for req in &reqs {
+                let Some(spec) = specs.get(&(self.venue, req.symbol.clone())) else {
+                    return reqs
+                        .iter()
+                        .map(|r| SubmitOutcome {
+                            status: OrderStatus::Rejected,
+                            order_id: None,
+                            client_order_id: r.new_client_order_id.clone(),
+                            filled_qty: 0.0,
+                            avg_px: None,
+                            rate_limited: false,
+                            err: Some(format!("spec missing for {}", r.symbol)),
+                            rtt_us: 0,
+                        })
+                        .collect();
+                };
+                let is_buy = matches!(req.side, Side::Buy);
+                let px = spec.round_price(req.new_price, !is_buy);
+                let qty = spec.floor_qty(req.new_qty);
+                let new_cloid = self.ensure_hl_cloid(&req.new_client_order_id);
+                let oid_ref = if let Ok(oid_u64) = req.order_id.parse::<u64>() {
+                    HlOidOrCloid::Oid(oid_u64)
+                } else {
+                    HlOidOrCloid::Cloid(req.old_client_order_id.clone())
+                };
+                modifies.push(HlModifyWire {
+                    oid: oid_ref,
+                    order: HlOrderWire {
+                        a: spec.market_id as u32,
+                        b: is_buy,
+                        p: spec.format_price(px),
+                        s: spec.format_qty(qty),
+                        r: req.reduce_only,
+                        t: HlOrderTypeWire {
+                            limit: HlLimitTif { tif: "Alo".into() },
+                        },
+                        c: Some(new_cloid.clone()),
+                    },
+                });
+                cloids.push(new_cloid);
+                metas.push((
+                    req.symbol.clone(),
+                    spec.market_id as u32,
+                    req.old_client_order_id.clone(),
+                ));
+            }
+        }
+        let action = HlBatchModifyAction {
+            kind: "batchModify",
+            modifies,
+        };
+        match self.send_action(action).await {
+            Ok((body, rtt)) => {
+                let mut outs = Self::parse_batch_statuses(&body, &cloids, rtt);
+                let mut kc = self.known_cloids.lock();
+                for ((sym, aid, old_c), out) in metas.into_iter().zip(outs.iter_mut()) {
+                    if out.status == OrderStatus::Open {
+                        let list = kc.entry(sym).or_default();
+                        list.retain(|(_, c)| c != &old_c);
+                        list.push((aid, out.client_order_id.clone()));
+                    } else if out.rate_limited {
+                        out.status = OrderStatus::Unknown;
+                    }
+                }
+                outs
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let rl = Self::is_rate_limit_text(&msg);
+                cloids
+                    .into_iter()
+                    .map(|c| SubmitOutcome {
+                        status: if rl { OrderStatus::Unknown } else { OrderStatus::Rejected },
+                        order_id: None,
+                        client_order_id: c,
+                        filled_qty: 0.0,
+                        avg_px: None,
+                        rate_limited: rl,
+                        err: Some(msg.clone()),
+                        rtt_us: 0,
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// Cancel multiple orders by `(symbol, order_id_opt, cloid)` in ONE single HL API request.
+    pub async fn batch_cancel_by_cloid(&self, items: Vec<(String, String)>) -> Result<(), String> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut cancels = Vec::with_capacity(items.len());
+        {
+            let specs = self.specs.read();
+            for (sym, cloid) in &items {
+                if let Some(spec) = specs.get(&(self.venue, sym.clone())) {
+                    cancels.push(HlCancelByCloidItem {
+                        asset: spec.market_id as u32,
+                        cloid: cloid.clone(),
+                    });
+                }
+            }
+        }
+        if cancels.is_empty() {
+            return Ok(());
+        }
+        let act = HlCancelByCloidAction {
+            kind: "cancelByCloid",
+            cancels,
+        };
+        let res = self.send_action(act).await;
+        {
+            let mut kc = self.known_cloids.lock();
+            for (sym, cloid) in &items {
+                if let Some(list) = kc.get_mut(sym) {
+                    list.retain(|(_, c)| c != cloid);
+                }
+            }
+        }
+        match res {
+            Ok((body, _)) => {
+                if body.get("status").and_then(|s| s.as_str()) == Some("ok") {
+                    Ok(())
+                } else {
+                    Err(body.to_string())
+                }
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Read-only HL `userRateLimit` query: returns `(nRequestsUsed, nRequestsCap, cumVlm)`.
+    pub async fn fetch_user_rate_limit(&self) -> Result<(u64, u64, f64)> {
+        let signer = self
+            .signer
+            .as_ref()
+            .ok_or_else(|| anyhow!("[{}] signer not initialized", self.venue))?;
+        let rl = self
+            .post_info(&json!({"type": "userRateLimit", "user": signer.query_address}))
+            .await?;
+        let used = rl.get("nRequestsUsed").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cap = rl.get("nRequestsCap").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cum_vlm = rl
+            .get("cumVlm")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .or_else(|| rl.get("cumVlm").and_then(|v| v.as_f64()))
+            .unwrap_or(0.0);
+        Ok((used, cap, cum_vlm))
     }
 
     pub fn next_cloid(&self) -> String {

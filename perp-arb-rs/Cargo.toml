@@ -6,6 +6,7 @@ members = [
     "crates/arb-engine",
     "crates/arb-telemetry",
     "bin/arb-bot",
+    "bin/hl-mm",
 ]
 
 [workspace.package]

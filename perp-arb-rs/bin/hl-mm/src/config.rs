@@ -1,0 +1,177 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct MmConfig {
+    pub general: GeneralConfig,
+    pub risk: RiskConfig,
+    pub quota: QuotaConfig,
+    pub shadow: ShadowConfig,
+    pub track_io: TrackConfig,
+    pub track_alt: TrackConfig,
+    #[serde(default = "default_disabled_track")]
+    pub track_xyz: TrackConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GeneralConfig {
+    #[serde(default = "default_shadow_capital")]
+    pub shadow_capital_usd: f64,
+    #[serde(default = "default_state_path")]
+    pub state_path: String,
+    #[serde(default = "default_fills_path")]
+    pub fills_path: String,
+    #[serde(default = "default_equity_path")]
+    pub equity_path: String,
+    #[serde(default = "default_status_interval")]
+    pub status_log_interval_sec: u64,
+    #[serde(default = "default_state_flush_ms")]
+    pub state_flush_interval_ms: u64,
+    #[serde(default = "default_equity_flush_sec")]
+    pub equity_flush_interval_sec: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RiskConfig {
+    #[serde(default = "default_daily_loss")]
+    pub max_daily_loss_usd: f64,
+    #[serde(default = "default_gross_notional")]
+    pub max_total_gross_notional_usd: f64,
+    #[serde(default = "default_stale_ms")]
+    pub max_book_stale_ms: i64,
+    #[serde(default = "default_hard_stop_bps")]
+    pub hard_stop_loss_bps: f64,
+    /// Freeze symbol opening quotes for N seconds after a hard-stop flatten (prevents re-entering freight trains!)
+    #[serde(default = "default_hard_stop_cd_sec")]
+    pub hard_stop_cooldown_sec: i64,
+    /// `<= 0.0` disables time-based Taker flatten (100% pure-Maker mode matching 0x215df04b).
+    #[serde(default)]
+    pub max_hold_sec: f64,
+    #[serde(default = "default_true")]
+    pub allow_emergency_ioc: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct QuotaConfig {
+    #[serde(default = "default_poll_sec")]
+    pub poll_interval_sec: u64,
+    #[serde(default = "default_soft_pct")]
+    pub soft_usage_pct: f64,
+    #[serde(default = "default_hard_reserve")]
+    pub hard_reserve_requests: u64,
+    #[serde(default = "default_throttle_mult")]
+    pub throttle_multiplier: f64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ShadowConfig {
+    #[serde(default = "default_latency_ms")]
+    pub order_latency_ms: i64,
+    #[serde(default = "default_queue_frac")]
+    pub join_queue_fraction: f64,
+    #[serde(default)]
+    pub allow_strict_book_cross: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TrackConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// When true, operates in `0x7ec66f20` outer-layer Spike-Catcher mode:
+    /// opens `spike_entry_offset_bps` outside Fair Value and unwinds tightly near Fair Value!
+    #[serde(default)]
+    pub spike_catcher: bool,
+    pub clip_notional_usd: f64,
+    pub max_sym_notional_usd: f64,
+    pub min_entry_spread_bps: f64,
+    pub min_half_spread_bps: f64,
+    #[serde(default = "default_spike_offset")]
+    pub spike_entry_offset_bps: f64,
+    #[serde(default = "default_exit_edge")]
+    pub exit_target_edge_bps: f64,
+    pub edge_bps: f64,
+    pub vol_mult: f64,
+    pub step_inside_spread_bps: f64,
+    pub inv_skew_bps: f64,
+    pub exit_tighten_start_sec: f64,
+    pub exit_tighten_full_sec: f64,
+    pub toxic_pull_bps: f64,
+    pub toxic_cooldown_ms: i64,
+    #[serde(default = "default_post_fill_cd")]
+    pub post_fill_cooldown_ms: i64,
+    /// Pause new opening quotes if `|maker_mid / fair_px - 1| > max_dislocation_bps` (0 = disabled).
+    #[serde(default)]
+    pub max_dislocation_bps: f64,
+    pub min_requote_ms: i64,
+    pub requote_deadband_bps: f64,
+    pub basis_fast_halflife_sec: f64,
+    pub basis_slow_halflife_sec: f64,
+    pub symbols: Vec<String>,
+    /// Optional mapping from Maker canonical symbol -> Leader canonical symbol (e.g. ANTH -> ANT).
+    #[serde(default)]
+    pub leader_overrides: HashMap<String, String>,
+}
+
+fn default_shadow_capital() -> f64 { 3500.0 }
+fn default_state_path() -> String { "logs/mm/state.json".into() }
+fn default_fills_path() -> String { "logs/mm/fills.jsonl".into() }
+fn default_equity_path() -> String { "logs/mm/equity.jsonl".into() }
+fn default_status_interval() -> u64 { 30 }
+fn default_state_flush_ms() -> u64 { 2000 }
+fn default_equity_flush_sec() -> u64 { 60 }
+fn default_daily_loss() -> f64 { 45.0 }
+fn default_gross_notional() -> f64 { 3500.0 }
+fn default_stale_ms() -> i64 { 6000 }
+fn default_hard_stop_bps() -> f64 { 75.0 }
+fn default_hard_stop_cd_sec() -> i64 { 600 }
+fn default_poll_sec() -> u64 { 15 }
+fn default_soft_pct() -> f64 { 0.80 }
+fn default_hard_reserve() -> u64 { 300 }
+fn default_throttle_mult() -> f64 { 3.0 }
+fn default_latency_ms() -> i64 { 18 }
+fn default_queue_frac() -> f64 { 1.0 }
+fn default_spike_offset() -> f64 { 9.0 }
+fn default_exit_edge() -> f64 { 0.40 }
+fn default_post_fill_cd() -> i64 { 3000 }
+fn default_true() -> bool { true }
+
+fn default_disabled_track() -> TrackConfig {
+    TrackConfig {
+        enabled: false,
+        spike_catcher: true,
+        clip_notional_usd: 150.0,
+        max_sym_notional_usd: 450.0,
+        min_entry_spread_bps: 0.0,
+        min_half_spread_bps: 0.80,
+        spike_entry_offset_bps: 7.5,
+        exit_target_edge_bps: 0.40,
+        edge_bps: 0.40,
+        vol_mult: 1.0,
+        step_inside_spread_bps: 2.2,
+        inv_skew_bps: 3.0,
+        exit_tighten_start_sec: 12.0,
+        exit_tighten_full_sec: 75.0,
+        toxic_pull_bps: 3.5,
+        toxic_cooldown_ms: 2000,
+        post_fill_cooldown_ms: 4000,
+        max_dislocation_bps: 0.0,
+        min_requote_ms: 1200,
+        requote_deadband_bps: 2.5,
+        basis_fast_halflife_sec: 15.0,
+        basis_slow_halflife_sec: 90.0,
+        symbols: vec![],
+        leader_overrides: HashMap::new(),
+    }
+}
+
+impl MmConfig {
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read MM config {}", path.display()))?;
+        let cfg: Self = toml::from_str(&raw)
+            .with_context(|| format!("failed to parse MM config {}", path.display()))?;
+        Ok(cfg)
+    }
+}

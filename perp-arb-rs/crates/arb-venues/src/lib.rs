@@ -1,16 +1,21 @@
 pub mod arcus;
+pub mod backpack;
 pub mod base58;
 pub mod binance;
 pub mod bulk;
+pub mod codec;
 pub mod hyperliquid;
 pub mod lighter;
+pub mod ondo;
 pub mod popdex;
 pub mod traits;
 
 pub use arcus::{ArcusAdapter, ArcusSigner};
+pub use backpack::{signer::BackpackSigner, BackpackAdapter};
 pub use binance::BinanceFuturesLeader;
 pub use bulk::{signer::BulkSigner, BulkAdapter};
 pub use hyperliquid::{signer::HlSigner, HyperliquidAdapter};
 pub use lighter::{ffi::LighterFfiSigner, LighterRateLimiter, LighterRhAdapter};
+pub use ondo::{OndoAdapter, OndoSigner};
 pub use popdex::{NonceParity, PopDexAdapter, PopDexSigner, POPDEX_MAINNET_CHAIN_ID};
 pub use traits::*;

@@ -392,6 +392,41 @@ impl ArcusAdapter {
                     .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok())))
                     .map(|ppm| ppm / 100.0)
                     .unwrap_or(4.5);
+                let mut tick_tiers: Vec<(f64, f64)> = m
+                    .get("tickTiers")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        let mut tiers: Vec<(f64, f64)> = arr
+                            .iter()
+                            .filter_map(|row| {
+                                let t = row.get("tick").and_then(|v| {
+                                    v.as_f64()
+                                        .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+                                })?;
+                                if t <= 0.0 || !t.is_finite() {
+                                    return None;
+                                }
+                                let up_to = row
+                                    .get("upToPrice")
+                                    .and_then(|v| {
+                                        v.as_f64().or_else(|| {
+                                            v.as_str().and_then(|s| s.parse::<f64>().ok())
+                                        })
+                                    })
+                                    .unwrap_or(f64::INFINITY);
+                                Some((up_to, t))
+                            })
+                            .collect();
+                        tiers.sort_by(|a, b| {
+                            a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        tiers
+                    })
+                    .unwrap_or_default();
+                if tick_tiers.len() == 1 && (tick_tiers[0].1 - tick).abs() <= 1e-12 {
+                    tick_tiers.clear();
+                }
+                let tier_cnt = tick_tiers.len();
                 let spec = InstrumentSpec {
                     venue: VenueId::Arcus,
                     symbol: sym.clone(),
@@ -407,6 +442,7 @@ impl ArcusAdapter {
                     taker_fee_bps,
                     max_leverage: if imf > 0.0 { 1.0 / imf } else { 10.0 },
                     use_hl_sigfig: false,
+                    tick_tiers,
                 };
                 self.specs
                     .write()
@@ -418,8 +454,8 @@ impl ArcusAdapter {
                 self.market_to_sym.write().insert(mname.clone(), sym.clone());
                 self.sym_to_market.write().insert(sym.clone(), mname.clone());
                 info!(
-                    "[arcus] loaded {} -> {} id={} tick={} step={} min_ntl=${} fee={:.2}/{:.2}bp",
-                    sym, mname, mid, tick_str, step_str, min_ntl, maker_fee_bps, taker_fee_bps
+                    "[arcus] loaded {} -> {} id={} tick={} tiers={} step={} min_ntl=${} fee={:.2}/{:.2}bp",
+                    sym, mname, mid, tick_str, tier_cnt, step_str, min_ntl, maker_fee_bps, taker_fee_bps
                 );
                 loaded.push(sym.clone());
             } else {

@@ -20,10 +20,10 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
 pub const BINANCE_F_REST_URL: &str = "https://fapi.binance.com";
-pub const BINANCE_F_WS_URL: &str = "wss://fstream.binance.com/stream";
+pub const BINANCE_F_WS_URL: &str = "wss://fstream.binance.com/ws";
 
 /// Ultra-low-latency read-only Binance USD-M Futures `bookTicker` Leader feed (~5.6ms in Tokyo).
-/// Supplies primary crypto price discovery 100-600ms ahead of Hyperliquid & Lighter-RH.
+/// Supplies primary crypto price discovery 100-750ms ahead of Hyperliquid & PopDEX.
 pub struct BinanceFuturesLeader {
     http: Client,
     books: SharedBooks,
@@ -32,8 +32,9 @@ pub struct BinanceFuturesLeader {
     pair_to_sym: RwLock<HashMap<String, String>>,
     /// e.g. "BTC" -> "BTCUSDT"
     sym_to_pair: RwLock<HashMap<String, String>>,
-    /// Coalesce sub-tick L1 size flicker: emit immediately on >=0.15bp microprice move or >=25ms elapsed
-    last_emit: Mutex<HashMap<String, (f64, i64)>>,
+    /// Coalesce sub-tick L1 size flicker: (bid_px, ask_px, micro, recv_ts_us).
+    /// Only updates `self.books` immediately on price tick change or >=50ms elapsed (~90% less write-lock traffic!).
+    last_emit: Mutex<HashMap<String, (f64, f64, f64, i64)>>,
     ws_ready: AtomicBool,
 }
 
@@ -104,14 +105,29 @@ impl BinanceFuturesLeader {
 
         let mut loaded = Vec::new();
         for (sym, ov) in symbols {
-            let pair = ov
+            let sym_up = sym.to_uppercase();
+            let candidate = ov
                 .clone()
-                .unwrap_or_else(|| format!("{}USDT", sym.to_uppercase()))
+                .unwrap_or_else(|| format!("{sym_up}USDT"))
                 .to_uppercase();
-            if !active_pairs.is_empty() && !active_pairs.contains_key(&pair) {
-                warn!("[binance-f] perpetual {} not found TRADING", pair);
-                continue;
-            }
+            let pair = if active_pairs.is_empty() || active_pairs.contains_key(&candidate) {
+                candidate
+            } else {
+                // Support 1000-unit Binance perpetual aliases (e.g. kPEPE -> 1000PEPEUSDT, PEPE -> 1000PEPEUSDT)
+                let stripped = sym_up
+                    .strip_prefix('K')
+                    .or_else(|| sym_up.strip_prefix("1000"))
+                    .unwrap_or(&sym_up);
+                let alt_1000 = format!("1000{stripped}USDT");
+                let alt_plain = format!("{stripped}USDT");
+                if active_pairs.contains_key(&alt_1000) {
+                    alt_1000
+                } else if active_pairs.contains_key(&alt_plain) {
+                    alt_plain
+                } else {
+                    continue;
+                }
+            };
             let (pdec, qdec) = active_pairs.get(&pair).copied().unwrap_or((4, 3));
             let spec = InstrumentSpec {
                 venue: VenueId::BinanceF,
@@ -128,6 +144,7 @@ impl BinanceFuturesLeader {
                 taker_fee_bps: 5.0,
                 max_leverage: 20.0,
                 use_hl_sigfig: false,
+                tick_tiers: Vec::new(),
             };
             self.specs
                 .write()
@@ -138,12 +155,13 @@ impl BinanceFuturesLeader {
                 .or_insert_with(OrderBook::new);
             self.pair_to_sym.write().insert(pair.clone(), sym.clone());
             self.sym_to_pair.write().insert(sym.clone(), pair.clone());
-            info!(
-                "[binance-f] loaded {} -> {} (pdec={} qdec={})",
-                sym, pair, pdec, qdec
-            );
             loaded.push(sym.clone());
         }
+        info!(
+            "[binance-f] loaded {}/{} crypto leader bookTicker feeds",
+            loaded.len(),
+            symbols.len()
+        );
         Ok(loaded)
     }
 
@@ -166,17 +184,37 @@ impl BinanceFuturesLeader {
                 if streams.is_empty() {
                     return;
                 }
-                let url = format!("{BINANCE_F_WS_URL}?streams={}", streams.join("/"));
-                match tokio_tungstenite::connect_async(&url).await {
+                match tokio_tungstenite::connect_async(BINANCE_F_WS_URL).await {
                     Ok((ws_stream, _)) => {
                         backoff_ms = 500;
+                        let (mut sink, mut read) = ws_stream.split();
+                        // Subscribe via JSON frames in chunks of 40 (avoids URL length limits for 80-200 streams)
+                        let mut sub_ok = true;
+                        for (idx, chunk) in streams.chunks(40).enumerate() {
+                            let sub_msg = serde_json::json!({
+                                "method": "SUBSCRIBE",
+                                "params": chunk,
+                                "id": idx + 1,
+                            });
+                            if let Err(e) = sink.send(Message::Text(sub_msg.to_string())).await {
+                                warn!("[binance-f] WS subscribe send error: {}", e);
+                                sub_ok = false;
+                                break;
+                            }
+                            if idx > 0 {
+                                tokio::time::sleep(Duration::from_millis(120)).await;
+                            }
+                        }
+                        if !sub_ok {
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                            continue;
+                        }
                         info!(
-                            "[binance-f] WS connected ({} bookTicker streams)",
+                            "[binance-f] WS connected ({} bookTicker streams via JSON SUBSCRIBE)",
                             streams.len()
                         );
                         this.ws_ready.store(true, Ordering::SeqCst);
                         let _ = market_tx.send(MarketEvent::StreamUp(VenueId::BinanceF));
-                        let (mut sink, mut read) = ws_stream.split();
                         let mut ping_iv = tokio::time::interval(Duration::from_secs(20));
                         ping_iv.tick().await;
 
@@ -252,30 +290,37 @@ impl BinanceFuturesLeader {
         } else {
             0.5 * (bid_px + ask_px)
         };
-        {
+        // Update shared book IMMEDIATELY on any bid/ask price change or >=50ms elapsed
+        // (avoids ~90% of `books.write()` lock traffic from pure L1 queue-size flicker while keeping 0ms price latency!).
+        let (should_update_book, should_emit) = {
+            let mut map = self.last_emit.lock();
+            match map.get(&sym).copied() {
+                Some((prev_b, prev_a, prev_m, prev_t)) => {
+                    let px_changed =
+                        (bid_px - prev_b).abs() > 1e-12 || (ask_px - prev_a).abs() > 1e-12;
+                    let micro_moved =
+                        prev_m > 0.0 && ((micro / prev_m - 1.0).abs() * 1e4) >= 0.15;
+                    let stale_book = recv_ts - prev_t >= 50_000;
+                    let stale_emit = recv_ts - prev_t >= 25_000;
+                    let upd = px_changed || stale_book;
+                    let emit = px_changed || micro_moved || stale_emit;
+                    if upd || emit {
+                        map.insert(sym.clone(), (bid_px, ask_px, micro, recv_ts));
+                    }
+                    (upd, emit)
+                }
+                None => {
+                    map.insert(sym.clone(), (bid_px, ask_px, micro, recv_ts));
+                    (true, true)
+                }
+            }
+        };
+        if should_update_book {
             let mut books = self.books.write();
             if let Some(b) = books.get_mut(&(VenueId::BinanceF, sym.clone())) {
                 b.apply_snapshot(vec![(bid_px, bid_sz)], vec![(ask_px, ask_sz)], seq);
             }
         }
-        // Emit immediately on any meaningful microprice move (>=0.15bp) or every >=25ms;
-        // suppresses 1,000Hz sub-tick L1 queue-size flicker without adding latency to real moves!
-        let should_emit = {
-            let mut map = self.last_emit.lock();
-            match map.get(&sym).copied() {
-                Some((prev_m, prev_t))
-                    if prev_m > 0.0
-                        && ((micro / prev_m - 1.0).abs() * 1e4) < 0.15
-                        && recv_ts - prev_t < 25_000 =>
-                {
-                    false
-                }
-                _ => {
-                    map.insert(sym.clone(), (micro, recv_ts));
-                    true
-                }
-            }
-        };
         if should_emit {
             let _ = market_tx.send(MarketEvent::BookUpdated {
                 venue: VenueId::BinanceF,

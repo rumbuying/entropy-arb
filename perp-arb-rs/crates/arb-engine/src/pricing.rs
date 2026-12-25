@@ -646,6 +646,7 @@ mod tests {
             taker_fee_bps: taker_fee,
             max_leverage: 10.0,
             use_hl_sigfig: false,
+            tick_tiers: Vec::new(),
         }
     }
 

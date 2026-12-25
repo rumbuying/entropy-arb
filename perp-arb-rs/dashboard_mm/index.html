@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>entropy · hl-mm 超短线纯 Maker 做市</title>
+<script>
+(function () {
+  try {
+    var t = localStorage.getItem("entropy-theme") || localStorage.getItem("arb-rs-theme");
+    if (t === "dark") document.documentElement.classList.add("dark");
+  } catch (e) {}
+})();
+</script>
+<style>
+  :root {
+    --bg:#f6f8fb; --header-bg:rgba(255,255,255,.86); --panel:#fff; --panel-soft:#f8fafd; --panel-hover:#f2f6fc;
+    --border:#e7ecf3; --border-strong:#d5dde8; --line:#eef2f7;
+    --shadow:0 1px 2px rgba(15,23,42,.03), 0 8px 24px rgba(15,23,42,.035);
+    --text:#0f172a; --dim:#526071; --muted:#8b98a9;
+    --accent:#0d9488; --accent-soft:rgba(13,148,136,.10);
+    --green:#059669; --green-soft:rgba(5,150,105,.10);
+    --red:#dc2626; --red-soft:rgba(220,38,38,.10);
+    --yellow:#b45309; --yellow-soft:rgba(217,119,6,.11);
+    --blue:#2563eb; --blue-soft:rgba(37,99,235,.10);
+    --purple:#7c3aed; --purple-soft:rgba(124,58,237,.10);
+    --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Inter","PingFang SC",sans-serif;
+    --mono:"SF Mono","JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;
+    --radius:12px;
+  }
+  html.dark {
+    --bg:#0b0e13; --header-bg:rgba(15,19,27,.86); --panel:#111620; --panel-soft:#0d1119; --panel-hover:#171d2a;
+    --border:#1e2533; --border-strong:#2c3649; --line:#181f2c;
+    --shadow:0 1px 2px rgba(0,0,0,.28), 0 8px 24px rgba(0,0,0,.22);
+    --text:#e6ebf2; --dim:#94a3b8; --muted:#64748b;
+    --accent:#2dd4bf; --accent-soft:rgba(45,212,191,.13);
+    --green:#34d399; --green-soft:rgba(52,211,153,.13);
+    --red:#f87171; --red-soft:rgba(248,113,113,.13);
+    --yellow:#fbbf24; --yellow-soft:rgba(251,191,36,.13);
+    --blue:#60a5fa; --blue-soft:rgba(96,165,250,.13);
+    --purple:#a78bfa; --purple-soft:rgba(167,139,250,.13);
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:13px/1.5 var(--sans); -webkit-font-smoothing:antialiased; }
+  a { color:inherit; text-decoration:none; }
+  header {
+    display:flex; align-items:center; gap:10px; flex-wrap:wrap;
+    min-height:54px; padding:8px 22px; border-bottom:1px solid var(--border);
+    background:var(--header-bg); backdrop-filter:blur(14px); position:sticky; top:0; z-index:20;
+  }
+  .back { font-size:12px; color:var(--dim); padding:4px 9px; border-radius:7px; border:1px solid var(--border); background:var(--panel); }
+  .back:hover { color:var(--text); border-color:var(--border-strong); }
+  .spacer { flex:1; }
+  .pill {
+    display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border-radius:999px;
+    font-size:11.5px; font-weight:500; font-family:var(--mono); background:var(--panel-soft); border:1px solid var(--border);
+  }
+  .pill .dot { width:6px; height:6px; border-radius:50%; background:var(--muted); }
+  .pill.on { background:var(--green-soft); border-color:transparent; color:var(--green); }
+  .pill.on .dot { background:var(--green); }
+  .pill.info { background:var(--blue-soft); border-color:transparent; color:var(--blue); }
+  .pill.info .dot { background:var(--blue); }
+  .pill.warn { background:var(--yellow-soft); border-color:transparent; color:var(--yellow); }
+  .pill.warn .dot { background:var(--yellow); }
+  .pill.bad { background:var(--red-soft); border-color:transparent; color:var(--red); }
+  .pill.bad .dot { background:var(--red); }
+  .btn { background:var(--panel); color:var(--dim); border:1px solid var(--border); border-radius:7px; padding:5px 10px; font-size:12px; cursor:pointer; }
+  .btn:hover { color:var(--text); border-color:var(--border-strong); }
+  main { max-width:1360px; margin:0 auto; padding:18px 22px 44px; }
+  .grid-5 { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:13px; margin-bottom:14px; }
+  .grid-3 { display:grid; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); gap:14px; margin-bottom:14px; }
+  @media (max-width:1160px) { .grid-5 { grid-template-columns:repeat(2,minmax(0,1fr)); } .grid-3 { grid-template-columns:1fr; } }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:var(--radius); padding:15px 17px; box-shadow:var(--shadow); margin-bottom:14px; }
+  .grid-5 .card, .grid-3 .card { margin-bottom:0; }
+  .card-title { display:flex; align-items:center; justify-content:space-between; font-size:12px; font-weight:600; color:var(--dim); margin-bottom:8px; }
+  .big { font-family:var(--mono); font-size:23px; font-weight:600; font-variant-numeric:tabular-nums; }
+  .sub { margin-top:6px; font-size:11.5px; color:var(--dim); display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; font-family:var(--mono); }
+  .pos { color:var(--green); } .neg { color:var(--red); } .warn-c { color:var(--yellow); } .muted { color:var(--muted); }
+  .mono { font-family:var(--mono); font-variant-numeric:tabular-nums; }
+  .scroll { overflow-x:auto; max-height:440px; overflow-y:auto; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th, td { padding:7px 9px; border-bottom:1px solid var(--line); text-align:left; white-space:nowrap; }
+  th { color:var(--muted); font-weight:500; font-size:11px; background:var(--panel); position:sticky; top:0; z-index:2; }
+  tbody tr:hover { background:var(--panel-hover); }
+  .num { text-align:right; font-family:var(--mono); font-variant-numeric:tabular-nums; }
+  .tag { display:inline-block; padding:1px 6px; border-radius:4px; font-size:10.5px; font-weight:500; }
+  .tag.io { background:var(--purple-soft); color:var(--purple); }
+  .tag.alt { background:var(--blue-soft); color:var(--blue); }
+  .tag.xyz { background:var(--accent-soft); color:var(--accent); }
+  .tag.buy { background:var(--green-soft); color:var(--green); }
+  .tag.sell { background:var(--red-soft); color:var(--red); }
+  .banner {
+    background:var(--blue-soft); border:1px solid var(--border); color:var(--text);
+    border-radius:10px; padding:10px 14px; font-size:12px; margin-bottom:14px;
+    display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;
+  }
+  .tabs { display:flex; gap:6px; }
+  .tab { padding:3px 9px; border-radius:6px; border:1px solid var(--border); background:var(--panel-soft); color:var(--dim); font-size:11.5px; cursor:pointer; }
+  .tab.active { background:var(--accent-soft); border-color:transparent; color:var(--accent); font-weight:600; }
+  svg.chart { width:100%; height:145px; display:block; }
+</style>
+</head>
+<body>
+<header>
+  <a class="back" href="/">← 服务目录</a>
+  <b style="font-size:14.5px;">hl-mm 超短线纯 Maker 做市</b>
+  <span id="pMode" class="pill info"><span class="dot"></span>加载中</span>
+  <span id="pSvc" class="pill"><span class="dot"></span>引擎 --</span>
+  <span id="pUptime" class="pill">--</span>
+  <span class="spacer"></span>
+  <a class="btn" href="/arb/ops">⚙️ 运维管理</a>
+  <button class="btn" onclick="refresh()">刷新</button>
+  <button class="btn" id="themeBtn" onclick="toggleTheme()">切换深色</button>
+</header>
+
+<main>
+  <div id="modeBanner" class="banner">
+    <span><b>v2.2 双轨纯外盘锚定 Maker：</b>Track 1 (<code>0x215df04b</code> · <code>io:*</code> 0.30bp 锚定 <code>xyz:*</code>) + Track 2 (<code>0x7ec66f20</code> · 精选 6 币 Binance 外盘 7bp 接针回归 · 低配额版)。</span>
+    <span id="liveHint" class="mono muted">SHADOW v2.2 纯实盘逐笔成交仿真（已停用无外盘 Track 3 · 目标 req/$v &lt; 0.50）</span>
+  </div>
+
+  <section class="grid-5">
+    <div class="card">
+      <div class="card-title"><span>累计净盈亏 / 最大回撤</span><span id="kCap" class="mono muted">$3,500 基准</span></div>
+      <div id="kNet" class="big">$0.00</div>
+      <div id="kNetSub" class="sub"><span>已实现 $0.00</span><span>手续费 $0.00</span></div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>成交笔数 / Maker 占比</span><span id="kVol" class="mono muted">量 $0</span></div>
+      <div id="kFills" class="big">0 笔</div>
+      <div id="kFillSub" class="sub"><span>往返 0</span><span>胜率 --%</span></div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>Markout 阿尔法 (5s/15s/60s)</span><span id="kToxic" class="mono muted">毒流撤单 0</span></div>
+      <div id="kMk15" class="big">+0.00 bp</div>
+      <div id="kMkSub" class="sub"><span>5s +0.00bp</span><span>60s +0.00bp</span></div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>周转速度 / 当前库存敞口</span><span id="kGross" class="mono muted">库存 $0</span></div>
+      <div id="kHold" class="big">0.0s</div>
+      <div id="kHoldSub" class="sub"><span>P50 0.0s</span><span>P95 0.0s</span></div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>HL 配额效率 (req/$1量)</span><span id="kQuotaSt" class="mono muted">上限 1.00</span></div>
+      <div id="kQuota" class="big">0.00</div>
+      <div id="kQuotaSub" class="sub"><span>批量请求 0</span><span>目标 &lt;0.50</span></div>
+    </div>
+  </section>
+
+  <section class="grid-3" id="trackCards"></section>
+
+  <div class="card">
+    <div class="card-title">
+      <span>净值 / 累计净 PnL 曲线（分钟级采样）</span>
+      <span id="curveMeta" class="mono muted">--</span>
+    </div>
+    <svg id="pnlChart" class="chart" viewBox="0 0 900 145" preserveAspectRatio="none"></svg>
+  </div>
+
+  <div class="card">
+    <div class="card-title">
+      <span>双轨实时盘口、报价与微结构监控矩阵</span>
+      <div class="tabs">
+        <button class="tab active" onclick="setFilter('all', this)">全部</button>
+        <button class="tab" onclick="setFilter('io-maker', this)">Track 1 · io↔xyz (0.3bp)</button>
+        <button class="tab" onclick="setFilter('alt-spike', this)">Track 2 · HL接针 (1.5bp)</button>
+      </div>
+    </div>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>标的 / 轨道</th>
+            <th>状态</th>
+            <th class="num">点差</th>
+            <th class="num">外盘基差</th>
+            <th class="num">我方 Bid / Ask</th>
+            <th class="num">当前库存 / 持仓</th>
+            <th class="num">成交 / 量</th>
+            <th class="num">5s / 15s / 60s Markout</th>
+            <th class="num">P50周转</th>
+            <th class="num">毒流急撤</th>
+            <th class="num">净 PnL</th>
+          </tr>
+        </thead>
+        <tbody id="symBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">
+      <span>最近成交明细（实时逐笔队列 / 实盘成交记录）</span>
+      <span id="fillCntNote" class="mono muted">最近 80 笔</span>
+    </div>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>时间 (CST)</th>
+            <th>轨道</th>
+            <th>标的</th>
+            <th>方向</th>
+            <th class="num">成交价</th>
+            <th class="num">名义额</th>
+            <th class="num">费率</th>
+            <th>触发方式</th>
+            <th class="num">持仓时长</th>
+            <th class="num">已实现 PnL</th>
+          </tr>
+        </thead>
+        <tbody id="fillBody"></tbody>
+      </table>
+    </div>
+  </div>
+</main>
+
+<script>
+let curFilter = 'all';
+let lastData = null;
+
+const fmtUsd = (v, d=2) => (v < 0 ? '-$' : '$') + Math.abs(v || 0).toLocaleString('en-US', {minimumFractionDigits:d, maximumFractionDigits:d});
+const fmtSign = (v, d=3) => (v >= 0 ? '+$' : '-$') + Math.abs(v || 0).toLocaleString('en-US', {minimumFractionDigits:d, maximumFractionDigits:d});
+const fmtBp = (v) => (v >= 0 ? '+' : '') + (v || 0).toFixed(2) + 'bp';
+const fmtPx = (v) => {
+  if (!v) return '--';
+  if (v >= 100) return v.toFixed(2);
+  if (v >= 1) return v.toFixed(4);
+  return v.toFixed(5);
+};
+const fmtTime = (ms) => {
+  const d = new Date(ms + 8 * 3600 * 1000);
+  const p = n => String(n).padStart(2, '0');
+  return `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
+};
+const fmtDur = (s) => {
+  if (!s || s < 0) return '0m';
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+  return h > 0 ? `${h}h ${m}m` : `${m}m ${s % 60}s`;
+};
+
+function syncTheme() {
+  const d = document.documentElement.classList.contains('dark');
+  document.getElementById('themeBtn').textContent = d ? '切换浅色' : '切换深色';
+}
+function toggleTheme() {
+  const d = document.documentElement.classList.toggle('dark');
+  try { localStorage.setItem('entropy-theme', d ? 'dark' : 'light'); } catch (e) {}
+  syncTheme();
+}
+syncTheme();
+
+function setFilter(f, btn) {
+  curFilter = f;
+  document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  if (lastData) renderSymbols(lastData.state.symbols || []);
+}
+
+function renderChart(curve) {
+  const svg = document.getElementById('pnlChart');
+  if (!curve || curve.length < 2) {
+    svg.innerHTML = '<text x="450" y="75" text-anchor="middle" fill="var(--muted)" font-size="12">等待 2 分钟以上净值采样点生成曲线...</text>';
+    document.getElementById('curveMeta').textContent = `${(curve||[]).length} 个采样点`;
+    return;
+  }
+  const vals = curve.map(p => p.net_pnl_usd || 0);
+  let mn = Math.min(0, ...vals), mx = Math.max(0.05, ...vals);
+  const span = Math.max(mx - mn, 0.05);
+  const pad = span * 0.12;
+  mn -= pad; mx += pad;
+  const W = 900, H = 145;
+  const xAt = i => (i / (curve.length - 1)) * (W - 20) + 10;
+  const yAt = v => H - 14 - ((v - mn) / (mx - mn)) * (H - 28);
+  const pts = curve.map((p, i) => `${xAt(i).toFixed(1)},${yAt(p.net_pnl_usd||0).toFixed(1)}`).join(' ');
+  const y0 = yAt(0);
+  const last = vals[vals.length - 1];
+  const col = last >= 0 ? 'var(--green)' : 'var(--red)';
+  svg.innerHTML = `
+    <line x1="10" y1="${y0.toFixed(1)}" x2="${W-10}" y2="${y0.toFixed(1)}" stroke="var(--border-strong)" stroke-dasharray="4 4"/>
+    <polyline fill="none" stroke="${col}" stroke-width="2.2" points="${pts}"/>
+  `;
+  document.getElementById('curveMeta').textContent = `${curve.length} 点 · 区间 [${fmtSign(Math.min(...vals),2)}, ${fmtSign(Math.max(...vals),2)}]`;
+}
+
+function renderSymbols(syms) {
+  const rows = syms.filter(s => curFilter === 'all' || s.track === curFilter);
+  rows.sort((a, b) => (b.fill_count - a.fill_count) || (b.trades_seen - a.trades_seen) || (b.spread_bps - a.spread_bps));
+  document.getElementById('symBody').innerHTML = rows.map(s => {
+    const tcls = s.track === 'io-maker' ? 'io' : (s.track === 'xyz-spike' ? 'xyz' : 'alt');
+    const tlbl = s.track === 'io-maker' ? 'io↔xyz' : (s.track === 'xyz-spike' ? 'xyz接针' : 'HL接针');
+    const stCls = (s.status === 'quoting' || s.status === 'spike_net' || s.status === 'unloading_inv') ? 'on' : (s.status.includes('toxic') || s.status.includes('cd') ? 'warn' : '');
+    const posStr = Math.abs(s.notional_usd) >= 1
+      ? `<b class="${s.qty>0?'pos':'neg'}">${s.qty>0?'+':''}${fmtUsd(s.qty>0?s.notional_usd:-s.notional_usd,0)}</b> <span class="muted">${s.hold_sec.toFixed(0)}s</span>`
+      : '<span class="muted">空仓</span>';
+    return `<tr>
+      <td><b class="mono">${s.symbol}</b> <span class="tag ${tcls}">${tlbl}</span></td>
+      <td><span class="pill ${stCls}" style="padding:1px 7px;font-size:10.5px;">${s.status}</span></td>
+      <td class="num">${s.spread_bps.toFixed(2)}bp</td>
+      <td class="num">${fmtBp(s.basis_bps)}</td>
+      <td class="num"><span class="pos">${fmtPx(s.quote_bid)}</span> / <span class="neg">${fmtPx(s.quote_ask)}</span></td>
+      <td class="num">${posStr}</td>
+      <td class="num">${s.fill_count} <span class="muted">/ ${fmtUsd(s.volume_usd,0)}</span></td>
+      <td class="num"><span class="${s.markout_5s_bps>=0?'pos':'neg'}">${fmtBp(s.markout_5s_bps)}</span> / <span class="${s.markout_15s_bps>=0?'pos':'neg'}">${fmtBp(s.markout_15s_bps)}</span> / <span class="${s.markout_60s_bps>=0?'pos':'neg'}">${fmtBp(s.markout_60s_bps)}</span></td>
+      <td class="num">${s.hold_p50_sec > 0 ? s.hold_p50_sec.toFixed(1)+'s' : '--'}</td>
+      <td class="num">${s.toxic_pulls}</td>
+      <td class="num ${s.net_pnl_usd>=0?'pos':'neg'}"><b>${fmtSign(s.net_pnl_usd, 3)}</b></td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="11" class="muted">等待盘口连接...</td></tr>';
+}
+
+async function refresh() {
+  try {
+    const r = await fetch('api/state', { cache: 'no-store' });
+    if (!r.ok) return;
+    const d = await r.json();
+    lastData = d;
+    const svc = d.service || {};
+    const st = d.state || {};
+
+    const pSvc = document.getElementById('pSvc');
+    pSvc.className = 'pill ' + (svc.active ? 'on' : 'bad');
+    pSvc.innerHTML = `<span class="dot"></span>引擎 ${svc.active ? '运行中 ('+svc.memory_mb+'M)' : '离线'}`;
+
+    const isLive = st.mode === 'live';
+    const pMode = document.getElementById('pMode');
+    pMode.className = 'pill ' + (isLive ? 'on' : 'info');
+    pMode.innerHTML = `<span class="dot"></span>${isLive ? 'LIVE 实盘' : 'SHADOW 逐笔仿真'}`;
+    document.getElementById('pUptime').textContent = `运行 ${fmtDur(st.uptime_sec || 0)}`;
+
+    const net = st.total_net_pnl_usd || 0;
+    const kNet = document.getElementById('kNet');
+    kNet.textContent = fmtSign(net, 3);
+    kNet.className = 'big ' + (net >= 0 ? 'pos' : 'neg');
+    document.getElementById('kCap').textContent = `回撤 $${(st.max_drawdown_usd||0).toFixed(2)}`;
+    document.getElementById('kNetSub').innerHTML = `<span>已实现 ${fmtSign(st.total_realized_pnl_usd||0,3)}</span><span>浮盈 ${fmtSign(st.total_unrealized_pnl_usd||0,3)} · 费 $${(st.total_fees_usd||0).toFixed(3)}</span>`;
+
+    const mkRatio = st.total_fills > 0 ? ((st.total_maker_fills / st.total_fills) * 100).toFixed(1) : '100.0';
+    document.getElementById('kFills').textContent = `${st.total_fills || 0} 笔 (${mkRatio}%)`;
+    document.getElementById('kVol').textContent = `量 ${fmtUsd(st.total_volume_usd || 0, 0)}`;
+    document.getElementById('kFillSub').innerHTML = `<span>往返 ${st.total_roundtrips || 0}</span><span>胜率 ${(st.win_rate_pct||0).toFixed(1)}%</span>`;
+
+    const m15 = st.overall_markout_15s_bps || 0;
+    const kMk = document.getElementById('kMk15');
+    kMk.textContent = fmtBp(m15);
+    kMk.className = 'big ' + (m15 >= 0 ? 'pos' : 'neg');
+    document.getElementById('kToxic').textContent = `毒流急撤 ${st.total_toxic_pulls || 0}`;
+    document.getElementById('kMkSub').innerHTML = `<span>5s ${fmtBp(st.overall_markout_5s_bps||0)}</span><span>60s ${fmtBp(st.overall_markout_60s_bps||0)}</span>`;
+
+    document.getElementById('kHold').textContent = `${(st.hold_p50_sec||0).toFixed(1)}s`;
+    document.getElementById('kGross').textContent = `库存 ${fmtUsd(st.total_gross_notional_usd||0, 0)}`;
+    document.getElementById('kHoldSub').innerHTML = `<span>P50 ${(st.hold_p50_sec||0).toFixed(1)}s</span><span>P95 ${(st.hold_p95_sec||0).toFixed(1)}s</span>`;
+
+    const q = st.quota || {};
+    const rdv = q.session_reqs_per_dollar_vol || 0;
+    const kQ = document.getElementById('kQuota');
+    kQ.textContent = rdv.toFixed(2);
+    kQ.className = 'big ' + (rdv <= 0.6 ? 'pos' : (rdv <= 1.0 ? 'warn-c' : 'neg'));
+    document.getElementById('kQuotaSub').innerHTML = `<span>请求 ${(q.session_requests||0).toLocaleString()}</span><span>${q.live_polled ? `HL ${q.hl_used}/${q.hl_cap}` : '批量合并 2:1'}</span>`;
+
+    // Track cards (active tracks only)
+    document.getElementById('trackCards').innerHTML = (st.tracks || []).filter(t => t.symbols_loaded > 0).map(t => {
+      const title = t.track === 'io-maker'
+        ? 'Track 1 · io:* 纯 Maker (0.30bp)'
+        : (t.track === 'xyz-spike'
+          ? 'Track 3 · xyz:* 薄盘接针 (0.30bp)'
+          : 'Track 2 · HL Main 外盘接针 (1.50bp)');
+      return `<div class="card">
+        <div class="card-title">
+          <span>${title}</span>
+          <span class="pill ${t.symbols_quoting>0?'on':'info'}">${t.symbols_quoting}/${t.symbols_loaded} 挂单中</span>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:8px;font-family:var(--mono);font-size:12px;">
+          <div><div class="muted" style="font-size:11px;">净 PnL / Maker率</div><b class="${t.net_pnl_usd>=0?'pos':'neg'}">${fmtSign(t.net_pnl_usd,3)}</b> <span class="muted">(${t.maker_ratio_pct.toFixed(0)}%)</span></div>
+          <div><div class="muted" style="font-size:11px;">成交 / 交易量</div><b>${t.fills} · ${fmtUsd(t.volume_usd,0)}</b></div>
+          <div><div class="muted" style="font-size:11px;">5s / 15s Markout</div><b class="${t.markout_15s_bps>=0?'pos':'neg'}">${fmtBp(t.markout_5s_bps)} / ${fmtBp(t.markout_15s_bps)}</b></div>
+          <div><div class="muted" style="font-size:11px;">req/$1量 · 库存</div><b>${t.reqs_per_dollar_vol.toFixed(2)} · ${fmtUsd(t.gross_notional_usd,0)}</b></div>
+        </div>
+      </div>`;
+    }).join('');
+
+    renderChart(d.equity_curve || []);
+    renderSymbols(st.symbols || []);
+
+    const fills = d.fills || [];
+    document.getElementById('fillCntNote').textContent = `最近 ${fills.length} 笔`;
+    document.getElementById('fillBody').innerHTML = fills.map(f => `
+      <tr>
+        <td class="mono">${fmtTime(f.ts_ms)}</td>
+        <td><span class="tag ${f.track==='io-maker'?'io':(f.track==='xyz-spike'?'xyz':'alt')}">${f.track==='io-maker'?'io↔xyz':(f.track==='xyz-spike'?'xyz接针':'HL接针')}</span></td>
+        <td class="mono"><b>${f.symbol}</b></td>
+        <td><span class="tag ${f.side==='BUY'?'buy':'sell'}">${f.side}</span></td>
+        <td class="num">${fmtPx(f.price)}</td>
+        <td class="num">${fmtUsd(f.notional_usd, 1)}</td>
+        <td class="num">${(f.fee_bps||0).toFixed(2)}bp</td>
+        <td class="mono muted">${f.trigger}</td>
+        <td class="num">${f.hold_sec != null ? f.hold_sec.toFixed(1)+'s' : '--'}</td>
+        <td class="num ${f.rpnl_usd>=0?'pos':'neg'}">${f.rpnl_usd ? fmtSign(f.rpnl_usd, 3) : '--'}</td>
+      </tr>
+    `).join('') || '<tr><td colspan="10" class="muted">等待真实逐笔成交触发仿真成交...</td></tr>';
+  } catch (e) {}
+}
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

@@ -15,6 +15,9 @@ pub enum VenueId {
     #[serde(rename = "popdex")]
     PopDex,
     Bulk,
+    Backpack,
+    Ondo,
+    HlXyz,
 }
 
 impl VenueId {
@@ -28,11 +31,20 @@ impl VenueId {
             VenueId::BinanceF => "binance-f",
             VenueId::PopDex => "popdex",
             VenueId::Bulk => "bulk",
+            VenueId::Backpack => "backpack",
+            VenueId::Ondo => "ondo",
+            VenueId::HlXyz => "hl-xyz",
         }
     }
 
     pub fn is_usdg(&self) -> bool {
         matches!(self, VenueId::LighterRh)
+    }
+
+    /// True if this venue settles into the single Hyperliquid Unified USDC Account
+    /// (`HlMain` + `EntropyIo` + `HlXyz`).
+    pub fn is_hl_unified(&self) -> bool {
+        matches!(self, VenueId::HlMain | VenueId::EntropyIo | VenueId::HlXyz)
     }
 }
 
@@ -138,6 +150,10 @@ pub struct InstrumentSpec {
     pub max_leverage: f64,
     /// Hyperliquid uses 5 significant figures capped by (6 - sz_decimals)
     pub use_hl_sigfig: bool,
+    /// Optional price-tiered tick schedule (e.g. Arcus `tickTiers`: sorted `(up_to_price, tick)` where
+    /// `f64::INFINITY` denotes the open top tier). `tick_size` stays the base atomic tick for signing.
+    #[serde(default)]
+    pub tick_tiers: Vec<(f64, f64)>,
 }
 
 impl InstrumentSpec {
@@ -158,13 +174,27 @@ impl InstrumentSpec {
                 (px * factor + 1e-9).floor() / factor
             };
             (v * 1e8).round() / 1e8
-        } else if self.tick_size > 0.0 {
-            let ticks = if round_up {
-                (px / self.tick_size - 1e-9).ceil()
+        } else if !self.tick_tiers.is_empty() || self.tick_size > 0.0 {
+            let mut tick = self.effective_tick(px);
+            let mut ticks = if round_up {
+                (px / tick - 1e-9).ceil()
             } else {
-                (px / self.tick_size + 1e-9).floor()
+                (px / tick + 1e-9).floor()
             };
-            let v = ticks * self.tick_size;
+            let mut v = ticks * tick;
+            // Re-snap if rounding crossed into a coarser price tier (e.g. Arcus tier boundary)
+            if !self.tick_tiers.is_empty() && v > 0.0 {
+                let tick2 = self.effective_tick(v);
+                if tick2 > tick * (1.0 + 1e-9) {
+                    tick = tick2;
+                    ticks = if round_up {
+                        (v / tick - 1e-9).ceil()
+                    } else {
+                        (v / tick + 1e-9).floor()
+                    };
+                    v = ticks * tick;
+                }
+            }
             let f = 10f64.powi(self.price_decimals.min(10) as i32);
             (v * f).round() / f
         } else {
@@ -223,6 +253,22 @@ impl InstrumentSpec {
             let sig_dec = 4 - ref_px.log10().floor() as i32;
             let dec = max_dec.min(sig_dec).max(0);
             10f64.powi(-dec)
+        } else if !self.tick_tiers.is_empty() && ref_px > 0.0 {
+            for &(up_to, t) in &self.tick_tiers {
+                if ref_px < up_to && t > 0.0 {
+                    return t;
+                }
+            }
+            if let Some(&(_, t)) = self.tick_tiers.last() {
+                if t > 0.0 {
+                    return t;
+                }
+            }
+            if self.tick_size > 0.0 {
+                self.tick_size
+            } else {
+                10f64.powi(-(self.price_decimals as i32))
+            }
         } else if self.tick_size > 0.0 {
             self.tick_size
         } else {
@@ -385,11 +431,44 @@ mod tests {
             taker_fee_bps: 0.9,
             max_leverage: 10.0,
             use_hl_sigfig: true,
+            tick_tiers: Vec::new(),
         };
         assert_eq!(spec.round_price(105.129, false), 105.12);
         assert_eq!(spec.round_price(105.121, true), 105.13);
         assert_eq!(spec.round_price(1812.34, false), 1812.3);
         assert_eq!(spec.round_price(1812.34, true), 1812.4);
+
+        // Arcus USELESS tickTiers regression: $0.11948 must snap to 0.00005 tier (0.11950 up / 0.11945 down)
+        let arcus_spec = InstrumentSpec {
+            venue: VenueId::Arcus,
+            symbol: "USELESS".into(),
+            venue_symbol: "USELESS-USD".into(),
+            market_id: 66,
+            price_decimals: 5,
+            size_decimals: 4,
+            tick_size: 0.00001,
+            step_size: 0.0001,
+            min_base: 0.1,
+            min_notional: 5.0,
+            maker_fee_bps: 1.5,
+            taker_fee_bps: 4.5,
+            max_leverage: 5.0,
+            use_hl_sigfig: false,
+            tick_tiers: vec![
+                (0.05, 0.00001),
+                (0.10, 0.00002),
+                (0.20, 0.00005),
+                (f64::INFINITY, 0.0001),
+            ],
+        };
+        assert!((arcus_spec.effective_tick(0.11948) - 0.00005).abs() < 1e-12);
+        assert!((arcus_spec.round_price(0.11948, true) - 0.11950).abs() < 1e-9);
+        assert!((arcus_spec.round_price(0.11948, false) - 0.11945).abs() < 1e-9);
+        assert!((arcus_spec.round_price(0.11817, true) - 0.11820).abs() < 1e-9);
+        assert!((arcus_spec.round_price(0.04123, true) - 0.04123).abs() < 1e-9);
+        assert!((arcus_spec.round_price(0.09999, true) - 0.10000).abs() < 1e-9);
+        // Base tick_size stays atomic 0.00001 for Ed25519 px_ticks signing
+        assert_eq!((arcus_spec.round_price(0.11948, true) / arcus_spec.tick_size).round() as i64, 11950);
     }
 
     #[test]

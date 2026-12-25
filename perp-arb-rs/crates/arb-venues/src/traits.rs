@@ -17,6 +17,16 @@ pub enum MarketEvent {
         symbol: String,
         recv_ts_us: i64,
     },
+    Trade {
+        venue: VenueId,
+        symbol: String,
+        /// Aggressor side (`Side::Buy` means buyer lifted ask; `Side::Sell` means seller hit bid).
+        side: Side,
+        price: f64,
+        qty: f64,
+        ts_ms: i64,
+        recv_ts_us: i64,
+    },
     Funding(FundingUpdate),
     StreamDown(VenueId),
     StreamUp(VenueId),

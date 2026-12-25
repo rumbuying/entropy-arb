@@ -38,3 +38,10 @@ docs/
 deploy/*.env
 Pendle_Proxy.pem
 .zcode/
+
+# build outputs & local research data / 编译产物与本地回测数据
+target/
+dist/
+*.apk
+*.keystore
+sim_data/

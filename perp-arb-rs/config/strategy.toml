@@ -1,7 +1,7 @@
-# perp-arb-rs v2.3 — Dual-Mode Parallel Configuration (6 Capital Pools: HL Unified + Arcus + Lighter-RH + Lighter Mainnet + PopDEX + Bulk)
-# Mode A (Primary, 24/7):       Cross-Venue Funding-Rate + Basis-Carry Hybrid Allocator (HL Main + Lighter Mainnet + Lighter-RH + Arcus + PopDEX + Bulk)
+# perp-arb-rs v2.4 — Dual-Mode Parallel Configuration (8 Capital Pools: HL Unified + Arcus + Lighter-RH + Lighter Mainnet + PopDEX + Bulk + Backpack + Ondo)
+# Mode A (Primary, 24/7):       Cross-Venue Funding-Rate + Basis-Carry Hybrid Allocator (HL Main + Lighter Mainnet + Lighter-RH + Arcus + PopDEX + Bulk + Backpack + Ondo)
 # Mode B (Weekday Booster):     Mon-Fri US Regular (09:30-15:50 ET) 20ms USDC-USDC Sniper (Arcus 0bp Maker -> Entropy hl:io 0.90bp Taker)
-# Symbol sets for Mode A and Mode B are 100% DISJOINT! (PopDEX & Bulk activate automatically once credentials are present in env)
+# Symbol sets for Mode A and Mode B are 100% DISJOINT! (PopDEX, Bulk, Backpack & Ondo activate automatically once credentials are present in env)
 
 [general]
 lighter_signer_so = "vendor/lighter/lighter-signer-linux-amd64.so"
@@ -23,8 +23,9 @@ lighter-rh = ["BTC", "ETH", "SOL", "XRP", "BNB", "HYPE"]
 arcus = ["BTC", "ETH", "SOL", "XRP", "BNB", "HYPE"]
 
 [risk]
-# 0.35 (with projected post-open floor 0.30) keeps >= 5% buffer above co-located perp-vol-rs (0.30)
-min_free_margin_ratio = 0.35
+# Plan A (with real per-venue/symbol IMR modeling): 0.30 open gate (0.25 post-open floor)
+# pairs with 0.18 emergency_free_margin_ratio for a wide 7% anti-whipsaw buffer.
+min_free_margin_ratio = 0.30
 max_net_exposure_usd = 480.0
 max_global_exposure_usd = 700.0
 daily_loss_limit_usd = 35.0
@@ -49,10 +50,10 @@ high_apr_threshold_pct = 60.0
 high_apr_notional_usd = 580.0
 low_apr_threshold_pct = 30.0
 low_apr_notional_usd = 300.0
-# Boot-time cross-venue auto-discovery (strictly skips ignored_symbols!)
+# Boot-time cross-venue auto-discovery (strictly skips ignored_symbols & commodities/indices/FX!)
 auto_discover_candidates = true
-auto_discover_max_crypto = 55
-auto_discover_max_equity = 15
+auto_discover_max_crypto = 105
+auto_discover_max_equity = 40
 auto_discover_min_24h_vol_usd = 100000.0
 # Basis-Carry Hybrid & Dynamic Capital Pool Balancing:
 # Unlock positive net-basis opportunities (>= +12bp net of RT fees) ONLY with real funding tailwind (>= +15% live / >= +12% hist)
@@ -62,10 +63,43 @@ basis_entry_min_hist_apr_pct = 12.0
 # Tilt ranking toward idle margin pools (e.g. Bulk / PopDEX / Arcus) & dynamically scale down size on tight pools
 capital_balance_bonus_apr = 8.0
 min_scaled_notional_usd = 100.0
+# Extreme two-sided funding risk penalty: discount & gate fragile pairs where our paying leg bleeds deeply
+# (e.g. short leg < -50% or long leg > +50%) or gross two-sided absolute funding (`|short| + |long|`) is extreme.
+bleeding_leg_warn_apr_pct = 40.0
+deep_bleeding_leg_apr_pct = 50.0
+bleeding_leg_min_spread_ratio = 0.60
+max_bleeding_leg_apr_pct = 120.0
+gross_funding_warn_apr_pct = 160.0
+# Severe persistent funding-flip stop (bypasses hist24<0 after 60m) & zombie 0%-APR escape (after 24h + 6h dead)
+severe_flip_exit_apr_pct = -30.0
+severe_flip_min_streak = 12
+zombie_exit_min_hours = 24.0
+zombie_exit_min_streak = 72
+# Low-APR profit harvest (bypasses lagging 24h APR when live <3% for >=30m and unrealized basis MTM > 0):
+# Path 1: held >=4h, exit_basis >=-2bp, net RT basis & total net >=+4bp;
+# Path 2: held >=12h, exit_basis >=0bp, total net (net basis + funding) >=+8bp.
+low_apr_tp_min_streak = 6
+low_apr_tp_min_hold_hours = 4.0
+low_apr_tp_min_net_basis_bps = 4.0
+low_apr_tp_harvest_min_hours = 12.0
+low_apr_tp_min_total_net_bps = 8.0
+# Dynamic slight negative entry-basis allowance (-3.5bp for durable >=45% hist APR; -4.0bp for >=60% hist or idle pool >=75% free)
+high_apr_max_adverse_basis_bps = 3.5
+idle_pool_max_adverse_basis_bps = 4.0
+# After 3 consecutive 55s Maker open timeouts on one pair, cool down 15m so other candidates get filled
+maker_skip_cooldown_streak = 3
+maker_skip_cooldown_secs = 900
 # Low-frequency passive Maker ALO on non-Lighter leg + 1-shot Taker hedge (zero Lighter Nonce/RPM churn!)
 maker_exec_enabled = true
 maker_wait_secs = 55
 maker_requote_interval_secs = 10
+# Real-time Binance Futures bookTicker protection on resting Carry Maker ALO orders:
+# - toxic_pull_bps: instant cancel if Binance jumps >= 3.0bp against our resting quote (uses HL Cancel-First!)
+# - chase_bps: fast requote after >=2s if Binance runs >= 5.0bp away favorably
+# - toxic_settle_ms: let slow DEX BBO absorb the Binance move before reposting
+maker_leader_toxic_pull_bps = 3.0
+maker_leader_chase_bps = 5.0
+maker_toxic_settle_ms = 800
 maker_fallback_to_taker_on_close = false
 maker_open_taker_fallback_buffer_bps = 3.0
 min_entry_apr_pct = 25.0
@@ -83,9 +117,9 @@ slippage_bps = 35.0
 entry_spacing_sec = 16
 take_profit_basis_bps = 15.0
 # Single-leg anti-liquidation auto-escape valve (evaluated every 15s with zero REST overhead)
-emergency_free_margin_ratio = 0.22
+emergency_free_margin_ratio = 0.18
 max_adverse_move_pct = 45.0
-min_liq_distance_pct = 45.0
+min_liq_distance_pct = 30.0
 
 [[carry.candidates]]
 symbol = "XMR"
@@ -149,7 +183,7 @@ venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex", "bulk"]
 
 [[carry.candidates]]
 symbol = "ANT"
-venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex", "bulk"]
+venues = ["hl-main", "hl-xyz", "lighter-main", "lighter-rh", "arcus", "popdex", "bulk", "backpack"]
 
 [[carry.candidates]]
 symbol = "ZEC"
@@ -199,30 +233,30 @@ venues = ["hl-main", "lighter-main", "arcus", "popdex"]
 symbol = "WLFI"
 venues = ["hl-main", "lighter-main", "arcus", "popdex"]
 
-# Dedicated Bulk-Arb (6azj3B...) <-> HL-Arb liquid majors (100% isolated from PopDEX/Lighter/Arcus vol tasks & Bulk-Grid wallet!)
+# Dedicated Bulk-Arb / HL-Arb / Backpack / Ondo liquid majors (100% isolated from PopDEX/Lighter/Arcus vol tasks & Bulk-Grid wallet!)
 [[carry.candidates]]
 symbol = "BTC"
-venues = ["hl-main", "bulk"]
+venues = ["hl-main", "bulk", "backpack", "ondo"]
 
 [[carry.candidates]]
 symbol = "ETH"
-venues = ["hl-main", "bulk"]
+venues = ["hl-main", "bulk", "backpack", "ondo"]
 
 [[carry.candidates]]
 symbol = "SOL"
-venues = ["hl-main", "bulk"]
+venues = ["hl-main", "bulk", "backpack", "ondo"]
 
 [[carry.candidates]]
 symbol = "XRP"
-venues = ["hl-main", "bulk"]
+venues = ["hl-main", "bulk", "backpack", "ondo"]
 
 [[carry.candidates]]
 symbol = "BNB"
-venues = ["hl-main", "bulk"]
+venues = ["hl-main", "bulk", "backpack", "ondo"]
 
 [[carry.candidates]]
 symbol = "HYPE"
-venues = ["hl-main", "bulk"]
+venues = ["hl-main", "bulk", "backpack", "ondo"]
 
 [[carry.candidates]]
 symbol = "PAXG"
@@ -247,47 +281,47 @@ venues = ["hl-main", "lighter-main", "arcus", "popdex"]
 [[carry.candidates]]
 symbol = "AAPL"
 asset_class = "us-equity"
-venues = ["entropy-io", "lighter-rh", "arcus", "popdex", "bulk"]
+venues = ["entropy-io", "hl-xyz", "lighter-rh", "arcus", "popdex", "bulk", "backpack", "ondo"]
 
 [[carry.candidates]]
 symbol = "MSTR"
 asset_class = "us-equity"
-venues = ["entropy-io", "lighter-rh", "arcus", "popdex", "bulk"]
+venues = ["entropy-io", "hl-xyz", "lighter-rh", "arcus", "popdex", "bulk", "ondo"]
 
 [[carry.candidates]]
 symbol = "CRCL"
 asset_class = "us-equity"
-venues = ["entropy-io", "lighter-rh", "arcus", "popdex", "bulk"]
+venues = ["entropy-io", "hl-xyz", "lighter-rh", "arcus", "popdex", "bulk", "backpack", "ondo"]
 
 [[carry.candidates]]
 symbol = "MU"
 asset_class = "us-equity"
-venues = ["entropy-io", "lighter-rh", "arcus", "popdex", "bulk"]
+venues = ["entropy-io", "hl-xyz", "lighter-rh", "arcus", "popdex", "bulk", "backpack", "ondo"]
 
 [[carry.candidates]]
 symbol = "SOXL"
 asset_class = "us-equity"
-venues = ["entropy-io", "lighter-rh", "popdex", "bulk"]
+venues = ["entropy-io", "hl-xyz", "lighter-rh", "popdex", "bulk", "ondo"]
 
 [[carry.candidates]]
 symbol = "NVDA"
 asset_class = "us-equity"
-venues = ["entropy-io", "lighter-rh", "arcus", "popdex", "bulk"]
+venues = ["entropy-io", "hl-xyz", "lighter-rh", "arcus", "popdex", "bulk", "backpack", "ondo"]
 
 [[carry.candidates]]
 symbol = "SNDK"
 asset_class = "us-equity"
-venues = ["entropy-io", "lighter-rh", "arcus", "popdex", "bulk"]
+venues = ["entropy-io", "hl-xyz", "lighter-rh", "arcus", "popdex", "bulk", "backpack", "ondo"]
 
 [[carry.candidates]]
 symbol = "NBIS"
 asset_class = "us-equity"
-venues = ["entropy-io", "arcus", "popdex"]
+venues = ["entropy-io", "hl-xyz", "arcus", "popdex", "ondo"]
 
 [[carry.candidates]]
 symbol = "AMD"
 asset_class = "us-equity"
-venues = ["entropy-io", "lighter-rh", "arcus", "popdex"]
+venues = ["entropy-io", "hl-xyz", "lighter-rh", "arcus", "popdex", "backpack", "ondo"]
 
 # META reserved for perp-vol-rs arcus-rwa-0bp (100% disjoint on shared accounts)
 

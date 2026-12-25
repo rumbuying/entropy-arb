@@ -1,12 +1,16 @@
 use anyhow::{anyhow, Context, Result};
 use arb_core::{now_us, BotConfig, Side, VenueId};
-use arb_engine::{discover_carry_candidates, ArbEngine};
+use arb_engine::{
+    discover_carry_candidates, load_persisted_active_positions,
+    pin_active_positions_into_candidates, ArbEngine,
+};
 use arb_telemetry::Telemetry;
 use arb_venues::{
-    ArcusAdapter, ArcusSigner, BinanceFuturesLeader, BulkAdapter, BulkSigner, ExchangeAdapter,
-    HlSigner, HyperliquidAdapter, LighterFfiSigner, LighterRhAdapter, MakerOrderReq, MarketEvent,
-    ModifyOrderReq, NonceParity, PopDexAdapter, PopDexSigner, PrivateEvent, SharedBooks,
-    SharedSpecs, TakerOrderReq, POPDEX_MAINNET_CHAIN_ID,
+    ArcusAdapter, ArcusSigner, BackpackAdapter, BackpackSigner, BinanceFuturesLeader, BulkAdapter,
+    BulkSigner, ExchangeAdapter, HlSigner, HyperliquidAdapter, LighterFfiSigner, LighterRhAdapter,
+    MakerOrderReq, MarketEvent, ModifyOrderReq, NonceParity, OndoAdapter, OndoSigner,
+    PopDexAdapter, PopDexSigner, PrivateEvent, SharedBooks, SharedSpecs, TakerOrderReq,
+    POPDEX_MAINNET_CHAIN_ID,
 };
 use clap::Parser;
 use parking_lot::RwLock;
@@ -273,15 +277,55 @@ async fn main() -> Result<()> {
         Err(_) => None,
     };
 
+    let backpack_signer = match (env_req("BACKPACK_API_KEY"), env_req("BACKPACK_API_SECRET")) {
+        (Ok(key), Ok(sec)) => match BackpackSigner::from_base64(&key, &sec) {
+            Ok(s) => {
+                info!(
+                    "[boot] Backpack signer ready (key={}...)",
+                    &s.api_key_b64.chars().take(8).collect::<String>()
+                );
+                Some(Arc::new(s))
+            }
+            Err(e) => {
+                warn!("[boot] Backpack credentials invalid, disabling Backpack: {e}");
+                None
+            }
+        },
+        _ => None,
+    };
+
+    let ondo_signer = match (
+        env_req("ONDO_API_KEY").or_else(|_| env_req("GRID_ONDO_API_KEY")),
+        env_req("ONDO_API_SECRET").or_else(|_| env_req("GRID_ONDO_API_SECRET")),
+    ) {
+        (Ok(key), Ok(sec)) => match OndoSigner::new(&key, &sec) {
+            Ok(s) => {
+                info!(
+                    "[boot] Ondo signer ready (key={}...)",
+                    &s.api_key.chars().take(8).collect::<String>()
+                );
+                Some(Arc::new(s))
+            }
+            Err(e) => {
+                warn!("[boot] Ondo credentials invalid, disabling Ondo: {e}");
+                None
+            }
+        },
+        _ => None,
+    };
+
     // Partition symbols by venue role (Mode B Maker-Taker + Mode A Funding Carry)
     let mut arc_syms: Vec<(String, Option<String>)> = Vec::new();
     let mut lrh_syms: Vec<(String, Option<String>)> = Vec::new();
     let mut lmn_syms: Vec<(String, Option<String>)> = Vec::new();
     let mut ent_syms: Vec<(String, Option<String>)> = Vec::new();
     let mut hl_main_syms: Vec<(String, Option<String>)> = Vec::new();
+    let mut hl_xyz_syms: Vec<(String, Option<String>)> = Vec::new();
     let mut bf_leader_syms: Vec<(String, Option<String>)> = Vec::new();
     let mut popdex_syms: Vec<(String, Option<String>)> = Vec::new();
     let mut bulk_syms: Vec<(String, Option<String>)> = Vec::new();
+    let mut backpack_syms: Vec<(String, Option<String>)> = Vec::new();
+    let mut ondo_syms: Vec<(String, Option<String>)> = Vec::new();
     let ignored: std::collections::HashSet<String> = cfg
         .general
         .ignored_symbols
@@ -357,10 +401,24 @@ async fn main() -> Result<()> {
             popdex_signer.is_some() || cli.shadow,
             lighter_main_signer.is_some() || cli.shadow,
             bulk_signer.is_some() || cli.shadow,
+            backpack_signer.is_some() || cli.shadow,
+            ondo_signer.is_some() || cli.shadow,
         )
         .await;
         if !discovered.is_empty() {
             cfg.carry.candidates = discovered;
+        }
+    }
+    // Always pin persisted active Carry positions into candidates so open positions can NEVER be
+    // dropped on restart by discovery caps or temporary volume dips!
+    if cfg.carry.enabled && !cli.probe && !cli.flatten_legacy {
+        let persisted_pos = load_persisted_active_positions(&cfg.telemetry.log_dir);
+        let pinned = pin_active_positions_into_candidates(&mut cfg.carry.candidates, &persisted_pos);
+        if pinned > 0 {
+            info!(
+                "[CARRY-BOOT-PIN] pinned {} active position(s)/leg(s) from {}/carry_state.json into candidate list",
+                pinned, cfg.telemetry.log_dir
+            );
         }
     }
 
@@ -369,6 +427,11 @@ async fn main() -> Result<()> {
         for cc in &cfg.carry.candidates {
             if ignored.contains(&cc.symbol.to_uppercase()) {
                 continue;
+            }
+            // Subscribe Binance Futures `bookTicker` leader feed for all Crypto Carry symbols
+            // so Carry Maker ALO open/close orders get instant 50ms Toxic-Pull & Fast-Chase protection!
+            if cc.asset_class != arb_core::AssetClass::UsEquity {
+                push_uniq(&mut bf_leader_syms, &cc.symbol, None);
             }
             for &v in &cc.venues {
                 if is_venue_ignored(v, &cc.symbol) {
@@ -379,12 +442,15 @@ async fn main() -> Result<()> {
                     VenueId::LighterRh => push_uniq(&mut lrh_syms, &cc.symbol, cc.lighter_symbol.clone()),
                     VenueId::LighterMain => push_uniq(&mut lmn_syms, &cc.symbol, cc.lighter_main_symbol.clone()),
                     VenueId::EntropyIo => push_uniq(&mut ent_syms, &cc.symbol, cc.entropy_symbol.clone()),
+                    VenueId::HlXyz => push_uniq(&mut hl_xyz_syms, &cc.symbol, cc.xyz_symbol.clone()),
                     VenueId::HlMain => {
                         carry_uses_hl_main = true;
                         push_uniq(&mut hl_main_syms, &cc.symbol, None);
                     }
                     VenueId::PopDex => push_uniq(&mut popdex_syms, &cc.symbol, cc.popdex_symbol.clone()),
                     VenueId::Bulk => push_uniq(&mut bulk_syms, &cc.symbol, cc.bulk_symbol.clone()),
+                    VenueId::Backpack => push_uniq(&mut backpack_syms, &cc.symbol, cc.backpack_symbol.clone()),
+                    VenueId::Ondo => push_uniq(&mut ondo_syms, &cc.symbol, cc.ondo_symbol.clone()),
                     VenueId::BinanceF => {}
                 }
             }
@@ -441,6 +507,18 @@ async fn main() -> Result<()> {
         // (spot.total - spot.hold) in `equity_usd`, eliminating all double-counting!
         .with_spot_in_equity(!has_entropy && !cli.flatten_legacy),
     );
+    let hl_xyz_active = !hl_xyz_syms.is_empty() && (hl_signer.is_some() || cli.shadow);
+    let hl_xyz = Arc::new(
+        HyperliquidAdapter::new(
+            VenueId::HlXyz,
+            "xyz".into(),
+            hl_signer.clone(),
+            Arc::clone(&books),
+            Arc::clone(&specs),
+        )
+        // Shares the exact same HL unified USDC account with EntropyIo + HlMain (spot counted ONCE in EntropyIo!)
+        .with_spot_in_equity(false),
+    );
     let binance_f = Arc::new(BinanceFuturesLeader::new(
         Arc::clone(&books),
         Arc::clone(&specs),
@@ -455,6 +533,22 @@ async fn main() -> Result<()> {
     let bulk = Arc::new(BulkAdapter::new(
         bulk_owner,
         bulk_signer,
+        Arc::clone(&books),
+        Arc::clone(&specs),
+        market_tx.clone(),
+        private_tx.clone(),
+    )?);
+    let backpack_active = !backpack_syms.is_empty() && (backpack_signer.is_some() || cli.shadow);
+    let backpack = Arc::new(BackpackAdapter::new(
+        backpack_signer,
+        Arc::clone(&books),
+        Arc::clone(&specs),
+        market_tx.clone(),
+        private_tx.clone(),
+    )?);
+    let ondo_active = !ondo_syms.is_empty() && (ondo_signer.is_some() || cli.shadow);
+    let ondo = Arc::new(OndoAdapter::new(
+        ondo_signer,
         Arc::clone(&books),
         Arc::clone(&specs),
         market_tx.clone(),
@@ -519,12 +613,34 @@ async fn main() -> Result<()> {
     } else {
         Vec::new()
     };
-    let (r_arc, r_lrh, r_lmn, r_ent, r_hlm, r_bf, r_pd, r_blk) = tokio::join!(
+    let backpack_load_list = if backpack_active {
+        backpack_syms.clone()
+    } else {
+        Vec::new()
+    };
+    let ondo_load_list = if ondo_active {
+        ondo_syms.clone()
+    } else {
+        Vec::new()
+    };
+    let xyz_load_list = if hl_xyz_active {
+        hl_xyz_syms.clone()
+    } else {
+        Vec::new()
+    };
+    let (r_arc, r_lrh, r_lmn, r_ent, r_hlm, r_xyz, r_bf, r_pd, r_blk, r_bp, r_on) = tokio::join!(
         arcus.load_markets(&arc_syms),
         lighter.load_markets(&lrh_syms),
         lighter_main.load_markets(&lmn_syms),
         entropy.load_markets(&ent_syms),
         hl_main.load_markets(&hl_main_syms),
+        async {
+            if xyz_load_list.is_empty() {
+                Ok(Vec::new())
+            } else {
+                hl_xyz.load_markets(&xyz_load_list).await
+            }
+        },
         binance_f.load_markets(&bf_leader_syms),
         async {
             if popdex_load_list.is_empty() {
@@ -540,18 +656,41 @@ async fn main() -> Result<()> {
                 bulk.load_markets(&bulk_load_list).await
             }
         },
+        async {
+            if backpack_load_list.is_empty() {
+                Ok(())
+            } else {
+                backpack.load_markets(&backpack_load_list).await
+            }
+        },
+        async {
+            if ondo_load_list.is_empty() {
+                Ok(())
+            } else {
+                ondo.load_markets(&ondo_load_list).await
+            }
+        },
     );
     r_arc?;
     r_lrh?;
     r_lmn?;
     r_ent?;
     r_hlm?;
+    if let Err(e) = r_xyz {
+        warn!("[boot] Trade.xyz (hl-xyz) load_markets warning: {e}");
+    }
     r_bf?;
     if let Err(e) = r_pd {
         warn!("[boot] PopDEX load_markets warning: {e}");
     }
     if let Err(e) = r_blk {
         warn!("[boot] Bulk load_markets warning: {e}");
+    }
+    if let Err(e) = r_bp {
+        warn!("[boot] Backpack load_markets warning: {e}");
+    }
+    if let Err(e) = r_on {
+        warn!("[boot] Ondo load_markets warning: {e}");
     }
 
     if need_signers {
@@ -590,6 +729,9 @@ async fn main() -> Result<()> {
         let hlm_ptx = if carry_uses_hl_main { ptx_opt.clone() } else { None };
         hl_main.spawn_ws(market_tx.clone(), hlm_ptx, shutdown_rx.clone());
     }
+    if !xyz_load_list.is_empty() {
+        hl_xyz.spawn_ws(market_tx.clone(), ptx_opt.clone(), shutdown_rx.clone());
+    }
     if !bf_leader_syms.is_empty() {
         binance_f.spawn_ws(market_tx.clone(), shutdown_rx.clone());
     }
@@ -599,6 +741,14 @@ async fn main() -> Result<()> {
     if !bulk_load_list.is_empty() {
         let bulk_canon_syms: Vec<String> = bulk_load_list.iter().map(|(s, _)| s.clone()).collect();
         bulk.spawn_streams(bulk_canon_syms, shutdown_rx.clone());
+    }
+    if !backpack_load_list.is_empty() {
+        let bp_canon_syms: Vec<String> = backpack_load_list.iter().map(|(s, _)| s.clone()).collect();
+        backpack.spawn_streams(bp_canon_syms, shutdown_rx.clone());
+    }
+    if !ondo_load_list.is_empty() {
+        let ondo_canon_syms: Vec<String> = ondo_load_list.iter().map(|(s, _)| s.clone()).collect();
+        ondo.spawn_streams(ondo_canon_syms, shutdown_rx.clone());
     }
 
     // Mode 1: Prudent minimal-size live smoke probe (--probe)
@@ -630,6 +780,9 @@ async fn main() -> Result<()> {
     if !hl_main_syms.is_empty() {
         adapters.insert(VenueId::HlMain, hl_main);
     }
+    if hl_xyz_active {
+        adapters.insert(VenueId::HlXyz, hl_xyz);
+    }
     if !bf_leader_syms.is_empty() {
         adapters.insert(VenueId::BinanceF, binance_f);
     }
@@ -638,6 +791,12 @@ async fn main() -> Result<()> {
     }
     if bulk_active {
         adapters.insert(VenueId::Bulk, bulk);
+    }
+    if backpack_active {
+        adapters.insert(VenueId::Backpack, backpack);
+    }
+    if ondo_active {
+        adapters.insert(VenueId::Ondo, ondo);
     }
 
     let telemetry = Telemetry::start(
@@ -1053,7 +1212,12 @@ async fn run_flatten_legacy(
                 }
                 VenueId::LighterRh => lighter.send_taker_ioc(req).await,
                 VenueId::PopDex => popdex.send_taker_ioc(req).await,
-                VenueId::LighterMain | VenueId::Bulk | VenueId::BinanceF => continue,
+                VenueId::LighterMain
+                | VenueId::Bulk
+                | VenueId::Backpack
+                | VenueId::Ondo
+                | VenueId::HlXyz
+                | VenueId::BinanceF => continue,
             };
             info!(
                 "[FLATTEN-LEG] {} {} {} qty={:.6} (ntl=${:.2}) -> status={:?} filled={:.6} avg={:?} err={:?}",

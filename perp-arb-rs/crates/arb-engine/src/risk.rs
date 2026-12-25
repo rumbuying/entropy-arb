@@ -25,6 +25,25 @@ impl VenueAccountState {
     }
 }
 
+/// Conservative effective initial margin rate (`im_rate` in `[0.20, 1.0]`) for a Carry leg,
+/// combining the exchange's per-symbol `max_leverage` with known venue-level margin floors:
+/// - `HlMain` / `EntropyIo`: adapter configures `target_lev = min(3, max_lev)` => `>= 33.3%` IMR
+/// - `LighterRh`: exchange defaults all markets to `default_initial_margin_fraction = 5000` (`50%` IMR / 2x)
+/// - Other venues (`LighterMain`, `Arcus`, `PopDex`, `Bulk`): `max(0.20, 1.0 / max_leverage)`
+#[inline]
+pub fn effective_initial_margin_rate(venue: VenueId, spec_max_leverage: Option<f64>) -> f64 {
+    let spec_im = spec_max_leverage
+        .filter(|&l| l.is_finite() && l >= 1.0)
+        .map(|l| 1.0 / l)
+        .unwrap_or(0.25);
+    let venue_floor = match venue {
+        VenueId::HlMain | VenueId::EntropyIo | VenueId::HlXyz => 1.0 / 3.0,
+        VenueId::LighterRh => 0.50,
+        _ => 0.20,
+    };
+    spec_im.max(venue_floor).min(1.0)
+}
+
 /// Unified multi-venue inventory, Pre-Trade risk gate, and 4-level Safety Ladder.
 #[derive(Debug)]
 pub struct RiskManager {
@@ -125,10 +144,13 @@ impl RiskManager {
         self.position(VenueId::Arcus, symbol)
             + self.position(VenueId::EntropyIo, symbol)
             + self.position(VenueId::HlMain, symbol)
+            + self.position(VenueId::HlXyz, symbol)
             + self.position(VenueId::LighterRh, symbol)
             + self.position(VenueId::LighterMain, symbol)
             + self.position(VenueId::PopDex, symbol)
             + self.position(VenueId::Bulk, symbol)
+            + self.position(VenueId::Backpack, symbol)
+            + self.position(VenueId::Ondo, symbol)
     }
 
     /// True if ANY trading venue currently holds a non-trivial position (>= `min_usd` notional)
@@ -141,10 +163,13 @@ impl RiskManager {
             VenueId::Arcus,
             VenueId::EntropyIo,
             VenueId::HlMain,
+            VenueId::HlXyz,
             VenueId::LighterRh,
             VenueId::LighterMain,
             VenueId::PopDex,
             VenueId::Bulk,
+            VenueId::Backpack,
+            VenueId::Ondo,
         ]
         .iter()
         .any(|&v| self.position(v, symbol).abs() * ref_px >= min_usd)
@@ -158,6 +183,24 @@ impl RiskManager {
         *entry += qty * side.sign();
         self.last_fill_us
             .insert((venue, symbol.to_string()), now_us());
+    }
+
+    /// Most recent local fill timestamp (epoch us) for `(venue, symbol)`, or `0` if none this run.
+    pub fn last_fill_ts(&self, venue: VenueId, symbol: &str) -> i64 {
+        self.last_fill_us
+            .get(&(venue, symbol.to_string()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Most recent local fill timestamp (epoch us) across all venues for `symbol`, or `0` if none.
+    pub fn symbol_last_fill_ts(&self, symbol: &str) -> i64 {
+        self.last_fill_us
+            .iter()
+            .filter(|((_, s), _)| s.eq_ignore_ascii_case(symbol))
+            .map(|(_, &ts)| ts)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Update per-venue cumulative realized cashflows from co-located `perp-vol-rs` ledger
@@ -313,20 +356,23 @@ impl RiskManager {
         }
     }
 
-    /// Effective free margin ratio for a venue, unifying `HlMain` + `EntropyIo` collateral.
+    /// Effective free margin ratio for a venue, unifying `HlMain` + `EntropyIo` + `HlXyz` collateral.
     pub fn effective_free_margin_ratio(&self, venue: VenueId) -> Option<f64> {
-        if matches!(venue, VenueId::HlMain | VenueId::EntropyIo) {
+        if venue.is_hl_unified() {
             let hl_m = self.accounts.get(&VenueId::HlMain);
             let hl_i = self.accounts.get(&VenueId::EntropyIo);
-            if hl_m.is_none() && hl_i.is_none() {
+            let hl_x = self.accounts.get(&VenueId::HlXyz);
+            if hl_m.is_none() && hl_i.is_none() && hl_x.is_none() {
                 return None;
             }
             let total_eq = hl_m.map(|a| a.equity_usd).unwrap_or(0.0)
-                + hl_i.map(|a| a.equity_usd).unwrap_or(0.0);
+                + hl_i.map(|a| a.equity_usd).unwrap_or(0.0)
+                + hl_x.map(|a| a.equity_usd).unwrap_or(0.0);
             let free = hl_m
                 .map(|a| a.free_collateral_usd)
                 .unwrap_or(0.0)
-                .max(hl_i.map(|a| a.free_collateral_usd).unwrap_or(0.0));
+                .max(hl_i.map(|a| a.free_collateral_usd).unwrap_or(0.0))
+                .max(hl_x.map(|a| a.free_collateral_usd).unwrap_or(0.0));
             if total_eq <= 1e-6 {
                 return Some(0.0);
             }
@@ -341,24 +387,45 @@ impl RiskManager {
         })
     }
 
-    /// Effective available free collateral (USD) for a venue, unifying `HlMain` + `EntropyIo`.
-    pub fn effective_free_collateral(&self, venue: VenueId) -> Option<f64> {
-        if matches!(venue, VenueId::HlMain | VenueId::EntropyIo) {
+    /// Effective total equity (USD) for a venue, unifying `HlMain` + `EntropyIo` + `HlXyz`.
+    pub fn effective_equity_usd(&self, venue: VenueId) -> Option<f64> {
+        if venue.is_hl_unified() {
             let hl_m = self.accounts.get(&VenueId::HlMain);
             let hl_i = self.accounts.get(&VenueId::EntropyIo);
-            if hl_m.is_none() && hl_i.is_none() {
+            let hl_x = self.accounts.get(&VenueId::HlXyz);
+            if hl_m.is_none() && hl_i.is_none() && hl_x.is_none() {
+                return None;
+            }
+            return Some(
+                hl_m.map(|a| a.equity_usd).unwrap_or(0.0)
+                    + hl_i.map(|a| a.equity_usd).unwrap_or(0.0)
+                    + hl_x.map(|a| a.equity_usd).unwrap_or(0.0),
+            );
+        }
+        self.accounts.get(&venue).map(|a| a.equity_usd)
+    }
+
+    /// Effective available free collateral (USD) for a venue, unifying `HlMain` + `EntropyIo` + `HlXyz`.
+    pub fn effective_free_collateral(&self, venue: VenueId) -> Option<f64> {
+        if venue.is_hl_unified() {
+            let hl_m = self.accounts.get(&VenueId::HlMain);
+            let hl_i = self.accounts.get(&VenueId::EntropyIo);
+            let hl_x = self.accounts.get(&VenueId::HlXyz);
+            if hl_m.is_none() && hl_i.is_none() && hl_x.is_none() {
                 return None;
             }
             return Some(
                 hl_m.map(|a| a.free_collateral_usd)
                     .unwrap_or(0.0)
-                    .max(hl_i.map(|a| a.free_collateral_usd).unwrap_or(0.0)),
+                    .max(hl_i.map(|a| a.free_collateral_usd).unwrap_or(0.0))
+                    .max(hl_x.map(|a| a.free_collateral_usd).unwrap_or(0.0)),
             );
         }
         self.accounts.get(&venue).map(|a| a.free_collateral_usd)
     }
 
-    /// Pre-trade gate for Mode A Funding Carry: verifies breakers, free margin ratio, and collateral headroom.
+    /// Pre-trade gate for Mode A Funding Carry: verifies breakers, free margin ratio, and collateral headroom
+    /// using default 20% IMR per leg. Prefer `can_open_carry_with_imr` when instrument leverage specs are available.
     pub fn can_open_carry(
         &self,
         short_venue: VenueId,
@@ -366,6 +433,29 @@ impl RiskManager {
         symbol: &str,
         notional_usd: f64,
         lrh_rpm_ok: bool,
+    ) -> Result<(), &'static str> {
+        self.can_open_carry_with_imr(
+            short_venue,
+            long_venue,
+            symbol,
+            notional_usd,
+            lrh_rpm_ok,
+            0.20,
+            0.20,
+        )
+    }
+
+    /// Pre-trade gate for Mode A Funding Carry using each leg's real effective initial margin rate (`im_rate`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn can_open_carry_with_imr(
+        &self,
+        short_venue: VenueId,
+        long_venue: VenueId,
+        symbol: &str,
+        notional_usd: f64,
+        lrh_rpm_ok: bool,
+        short_im_rate: f64,
+        long_im_rate: f64,
     ) -> Result<(), &'static str> {
         if self.global_halted {
             return Err("global_halted");
@@ -389,11 +479,36 @@ impl RiskManager {
         }
         // Require free margin ratio >= min_free_margin_ratio, projected post-open free margin ratio
         // >= (min_free_margin_ratio - 0.05) (protects co-located perp-vol-rs 30% floor when arb uses 35%),
-        // AND >= notional / 2.5 free collateral per leg.
-        let req_free = (notional_usd / 2.5).max(35.0);
+        // AND >= max(notional / 2.5, notional * im_rate * 1.25) free collateral per leg.
+        // When BOTH legs share the Hyperliquid Unified pool (e.g. `HlXyz <-> EntropyIo`), combine both
+        // legs' IM requirements against the single pool so we never over-allocate unified margin!
         let min_post_ratio = (self.cfg.min_free_margin_ratio - 0.05).max(0.20);
-        for v in [short_venue, long_venue] {
-            let im_rate = 0.20;
+        let same_hl_pool = short_venue.is_hl_unified() && long_venue.is_hl_unified();
+        let leg_checks: Vec<(VenueId, f64)> = if same_hl_pool {
+            let s_im = if short_im_rate.is_finite() {
+                short_im_rate.clamp(0.20, 1.0)
+            } else {
+                0.25
+            };
+            let l_im = if long_im_rate.is_finite() {
+                long_im_rate.clamp(0.20, 1.0)
+            } else {
+                0.25
+            };
+            vec![(short_venue, s_im + l_im)]
+        } else {
+            vec![(short_venue, short_im_rate), (long_venue, long_im_rate)]
+        };
+        for (v, raw_im) in leg_checks {
+            let im_rate = if same_hl_pool {
+                raw_im.clamp(0.40, 2.0)
+            } else if raw_im.is_finite() {
+                raw_im.clamp(0.20, 1.0)
+            } else {
+                0.25
+            };
+            let min_mult = if same_hl_pool { 0.80 } else { 0.40 };
+            let req_free = (notional_usd * (im_rate * 1.25).max(min_mult)).max(35.0);
             let est_im = notional_usd * im_rate;
             let ratio_opt = self.effective_free_margin_ratio(v);
             let free_opt = self.effective_free_collateral(v);
@@ -420,7 +535,7 @@ impl RiskManager {
     }
 
     /// Compute the largest Carry per-leg notional (`<= desired_notional`) that fits both venues'
-    /// free collateral and post-open free margin floor. Returns `0.0` if below `min_notional`.
+    /// free collateral and post-open free margin floor (default 20% IMR).
     pub fn max_safe_carry_notional(
         &self,
         short_venue: VenueId,
@@ -428,21 +543,66 @@ impl RiskManager {
         desired_notional: f64,
         min_notional: f64,
     ) -> f64 {
+        self.max_safe_carry_notional_with_imr(
+            short_venue,
+            long_venue,
+            desired_notional,
+            min_notional,
+            0.20,
+            0.20,
+        )
+    }
+
+    /// Compute the largest Carry per-leg notional (`<= desired_notional`) using each leg's real
+    /// initial margin rate (`short_im_rate`, `long_im_rate`). Returns `0.0` if below `min_notional`.
+    pub fn max_safe_carry_notional_with_imr(
+        &self,
+        short_venue: VenueId,
+        long_venue: VenueId,
+        desired_notional: f64,
+        min_notional: f64,
+        short_im_rate: f64,
+        long_im_rate: f64,
+    ) -> f64 {
         if desired_notional <= 0.0 || min_notional <= 0.0 {
             return 0.0;
         }
         let min_post_ratio = (self.cfg.min_free_margin_ratio - 0.05).max(0.20);
         let mut cap = desired_notional;
-        for v in [short_venue, long_venue] {
+        let same_hl_pool = short_venue.is_hl_unified() && long_venue.is_hl_unified();
+        let leg_checks: Vec<(VenueId, f64)> = if same_hl_pool {
+            let s_im = if short_im_rate.is_finite() {
+                short_im_rate.clamp(0.20, 1.0)
+            } else {
+                0.25
+            };
+            let l_im = if long_im_rate.is_finite() {
+                long_im_rate.clamp(0.20, 1.0)
+            } else {
+                0.25
+            };
+            vec![(short_venue, s_im + l_im)]
+        } else {
+            vec![(short_venue, short_im_rate), (long_venue, long_im_rate)]
+        };
+        for (v, raw_im) in leg_checks {
+            let im_rate = if same_hl_pool {
+                raw_im.clamp(0.40, 2.0)
+            } else if raw_im.is_finite() {
+                raw_im.clamp(0.20, 1.0)
+            } else {
+                0.25
+            };
+            let min_mult = if same_hl_pool { 0.80 } else { 0.40 };
             if let Some(ratio) = self.effective_free_margin_ratio(v) {
                 if ratio < self.cfg.min_free_margin_ratio {
                     return 0.0;
                 }
                 if let Some(free) = self.effective_free_collateral(v) {
-                    // Constraint 1: free >= notional / 2.5 => notional <= free * 2.5
-                    let cap_free = free * 2.5;
+                    // Constraint 1: free >= notional * max(min_mult, im_rate * 1.25)
+                    let free_mult = (im_rate * 1.25).max(min_mult);
+                    let cap_free = free / free_mult;
                     // Constraint 2: (free - im_rate * notional) / eq >= min_post_ratio
-                    let im_rate = 0.20;
                     let est_eq = if ratio > 1e-6 { free / ratio } else { 0.0 };
                     let cap_post = if est_eq > 1e-6 {
                         ((free - min_post_ratio * est_eq) / im_rate).max(0.0)
@@ -473,11 +633,14 @@ impl RiskManager {
             VenueId::LighterRh,
             VenueId::PopDex,
             VenueId::Bulk,
+            VenueId::Backpack,
+            VenueId::Ondo,
         ] {
             let eq = if v == VenueId::EntropyIo {
                 let e_io = self.accounts.get(&VenueId::EntropyIo).map(|a| a.equity_usd).unwrap_or(0.0);
                 let e_hl = self.accounts.get(&VenueId::HlMain).map(|a| a.equity_usd).unwrap_or(0.0);
-                e_io + e_hl
+                let e_xyz = self.accounts.get(&VenueId::HlXyz).map(|a| a.equity_usd).unwrap_or(0.0);
+                e_io + e_hl + e_xyz
             } else {
                 self.accounts.get(&v).map(|a| a.equity_usd).unwrap_or(0.0)
             };
@@ -601,6 +764,69 @@ impl RiskManager {
         }
         None
     }
+
+    /// Build a live snapshot of global unhedged exposure, top contributing symbols,
+    /// daily PnL vs stop-loss limit, open Level-3 venue circuits, and Level-2 paused symbols.
+    pub fn build_health_snapshot<F>(
+        &self,
+        tracked_symbols: &[String],
+        lookup_mid: F,
+    ) -> arb_telemetry::RiskHealthSnapshot
+    where
+        F: Fn(&str) -> Option<f64>,
+    {
+        let now = now_us();
+        let mut global_exp_usd = 0.0;
+        let mut per_sym: Vec<(String, f64)> = Vec::new();
+        for sym in tracked_symbols {
+            if self.is_ignored(sym) {
+                continue;
+            }
+            if let Some(mid) = lookup_mid(sym) {
+                let exp = self.net_delta(sym).abs() * mid;
+                if exp.is_finite() {
+                    global_exp_usd += exp;
+                    if exp >= 0.5 {
+                        per_sym.push((sym.clone(), (exp * 100.0).round() / 100.0));
+                    }
+                }
+            }
+        }
+        per_sym.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        per_sym.truncate(8);
+
+        let mut venue_circuits_open: Vec<String> = self
+            .venue_circuit_open
+            .iter()
+            .map(|v| v.to_string())
+            .collect();
+        venue_circuits_open.sort();
+
+        let mut paused_symbols: Vec<(String, i64)> = self
+            .symbol_paused_until_us
+            .iter()
+            .filter_map(|(sym, &until)| {
+                let rem_s = (until - now) / 1_000_000;
+                if rem_s > 0 {
+                    Some((sym.clone(), rem_s))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        paused_symbols.sort_by(|a, b| b.1.cmp(&a.1));
+
+        arb_telemetry::RiskHealthSnapshot {
+            global_unhedged_exposure_usd: (global_exp_usd * 100.0).round() / 100.0,
+            max_global_exposure_usd: self.cfg.max_global_exposure_usd,
+            top_unhedged_symbols: per_sym,
+            daily_pnl_usd: (self.total_pnl_delta_usd() * 100.0).round() / 100.0,
+            daily_loss_limit_usd: self.cfg.daily_loss_limit_usd,
+            venue_circuits_open,
+            paused_symbols,
+            updated_ts_us: now,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -618,6 +844,33 @@ mod tests {
         rm.apply_fill(VenueId::EntropyIo, "MU", Side::Sell, 10.0);
         assert!((rm.usdc_maker_inventory("MU")).abs() < 1e-9);
         assert!((rm.net_delta("MU")).abs() < 1e-9);
+        assert!(rm.last_fill_ts(VenueId::Arcus, "MU") > 0);
+        assert!(rm.symbol_last_fill_ts("MU") >= rm.last_fill_ts(VenueId::Arcus, "MU"));
+        assert_eq!(rm.last_fill_ts(VenueId::HlMain, "MU"), 0);
+
+        // Carry HL + Lighter immediate apply_fill clears net_delta in 0ms (prevents 15s phantom exposure halt!)
+        rm.apply_fill(VenueId::HlMain, "ONDO", Side::Buy, 2782.0);
+        rm.apply_fill(VenueId::LighterMain, "ONDO", Side::Sell, 2782.0);
+        assert!((rm.net_delta("ONDO")).abs() < 1e-9);
+
+        // Live health snapshot reports unhedged exposure, top symbols, open venue circuits, and paused symbols
+        rm.apply_fill(VenueId::HlMain, "CC", Side::Sell, 3780.0);
+        rm.set_venue_circuit(VenueId::Arcus, true);
+        rm.pause_symbol("CC", 300);
+        let tracked = vec!["ONDO".into(), "CC".into()];
+        let snap = rm.build_health_snapshot(&tracked, |s| match s {
+            "ONDO" => Some(0.16),
+            "CC" => Some(0.08),
+            _ => None,
+        });
+        assert!((snap.global_unhedged_exposure_usd - 302.4).abs() < 0.05);
+        assert_eq!(snap.top_unhedged_symbols.len(), 1);
+        assert_eq!(snap.top_unhedged_symbols[0].0, "CC");
+        assert_eq!(snap.venue_circuits_open, vec!["arcus".to_string()]);
+        assert_eq!(snap.paused_symbols.len(), 1);
+        assert_eq!(snap.paused_symbols[0].0, "CC");
+        assert!(snap.paused_symbols[0].1 > 250);
+        rm.set_venue_circuit(VenueId::Arcus, false);
 
         // Negative markout breaker blocks opening
         let res = rm.can_open_maker(
@@ -858,5 +1111,150 @@ mod tests {
             rm.can_open_carry(VenueId::PopDex, VenueId::HlMain, "SOL", 200.0, true),
             Err("ignored_symbol")
         );
+    }
+
+    #[test]
+    fn test_high_imr_lighter_rh_cashcat_prevents_post_open_margin_breach() {
+        // Reproduces 2026-12-23 23:21 CST CASHCAT incident:
+        // Lighter-RH had $625 equity, 40% free ($250), and default_imf = 5000 (50% IMR / 2x).
+        // Opening $280.5 with hardcoded 20% IMR fooled the gate, then dropped real free margin to 17.4% (<22% guard!).
+        let cfg = toml::from_str::<RiskConfig>("min_free_margin_ratio = 0.35").unwrap();
+        let mut rm = RiskManager::new(cfg, vec![]);
+        rm.adopt_snapshot(
+            &AccountSnapshot {
+                venue: Some(VenueId::Arcus),
+                equity_usd: 740.0,
+                free_collateral_usd: 520.0,
+                margin_used_usd: 220.0,
+                positions: vec![],
+                ts_us: now_us(),
+            },
+            5,
+            &[],
+        );
+        rm.adopt_snapshot(
+            &AccountSnapshot {
+                venue: Some(VenueId::LighterRh),
+                equity_usd: 625.0,
+                free_collateral_usd: 250.0, // 40% free
+                margin_used_usd: 375.0,
+                positions: vec![],
+                ts_us: now_us(),
+            },
+            5,
+            &[],
+        );
+
+        let arc_im = effective_initial_margin_rate(VenueId::Arcus, Some(5.0));
+        let lrh_im = effective_initial_margin_rate(VenueId::LighterRh, Some(2.0));
+        let hl_im = effective_initial_margin_rate(VenueId::HlMain, Some(10.0));
+        let lm_cat_im = effective_initial_margin_rate(VenueId::LighterMain, Some(3.0));
+        assert!((arc_im - 0.20).abs() < 1e-6);
+        assert!((lrh_im - 0.50).abs() < 1e-6);
+        assert!((hl_im - (1.0 / 3.0)).abs() < 1e-6);
+        assert!((lm_cat_im - (1.0 / 3.0)).abs() < 1e-6);
+
+        // Full $280.5 MUST be rejected on Lighter-RH's real 50% IMR!
+        assert_eq!(
+            rm.can_open_carry_with_imr(
+                VenueId::Arcus,
+                VenueId::LighterRh,
+                "CASHCAT",
+                280.5,
+                true,
+                arc_im,
+                lrh_im
+            ),
+            Err("low_post_open_free_margin")
+        );
+
+        // Scaled notional caps cleanly at $120 so post-open free margin stays (250 - 60)/625 = 30.4% >= 30%!
+        let safe_ntl = rm.max_safe_carry_notional_with_imr(
+            VenueId::Arcus,
+            VenueId::LighterRh,
+            280.5,
+            100.0,
+            arc_im,
+            lrh_im,
+        );
+        assert_eq!(safe_ntl, 120.0);
+        assert!(rm
+            .can_open_carry_with_imr(
+                VenueId::Arcus,
+                VenueId::LighterRh,
+                "CASHCAT",
+                safe_ntl,
+                true,
+                arc_im,
+                lrh_im
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn test_hl_xyz_entropy_io_same_pool_combined_margin() {
+        let cfg = toml::from_str::<RiskConfig>("min_free_margin_ratio = 0.30").unwrap();
+        let mut rm = RiskManager::new(cfg, vec![]);
+
+        // Unified HL account: main=$700 + io=$400 (with spot) + xyz=$100 = $1200 total, $480 free (40%)
+        rm.adopt_snapshot(
+            &AccountSnapshot {
+                venue: Some(VenueId::HlMain),
+                equity_usd: 700.0,
+                free_collateral_usd: 480.0,
+                margin_used_usd: 220.0,
+                positions: vec![],
+                ts_us: now_us(),
+            },
+            5,
+            &[],
+        );
+        rm.adopt_snapshot(
+            &AccountSnapshot {
+                venue: Some(VenueId::EntropyIo),
+                equity_usd: 400.0,
+                free_collateral_usd: 480.0,
+                margin_used_usd: 50.0,
+                positions: vec![],
+                ts_us: now_us(),
+            },
+            5,
+            &[],
+        );
+        rm.adopt_snapshot(
+            &AccountSnapshot {
+                venue: Some(VenueId::HlXyz),
+                equity_usd: 100.0,
+                free_collateral_usd: 480.0,
+                margin_used_usd: 0.0,
+                positions: vec![],
+                ts_us: now_us(),
+            },
+            5,
+            &[],
+        );
+
+        assert!((rm.effective_equity_usd(VenueId::HlXyz).unwrap() - 1200.0).abs() < 1e-6);
+        assert!((rm.effective_free_margin_ratio(VenueId::HlXyz).unwrap() - 0.40).abs() < 1e-6);
+
+        let im = effective_initial_margin_rate(VenueId::HlXyz, Some(10.0)); // 1/3
+        // Single-leg HL would allow $540, but BOTH legs (HlXyz + EntropyIo) consume 2/3 combined IMR!
+        // Post-open floor 25% -> max margin budget = 480 - 0.25*1200 = $180 -> max per-leg = $180 / (2/3) = $270!
+        assert_eq!(
+            rm.can_open_carry_with_imr(VenueId::EntropyIo, VenueId::HlXyz, "NVDA", 350.0, true, im, im),
+            Err("low_post_open_free_margin")
+        );
+        let safe = rm.max_safe_carry_notional_with_imr(
+            VenueId::EntropyIo,
+            VenueId::HlXyz,
+            450.0,
+            100.0,
+            im,
+            im,
+        );
+        assert!(safe >= 250.0 && safe <= 270.0, "safe={safe}");
+        assert!(rm
+            .can_open_carry_with_imr(VenueId::EntropyIo, VenueId::HlXyz, "NVDA", safe, true, im, im)
+            .is_ok());
     }
 }
