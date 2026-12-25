@@ -99,10 +99,12 @@ max_sym_notional_usd = 450.0
 min_entry_spread_bps = 0.0
 min_half_spread_bps = 2.0
 spike_entry_offset_bps = 7.0
-exit_target_edge_bps = 0.40
+# Negative exit offset + 0.6bp step-inside -> immediately grabs #1 front-of-queue PostOnly exit
+# so 5s/15s +7.5bp reversion profit locks in within 2~15s instead of sitting at back of queue!
+exit_target_edge_bps = -0.50
 edge_bps = 0.50
 vol_mult = 1.10
-step_inside_spread_bps = 2.5
+step_inside_spread_bps = 0.60
 inv_skew_bps = 4.0
 exit_tighten_start_sec = 10.0
 exit_tighten_full_sec = 60.0
