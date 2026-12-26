@@ -34,6 +34,13 @@ class CoverageTest(unittest.TestCase):
             progress["next_block"] = 201
             checkpoint.write_text(json.dumps(progress))
             self.assertEqual(summary()["capture_rate_pct"], 50)
+            with log.open("a") as f:
+                for idx, usd in [(2, 69.0), (3, 0.0)]:
+                    f.write(json.dumps(dict(old, log_index=idx, classification="below_min_debt",
+                                            repaid_usd=usd)) + "\n")
+            self.assertEqual(summary()["needs_review"], 2)
+            self.assertIsNone(summary()["capture_rate_pct"])
+            self.assertEqual(summary()["below_threshold"], 0)
             progress["updated_ms"] -= 700_000
             checkpoint.write_text(json.dumps(progress))
             self.assertIsNone(summary()["capture_rate_pct"])

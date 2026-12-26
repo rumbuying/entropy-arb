@@ -967,6 +967,7 @@ function renderAll(st) {
   // Row 4.5: External Liquidation Reconciliation
   const rec = st.reconciliation || { total: 0, in_scope_denominator: 0, recent: [] };
   const capStr = !rec.coverage_complete ? '覆盖不完整，暂不统计捕获率'
+    : rec.needs_review ? '存在待核实事件，暂不统计捕获率'
     : rec.capture_rate_pct != null ? `估算捕获率 ${rec.capture_rate_pct}% (${rec.ours_executed || 0}/${rec.in_scope_denominator})`
     : '暂无可计算捕获率的样本';
   document.getElementById('reconMeta').textContent = `近期记录 ${rec.total || 0} 笔 · ${capStr}`;
@@ -981,14 +982,16 @@ function renderAll(st) {
     `<span class="chip"><b class="pos">我方成交</b> ${rec.ours_executed || 0}</span>`,
     `<span class="chip"><b class="${(rec.missed_in_scope || 0) > 0 ? 'neg' : ''}">疑似漏单</b> ${rec.missed_in_scope || 0}</span>`,
     `<span class="chip"><b class="warn-c">未入索引</b> ${rec.not_indexed_borrower || 0}</span>`,
-    `<span class="chip"><b>低于门槛/小额</b> ${rec.below_threshold || 0}</span>`,
+    `<span class="chip"><b>待核实</b> ${rec.needs_review || 0}</span>`,
+    `<span class="chip"><b>低于利润门槛</b> ${rec.below_threshold || 0}</span>`,
     `<span class="chip muted"><b>非白名单市场</b> ${rec.not_in_allowlist || 0}</span>`,
   ].join('');
   const clsMap = {
     ours_executed: ['ok', '我方成交'],
     missed_in_scope: ['ready', '疑似漏单'],
     not_indexed_borrower: ['hot', '未入索引'],
-    below_min_debt: ['watch', '偿还额低于门槛'],
+    small_repayment: ['watch', '小额偿还，原债务待核实'],
+    unpriced: ['watch', '缺少估值'],
     below_min_profit: ['watch', '毛利<$2'],
     not_in_allowlist: ['hypurrfi', '非白名单市场'],
   };
@@ -1000,8 +1003,8 @@ function renderAll(st) {
         <td class="mono"><a class="link-ext" href="${explorer}/tx/${esc(x.tx_hash)}" target="_blank" rel="noopener">#${x.block} · ${shortAddr(x.tx_hash)} ↗</a></td>
         <td><span class="tag ${protoTagCls(x.protocol)}">${esc(x.protocol)}</span> <span class="mono">${esc(x.pair)}</span></td>
         <td class="mono"><a class="link-ext" href="${explorer}/address/${esc(x.borrower)}" target="_blank" rel="noopener">${shortAddr(x.borrower)}</a></td>
-        <td class="num">${fmtUsd(x.repaid_usd || 0, 2)}</td>
-        <td class="num muted">${fmtUsd(x.est_bonus_usd || 0, 2)}</td>
+        <td class="num">${x.repaid_usd > 0 ? fmtUsd(x.repaid_usd, 2) : '—'}</td>
+        <td class="num muted">${x.repaid_usd > 0 ? fmtUsd(x.est_bonus_usd, 2) : '—'}</td>
         <td><span class="tag ${tCls}">${tLbl}</span></td>
         <td class="mono muted">${x.in_borrower_index ? '已索引' : '未索引'} / ${x.in_hot_list ? '热表' : '-'}</td>
       </tr>

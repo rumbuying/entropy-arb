@@ -389,6 +389,10 @@ def _read_reconcile_summary(path: Path, cfg: dict) -> dict:
     dedup = {}
     indexed = set()
     for r in rows:
+        # Historical rows used the amount repaid as the total debt. Preserve
+        # the ledger but do not present that inference as a verified exclusion.
+        if r.get("classification") == "below_min_debt":
+            r["classification"] = "small_repayment" if r.get("repaid_usd") else "unpriced"
         tx = str(r.get("tx_hash", "")).lower()
         legacy = (tx, str(r.get("borrower", "")).lower(),
                   str(r.get("market_id") or r.get("pair") or "").lower())
@@ -404,6 +408,7 @@ def _read_reconcile_summary(path: Path, cfg: dict) -> dict:
         "missed_in_scope": 0,
         "not_indexed_borrower": 0,
         "below_threshold": 0,
+        "needs_review": 0,
         "not_in_allowlist": 0,
     }
     for x in items:
@@ -414,7 +419,9 @@ def _read_reconcile_summary(path: Path, cfg: dict) -> dict:
             counts["missed_in_scope"] += 1
         elif c == "not_indexed_borrower":
             counts["not_indexed_borrower"] += 1
-        elif c in ("below_min_debt", "below_min_profit"):
+        elif c in ("unpriced", "small_repayment"):
+            counts["needs_review"] += 1
+        elif c == "below_min_profit":
             counts["below_threshold"] += 1
         elif c == "not_in_allowlist":
             counts["not_in_allowlist"] += 1
@@ -424,7 +431,7 @@ def _read_reconcile_summary(path: Path, cfg: dict) -> dict:
         "coverage": coverage,
         "coverage_complete": complete,
         "in_scope_denominator": denom,
-        "capture_rate_pct": round(counts["ours_executed"] / denom * 100.0, 1) if complete and denom > 0 else None,
+        "capture_rate_pct": round(counts["ours_executed"] / denom * 100.0, 1) if complete and denom > 0 and not counts["needs_review"] else None,
         **counts,
         "recent": items[:30],
     }

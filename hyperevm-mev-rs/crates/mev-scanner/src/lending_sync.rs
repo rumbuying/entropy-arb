@@ -184,6 +184,14 @@ struct ExternalLiqRecord {
     classification: String,
 }
 
+// A short poll only re-reads positions within half a basis point of HF=1.
+// The normal and shock scans always cover the full hot set.
+type MonitorKey = ([u8; 20], Option<[u8; 32]>, [u8; 20]);
+
+fn critical_hf(hf: f64) -> bool {
+    hf.is_finite() && (1.0..=1.00005).contains(&hf)
+}
+
 pub struct LendingScanner {
     chain_id: u64,
     cfg: LendingConfig,
@@ -202,6 +210,8 @@ pub struct LendingScanner {
     last_logs_poll: Option<Instant>,
     last_hf_poll: Option<Instant>,
     last_hot_poll: Option<Instant>,
+    last_critical_poll: Option<Instant>,
+    critical: HashSet<MonitorKey>,
     last_reconcile_poll: Option<Instant>,
     last_critical_log: Option<Instant>,
     reconcile_backlog: bool,
@@ -281,6 +291,8 @@ impl LendingScanner {
             last_logs_poll: None,
             last_hf_poll: None,
             last_hot_poll: None,
+            last_critical_poll: None,
+            critical: HashSet::new(),
             last_reconcile_poll: None,
             last_critical_log: None,
             reconcile_backlog: false,
@@ -341,7 +353,11 @@ impl LendingScanner {
                     .last_hot_poll
                     .map(|t| t.elapsed() >= Duration::from_secs(hot_poll_interval_secs))
                     .unwrap_or(true);
-        if periodic_due || (shock_triggered && has_hot) {
+        let critical_only = !periodic_due && !shock_triggered && hot_poll_interval_secs > 1
+            && has_hot && !self.critical.is_empty()
+            && self.last_critical_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+        if periodic_due || (shock_triggered && has_hot) || critical_only {
+            self.last_critical_poll = Some(Instant::now());
             // An extra shock scan must not push the regular deadline into the future.
             if periodic_due {
                 self.last_hot_poll = Some(Instant::now());
@@ -349,6 +365,7 @@ impl LendingScanner {
             let (act, blk_opt, bf_opt, ms) = self
                 .poll_hot_watchlist(
                     hot_rpc,
+                    critical_only,
                     latest_block,
                     shock_triggered,
                     usd_prices,
@@ -1130,8 +1147,11 @@ impl LendingScanner {
                     "ours_executed"
                 } else if !in_allowlist {
                     "not_in_allowlist"
+                } else if !repaid_usd.is_finite() || repaid_usd <= 0.0 {
+                    "unpriced"
                 } else if repaid_usd < self.cfg.min_debt_usd {
-                    "below_min_debt"
+                    // A liquidator may repay only a fraction of the outstanding debt.
+                    "small_repayment"
                 } else if est_bonus_usd < 2.0 {
                     "below_min_profit"
                 } else if !in_borrower_index {
@@ -1207,8 +1227,11 @@ impl LendingScanner {
 
                 let classification = if !our_liq_lower.is_empty() && caller == our_liq_lower {
                     "ours_executed"
+                } else if !repaid_usd.is_finite() || repaid_usd <= 0.0 {
+                    "unpriced"
                 } else if repaid_usd < self.cfg.min_debt_usd {
-                    "below_min_debt"
+                    // A liquidator may repay only a fraction of the outstanding debt.
+                    "small_repayment"
                 } else if est_bonus_usd < 2.0 {
                     "below_min_profit"
                 } else if !in_borrower_index {
@@ -1809,6 +1832,7 @@ impl LendingScanner {
     async fn poll_hot_watchlist(
         &mut self,
         rpc: &EvmRpcClient,
+        critical_only: bool,
         block_number: u64,
         shock_triggered: bool,
         usd_prices: &HashMap<String, f64>,
@@ -1818,10 +1842,18 @@ impl LendingScanner {
         let mut actionable = Vec::new();
         let mut calls: Vec<Call3> = Vec::new();
 
+        let aave: Vec<_> = self.hot_aave_targets.iter().filter(|t| {
+            !critical_only || self.critical.contains(&(t.pool_addr, None, t.borrower_addr))
+        }).collect();
+        let morpho: Vec<_> = self.hot_morpho_targets.iter().filter(|t| {
+            !critical_only || self.critical.contains(&(t.morpho_addr, Some(t.market_id), t.borrower_addr))
+        }).collect();
+        let mut next_critical = HashSet::new();
+
         // Collect unique Morpho markets referenced by hot watchlist
         let mut hot_mkts: Vec<([u8; 20], [u8; 32])> = Vec::new();
         let mut seen_mkts: HashSet<[u8; 32]> = HashSet::new();
-        for mt in &self.hot_morpho_targets {
+        for mt in &morpho {
             if self.morpho_markets.contains_key(&mt.market_id) && seen_mkts.insert(mt.market_id) {
                 hot_mkts.push((mt.morpho_addr, mt.market_id));
             }
@@ -1841,8 +1873,8 @@ impl LendingScanner {
 
         // Pack: [Aave getUserAccountData...] + [Morpho simulated accrual + market() + oracle.price()...] + [Morpho position()...]
         let aave_start = calls.len();
-        let aave_len = self.hot_aave_targets.len();
-        for t in &self.hot_aave_targets {
+        let aave_len = aave.len();
+        for t in &aave {
             calls.push(Call3 {
                 target: t.pool_addr,
                 allow_failure: true,
@@ -1855,7 +1887,7 @@ impl LendingScanner {
             calls.extend(market_calls(*morpho_addr, mid, &meta.params));
         }
         let pos_start = calls.len();
-        for mt in &self.hot_morpho_targets {
+        for mt in &morpho {
             calls.push(Call3 {
                 target: mt.morpho_addr,
                 allow_failure: true,
@@ -1863,6 +1895,7 @@ impl LendingScanner {
             });
         }
         if calls.len() <= 2 {
+            self.critical.clear();
             return Ok((actionable, None, None, 0.0));
         }
 
@@ -1882,7 +1915,7 @@ impl LendingScanner {
         let mut min_hot_desc = String::new();
 
         // 1. Decode hot Aave targets
-        for (i, t) in self.hot_aave_targets.iter().enumerate() {
+        for (i, t) in aave.iter().enumerate() {
             let res = &results[aave_start + i];
             if !res.success || res.return_data.len() < 192 {
                 continue;
@@ -1896,7 +1929,10 @@ impl LendingScanner {
                     let short_b = &t.borrower_hex[..t.borrower_hex.len().min(10)];
                     min_hot_desc = format!("{} {} debt=${:.0}", t.proto_name, short_b, acct.total_debt_usd);
                 }
-                if acct.health_factor < trigger_hf_threshold {
+                if critical_hf(acct.health_factor) {
+                    next_critical.insert((t.pool_addr, None, t.borrower_addr));
+                }
+                if acct.health_factor < trigger_hf_threshold && (!critical_only || acct.health_factor < 1.0) {
                     if let Some(cand) = evaluate_aave_borrower(
                         &t.proto_name,
                         &t.borrower_hex,
@@ -1932,7 +1968,7 @@ impl LendingScanner {
         }
 
         // 3. Decode hot Morpho positions
-        for (i, mt) in self.hot_morpho_targets.iter().enumerate() {
+        for (i, mt) in morpho.iter().enumerate() {
             let res = &results[pos_start + i];
             if !res.success || res.return_data.len() < 96 {
                 continue;
@@ -1969,7 +2005,10 @@ impl LendingScanner {
                 let short_b = &mt.borrower_hex[..mt.borrower_hex.len().min(10)];
                 min_hot_desc = format!("{} {} debt=${:.0}", proto_label, short_b, debt_usd);
             }
-            if hf >= trigger_hf_threshold {
+            if critical_hf(hf) {
+                next_critical.insert((mt.morpho_addr, Some(mt.market_id), mt.borrower_addr));
+            }
+            if hf >= trigger_hf_threshold || (critical_only && hf >= 1.0) {
                 continue;
             }
             if let Some(cand) = evaluate_morpho_borrower(
@@ -2008,6 +2047,11 @@ impl LendingScanner {
             }
         }
 
+        if next_critical != self.critical || (critical_only && !actionable.is_empty()) {
+            info!(block = eff_blk, targets = next_critical.len(), critical_only,
+                min_hf = %min_hot_hf, actionable = actionable.len(), "[CRITICAL_HF] monitoring transition");
+        }
+        self.critical = next_critical;
         // Record exact block & latency on shock-triggered hot reads or periodic critical-HF snapshots
         let crit_due = shock_triggered
             || (min_hot_hf < 1.03
@@ -2023,7 +2067,7 @@ impl LendingScanner {
                 shock = shock_triggered,
                 rpc_ms = format!("{:.1}", rpc_ms),
                 hot_aave = aave_len,
-                hot_morpho = self.hot_morpho_targets.len(),
+                hot_morpho = morpho.len(),
                 min_hf = format!("{:.5}", min_hot_hf),
                 target = %min_hot_desc,
                 actionable = actionable.len(),
@@ -2032,5 +2076,18 @@ impl LendingScanner {
         }
 
         Ok((actionable, live_blk, live_bf, rpc_ms))
+    }
+}
+
+#[cfg(test)]
+mod critical_tests {
+    #[test]
+    fn only_pre_crossing_positions_need_extra_reads() {
+        use super::critical_hf;
+        assert!(critical_hf(1.000004));
+        assert!(critical_hf(1.0));
+        assert!(!critical_hf(1.00045));
+        assert!(!critical_hf(0.9999));
+        assert!(!critical_hf(f64::NAN));
     }
 }
