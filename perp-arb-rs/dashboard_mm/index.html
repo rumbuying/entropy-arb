@@ -330,23 +330,32 @@ async function refresh() {
     document.getElementById('pUptime').textContent = `运行 ${fmtDur(st.uptime_sec || 0)}`;
 
     const net = st.total_net_pnl_usd || 0;
+    const execNet = st.total_exec_net_pnl_usd ?? net;
+    const cycNet = st.completed_cycles_net_pnl_usd ?? 0;
+    const exBest = st.net_pnl_ex_best_cycle_usd ?? 0;
     const kNet = document.getElementById('kNet');
     kNet.textContent = fmtSign(net, 3);
     kNet.className = 'big ' + (net >= 0 ? 'pos' : 'neg');
-    document.getElementById('kCap').textContent = `回撤 $${(st.max_drawdown_usd||0).toFixed(2)}`;
-    document.getElementById('kNetSub').innerHTML = `<span>已实现 ${fmtSign(st.total_realized_pnl_usd||0,3)}</span><span>浮盈 ${fmtSign(st.total_unrealized_pnl_usd||0,3)} · 费 $${(st.total_fees_usd||0).toFixed(3)}</span>`;
+    document.getElementById('kCap').textContent = `可执行 ${fmtSign(execNet,3)} · DD $${(st.max_drawdown_usd||0).toFixed(2)}`;
+    document.getElementById('kNetSub').innerHTML = `<span>完整回合 ${fmtSign(cycNet,3)} (去最大 ${fmtSign(exBest,3)})</span><span>费 $${(st.total_fees_usd||0).toFixed(3)}</span>`;
 
     const mkRatio = st.total_fills > 0 ? ((st.total_maker_fills / st.total_fills) * 100).toFixed(1) : '100.0';
     document.getElementById('kFills').textContent = `${st.total_fills || 0} 笔 (${mkRatio}%)`;
     document.getElementById('kVol').textContent = `量 ${fmtUsd(st.total_volume_usd || 0, 0)}`;
-    document.getElementById('kFillSub').innerHTML = `<span>往返 ${st.total_roundtrips || 0}</span><span>胜率 ${(st.win_rate_pct||0).toFixed(1)}%</span>`;
+    const cTot = st.total_completed_cycles ?? 0;
+    const cWr = st.cycle_win_rate_pct ?? 0;
+    const c15 = st.fast_15s_cycles ?? 0;
+    const p15 = st.closed_15s_notional_pct ?? 0;
+    document.getElementById('kFillSub').innerHTML = `<span>完整回合 ${cTot} (胜${cWr.toFixed(0)}% · ≤15s:${c15})</span><span>15s平 ${p15.toFixed(0)}%</span>`;
 
-    const m15 = st.overall_markout_15s_bps || 0;
+    const om15 = st.open_markout_15s_bps ?? st.overall_markout_15s_bps ?? 0;
+    const om5 = st.open_markout_5s_bps ?? st.overall_markout_5s_bps ?? 0;
+    const om60 = st.open_markout_60s_bps ?? st.overall_markout_60s_bps ?? 0;
     const kMk = document.getElementById('kMk15');
-    kMk.textContent = fmtBp(m15);
-    kMk.className = 'big ' + (m15 >= 0 ? 'pos' : 'neg');
-    document.getElementById('kToxic').textContent = `毒流急撤 ${st.total_toxic_pulls || 0}`;
-    document.getElementById('kMkSub').innerHTML = `<span>5s ${fmtBp(st.overall_markout_5s_bps||0)}</span><span>60s ${fmtBp(st.overall_markout_60s_bps||0)}</span>`;
+    kMk.textContent = fmtBp(om15);
+    kMk.className = 'big ' + (om15 >= 0 ? 'pos' : 'neg');
+    document.getElementById('kToxic').textContent = `毒撤 ${st.total_toxic_pulls || 0} · ALO拒 ${st.total_alo_rejections || 0}`;
+    document.getElementById('kMkSub').innerHTML = `<span>开仓5s ${fmtBp(om5)} · 60s ${fmtBp(om60)}</span><span>穿透${st.total_trade_through_fills||0}/排${st.total_queue_fills||0}/抢撤${st.total_cancel_race_fills||0}</span>`;
 
     document.getElementById('kHold').textContent = `${(st.hold_p50_sec||0).toFixed(1)}s`;
     document.getElementById('kGross').textContent = `库存 ${fmtUsd(st.total_gross_notional_usd||0, 0)}`;
@@ -372,10 +381,10 @@ async function refresh() {
           <span class="pill ${t.symbols_quoting>0?'on':'info'}">${t.symbols_quoting}/${t.symbols_loaded} 挂单中</span>
         </div>
         <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:8px;font-family:var(--mono);font-size:12px;">
-          <div><div class="muted" style="font-size:11px;">净 PnL / Maker率</div><b class="${t.net_pnl_usd>=0?'pos':'neg'}">${fmtSign(t.net_pnl_usd,3)}</b> <span class="muted">(${t.maker_ratio_pct.toFixed(0)}%)</span></div>
-          <div><div class="muted" style="font-size:11px;">成交 / 交易量</div><b>${t.fills} · ${fmtUsd(t.volume_usd,0)}</b></div>
-          <div><div class="muted" style="font-size:11px;">5s / 15s Markout</div><b class="${t.markout_15s_bps>=0?'pos':'neg'}">${fmtBp(t.markout_5s_bps)} / ${fmtBp(t.markout_15s_bps)}</b></div>
-          <div><div class="muted" style="font-size:11px;">req/$1量 · 库存</div><b>${t.reqs_per_dollar_vol.toFixed(2)} · ${fmtUsd(t.gross_notional_usd,0)}</b></div>
+          <div><div class="muted" style="font-size:11px;">净 PnL / 完整回合</div><b class="${t.net_pnl_usd>=0?'pos':'neg'}">${fmtSign(t.net_pnl_usd,3)}</b> <span class="muted">(${t.completed_cycles||0}回/${t.win_cycles||0}胜)</span></div>
+          <div><div class="muted" style="font-size:11px;">成交 / 交易量 / ≤15s</div><b>${t.fills} · ${fmtUsd(t.volume_usd,0)} · ${t.fast_15s_cycles||0}</b></div>
+          <div><div class="muted" style="font-size:11px;">开仓 5s / 15s Markout</div><b class="${(t.open_markout_15s_bps??t.markout_15s_bps)>=0?'pos':'neg'}">${fmtBp(t.open_markout_5s_bps??t.markout_5s_bps)} / ${fmtBp(t.open_markout_15s_bps??t.markout_15s_bps)}</b></div>
+          <div><div class="muted" style="font-size:11px;">req/$1量 · 可执行净额</div><b class="${t.reqs_per_dollar_vol<=0.35?'pos':(t.reqs_per_dollar_vol<=0.8?'warn-c':'neg')}">${t.reqs_per_dollar_vol.toFixed(2)}</b> <span class="muted">· ${fmtSign(t.exec_net_pnl_usd??t.net_pnl_usd,3)}</span></div>
         </div>
       </div>`;
     }).join('');

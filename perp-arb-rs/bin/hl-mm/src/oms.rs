@@ -1,0 +1,580 @@
+use arb_core::{AccountSnapshot, FillEvent, OrderUpdateEvent, Side, VenueId};
+use arb_venues::hyperliquid::HlOpenOrder;
+use arb_venues::traits::FillDeduper;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveSlotStatus {
+    Open,
+    Canceling,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveRestingOrder {
+    pub order_id: String,
+    pub cloid: String,
+    #[allow(dead_code)]
+    pub side: Side,
+    pub price: f64,
+    pub orig_qty: f64,
+    pub rem_qty: f64,
+    pub filled_qty: f64,
+    #[allow(dead_code)]
+    pub reduce_only: bool,
+    pub status: LiveSlotStatus,
+    pub cancel_sent_ms: i64,
+}
+
+impl LiveRestingOrder {
+    pub fn new_open(
+        order_id: String,
+        cloid: String,
+        side: Side,
+        price: f64,
+        qty: f64,
+        reduce_only: bool,
+    ) -> Self {
+        Self {
+            order_id,
+            cloid,
+            side,
+            price,
+            orig_qty: qty,
+            rem_qty: qty,
+            filled_qty: 0.0,
+            reduce_only,
+            status: LiveSlotStatus::Open,
+            cancel_sent_ms: 0,
+        }
+    }
+
+    pub fn matches_id(&self, order_id: &str, cloid: &str) -> bool {
+        (!order_id.is_empty() && !self.order_id.is_empty() && self.order_id == order_id)
+            || (!cloid.is_empty() && !self.cloid.is_empty() && self.cloid == cloid)
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct LiveOrders {
+    pub bid: Option<LiveRestingOrder>,
+    pub ask: Option<LiveRestingOrder>,
+    pub last_action_ms: i64,
+    pub needs_reconcile: bool,
+}
+
+impl LiveOrders {
+    pub fn has_any(&self) -> bool {
+        self.bid.is_some() || self.ask.is_some()
+    }
+
+    pub fn has_pending_cancel(&self) -> bool {
+        self.bid
+            .as_ref()
+            .map(|o| o.status == LiveSlotStatus::Canceling)
+            .unwrap_or(false)
+            || self
+                .ask
+                .as_ref()
+                .map(|o| o.status == LiveSlotStatus::Canceling)
+                .unwrap_or(false)
+    }
+
+    #[allow(dead_code)]
+    pub fn slot(&self, side: Side) -> Option<&LiveRestingOrder> {
+        match side {
+            Side::Buy => self.bid.as_ref(),
+            Side::Sell => self.ask.as_ref(),
+        }
+    }
+
+    pub fn slot_mut(&mut self, side: Side) -> &mut Option<LiveRestingOrder> {
+        match side {
+            Side::Buy => &mut self.bid,
+            Side::Sell => &mut self.ask,
+        }
+    }
+
+    /// Mark an open order as `Canceling` WITHOUT deleting the local record before exchange confirmation.
+    /// Returns `Some(cloid)` if a cancel request should be dispatched.
+    pub fn begin_cancel(&mut self, side: Side, now_ms: i64, retry_after_ms: i64) -> Option<String> {
+        let ord = self.slot_mut(side).as_mut()?;
+        if ord.status == LiveSlotStatus::Canceling && now_ms - ord.cancel_sent_ms < retry_after_ms {
+            return None;
+        }
+        ord.status = LiveSlotStatus::Canceling;
+        ord.cancel_sent_ms = now_ms;
+        Some(ord.cloid.clone())
+    }
+
+    /// Process exchange cancel outcome:
+    /// - `Ok(())`: exchange confirmed canceled (or already absent) -> remove slot cleanly.
+    /// - `Err(_)`: keep slot in `Canceling` and set `needs_reconcile = true` so watchdog verifies truth!
+    pub fn on_cancel_ack(&mut self, side: Side, cloid: &str, result: Result<(), &str>) {
+        let slot = self.slot_mut(side);
+        let matches = slot.as_ref().map(|o| o.cloid == cloid).unwrap_or(false);
+        if !matches {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                *slot = None;
+            }
+            Err(_) => {
+                if let Some(o) = slot.as_mut() {
+                    o.status = LiveSlotStatus::Canceling;
+                }
+                self.needs_reconcile = true;
+            }
+        }
+    }
+
+    /// Apply a fill by `order_id / cloid` with exact partial-fill `rem_qty` tracking!
+    /// Never wipes a partially filled resting order! Handles late fills arriving while `Canceling`.
+    /// Returns `true` if the order matched locally (`false` triggers an async reconcile flag).
+    pub fn apply_fill_event(&mut self, fill: &FillEvent, min_base: f64) -> bool {
+        let fill_qty = fill.qty_delta.abs();
+        let slot = self.slot_mut(fill.side);
+        if let Some(ord) = slot.as_mut() {
+            if ord.matches_id(&fill.order_id, &fill.client_order_id) {
+                ord.filled_qty += fill_qty;
+                ord.rem_qty = (ord.rem_qty - fill_qty).max(0.0);
+                if ord.order_id.is_empty() && !fill.order_id.is_empty() {
+                    ord.order_id = fill.order_id.clone();
+                }
+                if ord.rem_qty <= (min_base * 0.5).max(1e-10) {
+                    *slot = None;
+                }
+                return true;
+            }
+            // Different order id on same side (late fill from previous order / orphan): flag reconcile
+            self.needs_reconcile = true;
+            return false;
+        }
+        // Fill arrived when no local resting order existed (late cancel race / orphan)
+        false
+    }
+
+    /// Apply an order status update by `order_id / cloid` with remaining qty sync.
+    pub fn apply_order_update(&mut self, ou: &OrderUpdateEvent, min_base: f64) {
+        let slot = self.slot_mut(ou.side);
+        let Some(ord) = slot.as_mut() else {
+            return;
+        };
+        if !ord.matches_id(&ou.order_id, &ou.client_order_id) {
+            return;
+        }
+        if ord.order_id.is_empty() && !ou.order_id.is_empty() {
+            ord.order_id = ou.order_id.clone();
+        }
+        if ou.status.is_terminal() {
+            *slot = None;
+            return;
+        }
+        if ou.orig_qty > 0.0 {
+            ord.orig_qty = ou.orig_qty;
+            ord.filled_qty = ou.filled_qty.max(ord.filled_qty);
+            ord.rem_qty = (ord.orig_qty - ord.filled_qty).max(0.0);
+            if ord.rem_qty <= (min_base * 0.5).max(1e-10) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+/// Venue-level liveness & safety state gating LIVE quoting across market + private streams.
+#[derive(Debug, Clone)]
+pub struct VenueHealth {
+    pub market_up: bool,
+    pub private_up: bool,
+    pub reconciled: bool,
+    pub pending_cancel_all: bool,
+    pub freeze_reason: Option<String>,
+}
+
+impl Default for VenueHealth {
+    fn default() -> Self {
+        Self {
+            market_up: false,
+            private_up: false,
+            reconciled: false,
+            pending_cancel_all: false,
+            freeze_reason: Some("boot_reconciling".into()),
+        }
+    }
+}
+
+impl VenueHealth {
+    #[allow(dead_code)]
+    pub fn can_quote(&self, needs_private: bool) -> bool {
+        self.market_up
+            && (!needs_private || self.private_up)
+            && self.reconciled
+            && !self.pending_cancel_all
+            && self.freeze_reason.is_none()
+    }
+}
+
+/// Full live OMS safety supervisor:
+/// - Idempotent fill deduplicator (`trade_id`)
+/// - Per-venue stream liveness + freeze-on-disconnect + forced cancel-all
+/// - Startup & reconnect position/order reconciliation
+pub struct LiveOmsGuard {
+    pub deduper: FillDeduper,
+    pub venues: HashMap<VenueId, VenueHealth>,
+}
+
+impl Default for LiveOmsGuard {
+    fn default() -> Self {
+        Self {
+            deduper: FillDeduper::new(4096),
+            venues: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ReconcileReport {
+    pub positions_restored: usize,
+    pub orders_restored: usize,
+    pub orphan_orders_to_cancel: Vec<(String, String, String)>, // (symbol, oid, cloid)
+}
+
+impl LiveOmsGuard {
+    pub fn register_venue(&mut self, venue: VenueId, initial_reconciled: bool) {
+        self.venues.insert(
+            venue,
+            VenueHealth {
+                market_up: true,
+                private_up: true,
+                reconciled: initial_reconciled,
+                pending_cancel_all: false,
+                freeze_reason: if initial_reconciled {
+                    None
+                } else {
+                    Some("boot_reconciling".into())
+                },
+            },
+        );
+    }
+
+    pub fn on_market_stream_down(&mut self, venue: VenueId) {
+        let vh = self.venues.entry(venue).or_default();
+        vh.market_up = false;
+        vh.reconciled = false;
+        vh.pending_cancel_all = true;
+        vh.freeze_reason = Some(format!("market_stream_down:{}", venue));
+    }
+
+    pub fn on_private_stream_down(&mut self, venue: VenueId) {
+        let vh = self.venues.entry(venue).or_default();
+        vh.private_up = false;
+        vh.reconciled = false;
+        vh.pending_cancel_all = true;
+        vh.freeze_reason = Some(format!("private_stream_down:{}", venue));
+    }
+
+    pub fn on_market_stream_up(&mut self, venue: VenueId) {
+        let vh = self.venues.entry(venue).or_default();
+        vh.market_up = true;
+    }
+
+    pub fn on_private_stream_ready(&mut self, venue: VenueId) {
+        let vh = self.venues.entry(venue).or_default();
+        vh.private_up = true;
+    }
+
+    pub fn is_pair_allowed(&self, maker: VenueId, leader: Option<VenueId>) -> Result<(), &'static str> {
+        let Some(mv) = self.venues.get(&maker) else {
+            return Err("venue_unregistered");
+        };
+        if !mv.market_up {
+            return Err("maker_stream_down");
+        }
+        if !mv.private_up {
+            return Err("private_stream_down");
+        }
+        if mv.pending_cancel_all {
+            return Err("pending_cancel_all");
+        }
+        if !mv.reconciled || mv.freeze_reason.is_some() {
+            return Err("reconciling");
+        }
+        if let Some(lv) = leader {
+            if let Some(lh) = self.venues.get(&lv) {
+                if !lh.market_up {
+                    return Err("leader_stream_down");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reconcile local `live_orders` and open positions against authoritative exchange snapshots.
+    /// - Restores exact open orders for configured symbols on `venue`.
+    /// - Flags any duplicate-side or unmanaged open orders for immediate cancellation.
+    /// - Marks venue reconciled ONLY once `orphan_orders_to_cancel` is empty (or after caller cancels them).
+    pub fn apply_exchange_reconcile(
+        &mut self,
+        venue: VenueId,
+        managed_symbols: &HashSet<String>,
+        snap: &AccountSnapshot,
+        open_orders: &[HlOpenOrder],
+        live_orders: &mut HashMap<String, LiveOrders>,
+        mut apply_position: impl FnMut(&str, f64, f64),
+    ) -> ReconcileReport {
+        let mut rep = ReconcileReport::default();
+
+        // 1. Sync authoritative positions for all managed symbols on this venue (0 if absent from snap)
+        let mut pos_map: HashMap<String, (f64, f64)> = HashMap::new();
+        for p in &snap.positions {
+            let su = p.symbol.to_uppercase();
+            if managed_symbols.contains(&su) && p.size.abs() > 1e-12 {
+                pos_map.insert(su, (p.size, p.entry_px.unwrap_or(0.0)));
+            }
+        }
+        for sym in managed_symbols {
+            if let Some(&(sz, epx)) = pos_map.get(sym) {
+                apply_position(sym, sz, epx);
+                rep.positions_restored += 1;
+            } else {
+                apply_position(sym, 0.0, 0.0);
+            }
+        }
+
+        // 2. Rebuild live_orders cleanly for this venue from authoritative exchange open orders
+        for sym in managed_symbols {
+            let k = format!("{}:{}", venue, sym);
+            let lo = live_orders.entry(k).or_default();
+            lo.bid = None;
+            lo.ask = None;
+            lo.needs_reconcile = false;
+        }
+        for oo in open_orders {
+            let su = oo.symbol.to_uppercase();
+            if !managed_symbols.contains(&su) {
+                // Never touch orders for symbols managed by other strategies (e.g. perp-arb-rs)!
+                continue;
+            }
+            let k = format!("{}:{}", venue, su);
+            let lo = live_orders.entry(k).or_default();
+            let slot = lo.slot_mut(oo.side);
+            if slot.is_some() {
+                // More than 1 resting order on same side -> schedule duplicate for cancel
+                rep.orphan_orders_to_cancel.push((
+                    su,
+                    oo.order_id.clone(),
+                    oo.cloid.clone(),
+                ));
+            } else {
+                let mut rec = LiveRestingOrder::new_open(
+                    oo.order_id.clone(),
+                    oo.cloid.clone(),
+                    oo.side,
+                    oo.price,
+                    oo.orig_qty.max(oo.qty),
+                    oo.reduce_only,
+                );
+                rec.rem_qty = oo.qty;
+                rec.filled_qty = (rec.orig_qty - rec.rem_qty).max(0.0);
+                *slot = Some(rec);
+                rep.orders_restored += 1;
+            }
+        }
+
+        if let Some(vh) = self.venues.get_mut(&venue) {
+            if rep.orphan_orders_to_cancel.is_empty() && !vh.pending_cancel_all {
+                vh.reconciled = true;
+                vh.freeze_reason = None;
+            }
+        }
+        rep
+    }
+
+    pub fn mark_cancel_all_verified(&mut self, venue: VenueId) {
+        if let Some(vh) = self.venues.get_mut(&venue) {
+            vh.pending_cancel_all = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arb_core::VenuePosition;
+
+    fn mk_fill(oid: &str, cloid: &str, tid: &str, side: Side, qty: f64) -> FillEvent {
+        FillEvent {
+            venue: VenueId::EntropyIo,
+            symbol: "NVDA".into(),
+            order_id: oid.into(),
+            client_order_id: cloid.into(),
+            trade_id: tid.into(),
+            side,
+            qty_delta: qty,
+            price: 100.0,
+            fee_usd: 0.003,
+            is_maker: true,
+            exchange_ts_us: 1_000_000,
+            recv_ts_us: 1_000_100,
+        }
+    }
+
+    #[test]
+    fn test_partial_fill_retains_resting_order_until_fully_filled_and_dedupes() {
+        let mut guard = LiveOmsGuard::default();
+        let mut lo = LiveOrders::default();
+        lo.bid = Some(LiveRestingOrder::new_open(
+            "101".into(),
+            "0xabc".into(),
+            Side::Buy,
+            100.0,
+            1.5,
+            false,
+        ));
+
+        // 1. Partial fill of 0.6 -> order MUST remain open with rem_qty = 0.9!
+        let f1 = mk_fill("101", "0xabc", "t1", Side::Buy, 0.6);
+        assert!(guard.deduper.insert_if_new(f1.trade_id.clone()));
+        assert!(lo.apply_fill_event(&f1, 0.01));
+        let rem = lo.bid.as_ref().expect("partial fill must NOT drop resting order!");
+        assert!((rem.rem_qty - 0.9).abs() < 1e-9);
+        assert!((rem.filled_qty - 0.6).abs() < 1e-9);
+
+        // 2. Duplicate fill t1 -> MUST be rejected by deduper!
+        assert!(!guard.deduper.insert_if_new(f1.trade_id.clone()));
+
+        // 3. Final fill of 0.9 -> order clears cleanly!
+        let f2 = mk_fill("101", "0xabc", "t2", Side::Buy, 0.9);
+        assert!(guard.deduper.insert_if_new(f2.trade_id.clone()));
+        assert!(lo.apply_fill_event(&f2, 0.01));
+        assert!(lo.bid.is_none());
+    }
+
+    #[test]
+    fn test_cancel_failure_retains_slot_and_late_fill_during_canceling_clears() {
+        let mut lo = LiveOrders::default();
+        lo.ask = Some(LiveRestingOrder::new_open(
+            "202".into(),
+            "0xdef".into(),
+            Side::Sell,
+            101.0,
+            2.0,
+            false,
+        ));
+
+        // 1. Begin cancel -> slot stays present in Canceling state
+        let cloid = lo.begin_cancel(Side::Sell, 5000, 1000).unwrap();
+        assert_eq!(cloid, "0xdef");
+        assert_eq!(lo.ask.as_ref().unwrap().status, LiveSlotStatus::Canceling);
+
+        // 2. Cancel HTTP call FAILS -> slot MUST NOT be deleted; needs_reconcile flagged!
+        lo.on_cancel_ack(Side::Sell, "0xdef", Err("timeout"));
+        assert!(lo.ask.is_some());
+        assert!(lo.needs_reconcile);
+
+        // 3. Late partial fill (0.5) arrives while Canceling -> rem_qty drops to 1.5
+        let late1 = mk_fill("202", "0xdef", "t_late1", Side::Sell, 0.5);
+        assert!(lo.apply_fill_event(&late1, 0.01));
+        assert!((lo.ask.as_ref().unwrap().rem_qty - 1.5).abs() < 1e-9);
+
+        // 4. Retry cancel succeeds -> slot cleared cleanly!
+        let cloid2 = lo.begin_cancel(Side::Sell, 6500, 1000).unwrap();
+        assert_eq!(cloid2, "0xdef");
+        lo.on_cancel_ack(Side::Sell, "0xdef", Ok(()));
+        assert!(lo.ask.is_none());
+    }
+
+    #[test]
+    fn test_disconnect_freezes_quoting_and_reconcile_restores_positions_and_orders() {
+        let mut guard = LiveOmsGuard::default();
+        guard.register_venue(VenueId::EntropyIo, true);
+        guard.register_venue(VenueId::HlXyz, true);
+        assert!(guard.is_pair_allowed(VenueId::EntropyIo, Some(VenueId::HlXyz)).is_ok());
+
+        // Leader stream disconnect -> IMMEDIATELY blocks quoting on dependent maker pair!
+        guard.on_market_stream_down(VenueId::HlXyz);
+        assert_eq!(
+            guard.is_pair_allowed(VenueId::EntropyIo, Some(VenueId::HlXyz)),
+            Err("leader_stream_down")
+        );
+
+        // Private stream disconnect -> blocks quoting & demands cancel_all + reconcile!
+        guard.on_private_stream_down(VenueId::EntropyIo);
+        assert_eq!(
+            guard.is_pair_allowed(VenueId::EntropyIo, Some(VenueId::HlXyz)),
+            Err("private_stream_down")
+        );
+        assert!(guard.venues[&VenueId::EntropyIo].pending_cancel_all);
+
+        // Streams come back up, cancel_all verified, and exchange reconcile runs:
+        guard.on_market_stream_up(VenueId::HlXyz);
+        guard.on_private_stream_ready(VenueId::EntropyIo);
+        guard.mark_cancel_all_verified(VenueId::EntropyIo);
+        // Still blocked until reconcile confirms exchange state!
+        assert_eq!(
+            guard.is_pair_allowed(VenueId::EntropyIo, Some(VenueId::HlXyz)),
+            Err("reconciling")
+        );
+
+        let managed: HashSet<String> = ["NVDA".to_string(), "DRAM".to_string()].into_iter().collect();
+        let snap = AccountSnapshot {
+            venue: Some(VenueId::EntropyIo),
+            equity_usd: 3512.50,
+            free_collateral_usd: 3200.0,
+            margin_used_usd: 312.5,
+            positions: vec![VenuePosition {
+                symbol: "NVDA".into(),
+                size: 1.25,
+                entry_px: Some(135.50),
+                unrealized_pnl: Some(1.2),
+                liq_px: None,
+            }],
+            ts_us: 1000,
+        };
+        let open_orders = vec![
+            HlOpenOrder {
+                symbol: "NVDA".into(),
+                order_id: "5001".into(),
+                cloid: "0x1111".into(),
+                side: Side::Sell,
+                price: 136.0,
+                qty: 1.0,
+                orig_qty: 1.25,
+                reduce_only: true,
+            },
+            // Unmanaged symbol (e.g. owned by perp-arb-rs) MUST NOT be touched!
+            HlOpenOrder {
+                symbol: "BTC".into(),
+                order_id: "9999".into(),
+                cloid: "0x9999".into(),
+                side: Side::Buy,
+                price: 90000.0,
+                qty: 0.1,
+                orig_qty: 0.1,
+                reduce_only: false,
+            },
+        ];
+        let mut live_orders = HashMap::new();
+        let mut restored_pos = HashMap::new();
+        let rep = guard.apply_exchange_reconcile(
+            VenueId::EntropyIo,
+            &managed,
+            &snap,
+            &open_orders,
+            &mut live_orders,
+            |sym, sz, px| {
+                restored_pos.insert(sym.to_string(), (sz, px));
+            },
+        );
+        assert_eq!(rep.positions_restored, 1);
+        assert_eq!(rep.orders_restored, 1);
+        assert!(rep.orphan_orders_to_cancel.is_empty());
+        assert_eq!(restored_pos["NVDA"], (1.25, 135.50));
+        assert_eq!(restored_pos["DRAM"], (0.0, 0.0));
+        let nvda_ask = live_orders["entropy-io:NVDA"].ask.as_ref().unwrap();
+        assert_eq!(nvda_ask.order_id, "5001");
+        assert!((nvda_ask.rem_qty - 1.0).abs() < 1e-9);
+        assert!((nvda_ask.filled_qty - 0.25).abs() < 1e-9);
+        assert!(guard.is_pair_allowed(VenueId::EntropyIo, Some(VenueId::HlXyz)).is_ok());
+    }
+}

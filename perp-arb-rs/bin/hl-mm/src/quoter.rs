@@ -477,8 +477,10 @@ pub fn compute_quote(
     let tick = spec.effective_tick(maker_mid);
 
     // Strictly PostOnly clamp (< best_ask for Bid, > best_bid for Ask).
-    // Spike-catcher NEVER steps inside BBO on opening entries (stays behind BBO to catch sweeps!),
-    // but CAN step 1 tick inside BBO on reducing exits when spread >= step_inside_spread_bps.
+    // - On opening entries (`!is_exit`): spike-catcher never steps inside BBO; io-maker steps at most 1 tick inside BBO.
+    // - On reducing exits (`is_exit`): when `allow_step` is true, allow `raw_px` (anchored to `fair_px + exit_off` or
+    //   `reservation_px`) to price freely inside a wide spread down/up to the strict PostOnly boundary
+    //   (`ask_px - tick` for exit Bid, `bid_px + tick` for exit Ask) so wide thin books don't trap exits 20bp off fair!
     let calc_bid_px = |raw_px: f64, is_exit: bool| -> Option<f64> {
         let allow_step = tick > 0.0
             && if cfg.spike_catcher {
@@ -488,9 +490,13 @@ pub fn compute_quote(
                     || (is_exit && exit_urgency >= 0.50 && maker_bbo.spread_bps >= 1.8)
             };
         let max_passive = if allow_step {
-            let stepped = spec.round_price(maker_bbo.bid_px + tick, false);
-            if stepped < maker_bbo.ask_px - 1e-12 && stepped > maker_bbo.bid_px + 1e-12 {
-                stepped
+            let candidate = if is_exit {
+                spec.round_price(maker_bbo.ask_px - tick, false)
+            } else {
+                spec.round_price(maker_bbo.bid_px + tick, false)
+            };
+            if candidate < maker_bbo.ask_px - 1e-12 && candidate > maker_bbo.bid_px + 1e-12 {
+                candidate
             } else {
                 spec.round_price(maker_bbo.bid_px, false)
             }
@@ -515,9 +521,13 @@ pub fn compute_quote(
                     || (is_exit && exit_urgency >= 0.50 && maker_bbo.spread_bps >= 1.8)
             };
         let min_passive = if allow_step {
-            let stepped = spec.round_price(maker_bbo.ask_px - tick, true);
-            if stepped > maker_bbo.bid_px + 1e-12 && stepped < maker_bbo.ask_px - 1e-12 {
-                stepped
+            let candidate = if is_exit {
+                spec.round_price(maker_bbo.bid_px + tick, true)
+            } else {
+                spec.round_price(maker_bbo.ask_px - tick, true)
+            };
+            if candidate > maker_bbo.bid_px + 1e-12 && candidate < maker_bbo.ask_px - 1e-12 {
+                candidate
             } else {
                 spec.round_price(maker_bbo.ask_px, true)
             }
@@ -545,8 +555,12 @@ pub fn compute_quote(
         let is_exit = is_short;
         let raw_px = if is_exit {
             if cfg.spike_catcher {
-                // Fast mean-reversion passive unwind right near Fair Value!
-                let exit_off = cfg.exit_target_edge_bps * (1.0 - exit_urgency);
+                // Monotonically tighten passive exit as `exit_urgency: 0 -> 1` even when
+                // `exit_target_edge_bps < 0`! (Fixes v2.2 bug where negative * (1 - urgency) moved toward 0.)
+                let extra = cfg.exit_urgency_extra_bps.max(0.0);
+                let urgent_floor = (cfg.exit_target_edge_bps - extra).min(-extra);
+                let exit_off = cfg.exit_target_edge_bps
+                    + exit_urgency * (urgent_floor - cfg.exit_target_edge_bps);
                 fair_px * (1.0 - exit_off * 1e-4)
             } else {
                 // Fair-anchored passive unwind (tightens smoothly toward reservation/fair without panic dump!)
@@ -588,7 +602,10 @@ pub fn compute_quote(
         let is_exit = is_long;
         let raw_px = if is_exit {
             if cfg.spike_catcher {
-                let exit_off = cfg.exit_target_edge_bps * (1.0 - exit_urgency);
+                let extra = cfg.exit_urgency_extra_bps.max(0.0);
+                let urgent_floor = (cfg.exit_target_edge_bps - extra).min(-extra);
+                let exit_off = cfg.exit_target_edge_bps
+                    + exit_urgency * (urgent_floor - cfg.exit_target_edge_bps);
                 fair_px * (1.0 + exit_off * 1e-4)
             } else {
                 let half = (entry_half_bps * (1.0 - 0.75 * exit_urgency)).max(0.25);
@@ -739,6 +756,9 @@ mod tests {
             min_half_spread_bps: 0.90,
             spike_entry_offset_bps: 9.0,
             exit_target_edge_bps: 0.40,
+            exit_urgency_extra_bps: 1.0,
+            exit_min_requote_ms: 400,
+            exit_deadband_bps: 0.60,
             edge_bps: 0.55,
             vol_mult: 0.70,
             step_inside_spread_bps: 3.2,
@@ -768,6 +788,9 @@ mod tests {
             min_half_spread_bps: 2.0,
             spike_entry_offset_bps: 10.0,
             exit_target_edge_bps: 0.40,
+            exit_urgency_extra_bps: 1.0,
+            exit_min_requote_ms: 400,
+            exit_deadband_bps: 0.60,
             edge_bps: 0.50,
             vol_mult: 1.0,
             step_inside_spread_bps: 2.5,
@@ -915,5 +938,44 @@ mod tests {
         );
         assert!(dec2.bid.is_none() && dec2.ask.is_none());
         assert_eq!(dec2.status_note, "hard_stop_freeze");
+    }
+
+    #[test]
+    fn test_negative_exit_offset_tightens_monotonically_never_becomes_conservative() {
+        let spec = sample_spec(VenueId::HlMain, "MON", 1.50);
+        let mut cfg = spike_cfg();
+        cfg.exit_target_edge_bps = -0.50;
+        cfg.exit_urgency_extra_bps = 1.0;
+        cfg.step_inside_spread_bps = 0.60;
+        let risk = v2_risk();
+        // Wide enough spread (40bp: 99.80 / 100.20, mid 100.00) so raw exit price isn't clamped at BBO
+        let maker = sample_bbo(99.80, 100.20);
+        let leader = sample_bbo(99.99, 100.01);
+        let mut sig = SymbolSignalState::default();
+        sig.update_ratio(maker.mid, leader.microprice, 1000, &cfg);
+
+        // Long position opened at t=2000: Ask MUST monotonically drop (more aggressive) from t=5s -> 35s -> 65s!
+        let pos_long = PositionView { qty: 1.5, avg_entry_px: 99.85, open_ts_ms: 2_000 };
+        let a_early = compute_quote(7_000, &maker, Some(&leader), &spec, &sig, pos_long, 150.0, false, false, &cfg, &risk)
+            .ask.expect("early ask").price;
+        let a_mid = compute_quote(37_000, &maker, Some(&leader), &spec, &sig, pos_long, 150.0, false, false, &cfg, &risk)
+            .ask.expect("mid ask").price;
+        let a_late = compute_quote(67_000, &maker, Some(&leader), &spec, &sig, pos_long, 150.0, false, false, &cfg, &risk)
+            .ask.expect("late ask").price;
+        assert!(a_early >= a_mid && a_mid >= a_late && a_late < a_early,
+            "Long exit ask must drop monotonically with hold time: early={} mid={} late={}", a_early, a_mid, a_late);
+        assert!(a_late > maker.bid_px, "must stay strictly PostOnly > bid");
+
+        // Short position opened at t=2000: Bid MUST monotonically rise (more aggressive) from t=5s -> 35s -> 65s!
+        let pos_short = PositionView { qty: -1.5, avg_entry_px: 100.15, open_ts_ms: 2_000 };
+        let b_early = compute_quote(7_000, &maker, Some(&leader), &spec, &sig, pos_short, 150.0, false, false, &cfg, &risk)
+            .bid.expect("early bid").price;
+        let b_mid = compute_quote(37_000, &maker, Some(&leader), &spec, &sig, pos_short, 150.0, false, false, &cfg, &risk)
+            .bid.expect("mid bid").price;
+        let b_late = compute_quote(67_000, &maker, Some(&leader), &spec, &sig, pos_short, 150.0, false, false, &cfg, &risk)
+            .bid.expect("late bid").price;
+        assert!(b_early <= b_mid && b_mid <= b_late && b_late > b_early,
+            "Short exit bid must rise monotonically with hold time: early={} mid={} late={}", b_early, b_mid, b_late);
+        assert!(b_late < maker.ask_px, "must stay strictly PostOnly < ask");
     }
 }

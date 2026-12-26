@@ -19,7 +19,7 @@ use signer::{
     HlLimitTif, HlModifyWire, HlOidOrCloid, HlOrderAction, HlOrderTypeWire, HlOrderWire, HlSigner,
     HlUpdateLeverageAction,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -55,6 +55,23 @@ pub struct HyperliquidAdapter {
     include_spot_in_equity: bool,
     /// Opt-in public `trades` WS channel subscription (used by `hl-mm` shadow fill simulator).
     subscribe_trades: bool,
+    /// Symbols marked `onlyIsolated` / `noCross` on HIP-3 (must use <= 2x isolated leverage so
+    /// entry liquidation distance ~46.5% stays safely above `min_liq_distance_pct = 30%`!).
+    only_iso_syms: Arc<RwLock<HashSet<String>>>,
+    /// `onlyIsolated` symbols whose on-chain 2x isolated leverage has been confirmed this session.
+    iso_lev_confirmed: Arc<Mutex<HashSet<String>>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HlOpenOrder {
+    pub symbol: String,
+    pub order_id: String,
+    pub cloid: String,
+    pub side: Side,
+    pub price: f64,
+    pub qty: f64,
+    pub orig_qty: f64,
+    pub reduce_only: bool,
 }
 
 impl HyperliquidAdapter {
@@ -89,6 +106,8 @@ impl HyperliquidAdapter {
             known_cloids: Arc::new(Mutex::new(HashMap::new())),
             include_spot_in_equity: true,
             subscribe_trades: false,
+            only_iso_syms: Arc::new(RwLock::new(HashSet::new())),
+            iso_lev_confirmed: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -249,12 +268,14 @@ impl HyperliquidAdapter {
                     .or_insert_with(OrderBook::new);
                 self.coin_to_sym.write().insert(coin.clone(), sym.clone());
                 self.sym_to_coin.write().insert(sym.clone(), coin.clone());
-                // Enforce safe low leverage on boot ONLY for `onlyIsolated` HIP-3 assets so they never
-                // default to 15x-25x isolated margin (which liquidates on a tiny 3% intraday move!).
-                // Cross-margin HL Main assets share the full unified USDC collateral pool (~0.25x/leg),
-                // so skipping bulk updateLeverage at boot saves 15+ HL cumulative request quota writes!
+                // Enforce safe 2x isolated leverage on boot ONLY for `onlyIsolated` HIP-3 assets
+                // (`3x` isolated yields 29.8% liq distance, immediately breaching `min_liq_distance_pct = 30%`!
+                // `2x` isolated yields ~46.5% liq distance — safely +16.5% above the 30% guard!).
+                if only_iso {
+                    self.only_iso_syms.write().insert(sym.clone());
+                }
                 if allow_boot_leverage && only_iso {
-                    let target_lev = 3u32.min(max_lev as u32).max(1);
+                    let target_lev: u32 = if max_lev <= 4.0 { 1 } else { 2 };
                     let act = HlUpdateLeverageAction {
                         kind: "updateLeverage",
                         asset: asset_id as u32,
@@ -264,6 +285,7 @@ impl HyperliquidAdapter {
                     match self.send_action(act).await {
                         Ok((body, _)) => {
                             if body.get("status").and_then(|s| s.as_str()) == Some("ok") {
+                                self.iso_lev_confirmed.lock().insert(sym.clone());
                                 info!(
                                     "[{}] set safe leverage {} -> {}x (isolated)",
                                     self.venue, coin, target_lev
@@ -1296,6 +1318,175 @@ impl HyperliquidAdapter {
         }
     }
 
+    /// Detailed batch cancel returning per-item confirmation (`Ok(())` if canceled or already gone,
+    /// `Err(msg)` if the exchange rejected/failed to cancel so OMS retains `Canceling` state!).
+    pub async fn batch_cancel_by_cloid_detailed(
+        &self,
+        items: Vec<(String, String)>,
+    ) -> Result<Vec<Result<(), String>>, String> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut cancels = Vec::with_capacity(items.len());
+        let mut idx_map = Vec::with_capacity(items.len());
+        {
+            let specs = self.specs.read();
+            for (i, (sym, cloid)) in items.iter().enumerate() {
+                if let Some(spec) = specs.get(&(self.venue, sym.clone())) {
+                    cancels.push(HlCancelByCloidItem {
+                        asset: spec.market_id as u32,
+                        cloid: cloid.clone(),
+                    });
+                    idx_map.push(i);
+                }
+            }
+        }
+        let mut out: Vec<Result<(), String>> = vec![Err("spec missing".into()); items.len()];
+        if cancels.is_empty() {
+            return Ok(out);
+        }
+        let act = HlCancelByCloidAction {
+            kind: "cancelByCloid",
+            cancels,
+        };
+        let (body, _) = self.send_action(act).await.map_err(|e| e.to_string())?;
+        if body.get("status").and_then(|s| s.as_str()) != Some("ok") {
+            return Err(body.to_string());
+        }
+        let statuses = body
+            .pointer("/response/data/statuses")
+            .and_then(|v| v.as_array());
+        let mut kc = self.known_cloids.lock();
+        for (pos, &orig_i) in idx_map.iter().enumerate() {
+            let item_res = match statuses.and_then(|arr| arr.get(pos)) {
+                Some(st) if st.as_str() == Some("success") => Ok(()),
+                Some(st) => {
+                    if let Some(err_s) = st.get("error").and_then(|e| e.as_str()) {
+                        let low = err_s.to_lowercase();
+                        if low.contains("already canceled")
+                            || low.contains("never placed")
+                            || low.contains("already filled")
+                        {
+                            Ok(())
+                        } else {
+                            Err(err_s.to_string())
+                        }
+                    } else {
+                        Ok(())
+                    }
+                }
+                None => Ok(()),
+            };
+            if item_res.is_ok() {
+                let (sym, cloid) = &items[orig_i];
+                if let Some(list) = kc.get_mut(sym) {
+                    list.retain(|(_, c)| c != cloid);
+                }
+            }
+            out[orig_i] = item_res;
+        }
+        Ok(out)
+    }
+
+    /// Read-only HL `frontendOpenOrders` query for startup/reconnect/cancel reconciliation.
+    pub async fn fetch_open_orders(&self) -> Result<Vec<HlOpenOrder>> {
+        let signer = self
+            .signer
+            .as_ref()
+            .ok_or_else(|| anyhow!("[{}] signer not initialized", self.venue))?;
+        let payload = if self.dex.is_empty() {
+            json!({"type": "frontendOpenOrders", "user": signer.query_address})
+        } else {
+            json!({"type": "frontendOpenOrders", "user": signer.query_address, "dex": self.dex})
+        };
+        let oo = self.post_info(&payload).await?;
+        let mut out = Vec::new();
+        if let Some(arr) = oo.as_array() {
+            let c2s = self.coin_to_sym.read();
+            for o in arr {
+                let coin = o.get("coin").and_then(|c| c.as_str()).unwrap_or("");
+                let sym = c2s
+                    .get(coin)
+                    .cloned()
+                    .unwrap_or_else(|| coin.split(':').last().unwrap_or(coin).to_string());
+                let oid = o
+                    .get("oid")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.to_string())
+                    .unwrap_or_default();
+                let cloid = o
+                    .get("cloid")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let side = match o.get("side").and_then(|v| v.as_str()).unwrap_or("") {
+                    "B" => Side::Buy,
+                    _ => Side::Sell,
+                };
+                let price = o
+                    .get("limitPx")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let qty = o
+                    .get("sz")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let orig_qty = o
+                    .get("origSz")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(qty);
+                let reduce_only = o
+                    .get("reduceOnly")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !oid.is_empty() && qty > 0.0 {
+                    out.push(HlOpenOrder {
+                        symbol: sym,
+                        order_id: oid,
+                        cloid,
+                        side,
+                        price,
+                        qty,
+                        orig_qty,
+                        reduce_only,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read-only HL `userFees` query: returns account base perp `(maker_bps, taker_bps)`.
+    pub async fn fetch_user_fees(&self, user_override: Option<&str>) -> Result<(f64, f64)> {
+        let user = if let Some(u) = user_override.filter(|s| !s.trim().is_empty()) {
+            u.trim().to_string()
+        } else {
+            self.signer
+                .as_ref()
+                .map(|s| s.query_address.clone())
+                .ok_or_else(|| anyhow!("[{}] user address missing for userFees", self.venue))?
+        };
+        let resp = self
+            .post_info(&json!({"type": "userFees", "user": user}))
+            .await?;
+        let add = resp
+            .get("userAddRate")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .or_else(|| resp.get("userAddRate").and_then(|v| v.as_f64()))
+            .ok_or_else(|| anyhow!("userAddRate missing in userFees"))?;
+        let cross = resp
+            .get("userCrossRate")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .or_else(|| resp.get("userCrossRate").and_then(|v| v.as_f64()))
+            .ok_or_else(|| anyhow!("userCrossRate missing in userFees"))?;
+        Ok((add * 1e4, cross * 1e4))
+    }
+
     /// Read-only HL `userRateLimit` query: returns `(nRequestsUsed, nRequestsCap, cumVlm)`.
     pub async fn fetch_user_rate_limit(&self) -> Result<(u64, u64, f64)> {
         let signer = self
@@ -1330,6 +1521,50 @@ impl HyperliquidAdapter {
             self.next_cloid()
         }
     }
+
+    /// Lazy fallback guard: if an `onlyIsolated` HIP-3 symbol was not yet confirmed at <=2x isolated
+    /// leverage on boot (e.g., transient error or quota pause at boot), set 2x isolated right before
+    /// placing an opening order so it can never open at 3x+ (~29.8% liq dist) and trip `liq_distance_guard`.
+    async fn ensure_safe_iso_leverage(&self, sym: &str, reduce_only: bool) {
+        if reduce_only || !self.only_iso_syms.read().contains(sym) {
+            return;
+        }
+        if self.iso_lev_confirmed.lock().contains(sym) {
+            return;
+        }
+        let spec_opt = self.specs.read().get(&(self.venue, sym.to_string())).cloned();
+        let Some(spec) = spec_opt else {
+            return;
+        };
+        let target_lev: u32 = if spec.max_leverage <= 4.0 { 1 } else { 2 };
+        let act = HlUpdateLeverageAction {
+            kind: "updateLeverage",
+            asset: spec.market_id as u32,
+            is_cross: false,
+            leverage: target_lev,
+        };
+        match self.send_action(act).await {
+            Ok((body, _)) if body.get("status").and_then(|s| s.as_str()) == Some("ok") => {
+                self.iso_lev_confirmed.lock().insert(sym.to_string());
+                info!(
+                    "[{}] lazy-set safe leverage {} -> {}x (isolated) before open",
+                    self.venue, spec.venue_symbol, target_lev
+                );
+            }
+            Ok((body, _)) => {
+                warn!(
+                    "[{}] lazy updateLeverage {} response: {}",
+                    self.venue, spec.venue_symbol, body
+                );
+            }
+            Err(e) => {
+                warn!(
+                    "[{}] lazy updateLeverage {} error: {}",
+                    self.venue, spec.venue_symbol, e
+                );
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -1347,6 +1582,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
     }
 
     async fn place_maker_alo(&self, req: MakerOrderReq) -> SubmitOutcome {
+        self.ensure_safe_iso_leverage(&req.symbol, req.reduce_only).await;
         let spec = match self.specs.read().get(&(self.venue, req.symbol.clone())).cloned() {
             Some(s) => s,
             None => {
@@ -1582,6 +1818,7 @@ impl ExchangeAdapter for HyperliquidAdapter {
     }
 
     async fn send_taker_ioc(&self, req: TakerOrderReq) -> TakerOutcome {
+        self.ensure_safe_iso_leverage(&req.symbol, req.reduce_only).await;
         let send_ts = now_us();
         let spec = match self.specs.read().get(&(self.venue, req.symbol.clone())).cloned() {
             Some(s) => s,

@@ -1,5 +1,7 @@
 mod config;
+mod oms;
 mod quoter;
+mod replay;
 mod sim;
 mod state;
 
@@ -14,8 +16,10 @@ use arb_venues::traits::{
 };
 use clap::Parser;
 use config::{MmConfig, TrackConfig};
+use oms::{LiveOmsGuard, LiveOrders, LiveRestingOrder, LiveSlotStatus};
 use parking_lot::RwLock;
 use quoter::{compute_quote, needs_requote, QuoteSideTarget, SymbolSignalState, TrackKind};
+use replay::{run_ab_replay_cli, TapeRecorder};
 use sim::{MarkoutTracker, ShadowOrder, ShadowOrders};
 use state::{
     append_jsonl, cst_day_key, write_json_atomic, EquityLogRecord, FillLogRecord, MmStateSnapshot,
@@ -31,7 +35,7 @@ use tracing::{error, info, warn};
 #[derive(Parser, Debug)]
 #[command(
     name = "hl-mm",
-    about = "Hyperliquid Pure-Maker MM Engine v2 (0x215df04b io-maker + 0x7ec66f20 alt/xyz Spike-Catcher)"
+    about = "Hyperliquid Pure-Maker MM Engine v2.3 (Live-Safe OMS + Conservative Shadow + Same-Tape A/B Replay)"
 )]
 struct Args {
     #[arg(long, default_value = "config/mm.toml")]
@@ -42,23 +46,9 @@ struct Args {
     /// Explicit Shadow Mode flag (default when --live is not passed)
     #[arg(long, default_value_t = false)]
     shadow: bool,
-}
-
-#[derive(Debug, Clone)]
-struct LiveRestingOrder {
-    order_id: String,
-    cloid: String,
-    price: f64,
-    qty: f64,
-    #[allow(dead_code)]
-    reduce_only: bool,
-}
-
-#[derive(Debug, Default, Clone)]
-struct LiveOrders {
-    bid: Option<LiveRestingOrder>,
-    ask: Option<LiveRestingOrder>,
-    last_action_ms: i64,
+    /// Run offline same-tape A/B exit-parameter replay on a recorded JSONL tape and exit
+    #[arg(long)]
+    replay: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +83,193 @@ fn track_cfg(cfg: &MmConfig, tk: TrackKind) -> &TrackConfig {
     }
 }
 
+fn adapter_for_venue<'a>(
+    venue: VenueId,
+    io_adapter: &'a Option<Arc<HyperliquidAdapter>>,
+    hl_main_adapter: &'a Option<Arc<HyperliquidAdapter>>,
+    xyz_adapter: &'a Option<Arc<HyperliquidAdapter>>,
+) -> Option<&'a Arc<HyperliquidAdapter>> {
+    match venue {
+        VenueId::EntropyIo => io_adapter.as_ref(),
+        VenueId::HlMain => hl_main_adapter.as_ref(),
+        VenueId::HlXyz => xyz_adapter.as_ref(),
+        _ => None,
+    }
+}
+
+/// Cancel resting live orders on a single symbol with explicit exchange confirmation tracking.
+/// NEVER drops a local resting order unless the exchange confirms cancellation!
+async fn cancel_live_sides(
+    adp: &HyperliquidAdapter,
+    sym: &str,
+    lo: &mut LiveOrders,
+    cancel_bid: bool,
+    cancel_ask: bool,
+    now: i64,
+) -> (bool, bool) {
+    let mut items: Vec<(Side, String, String)> = Vec::new();
+    if cancel_bid {
+        if let Some(cloid) = lo.begin_cancel(Side::Buy, now, 1200) {
+            items.push((Side::Buy, sym.to_string(), cloid));
+        }
+    }
+    if cancel_ask {
+        if let Some(cloid) = lo.begin_cancel(Side::Sell, now, 1200) {
+            items.push((Side::Sell, sym.to_string(), cloid));
+        }
+    }
+    if items.is_empty() {
+        return (false, false);
+    }
+    let req: Vec<(String, String)> = items.iter().map(|(_, s, c)| (s.clone(), c.clone())).collect();
+    let res = adp.batch_cancel_by_cloid_detailed(req).await;
+    lo.last_action_ms = now;
+    let mut all_ok = true;
+    match res {
+        Ok(outcomes) => {
+            for ((side, _, cloid), r) in items.iter().zip(outcomes.iter()) {
+                match r {
+                    Ok(()) => lo.on_cancel_ack(*side, cloid, Ok(())),
+                    Err(e) => {
+                        warn!("[hl-mm] LIVE cancel rejected {} {:?} cloid={}: {}", sym, side, cloid, e);
+                        lo.on_cancel_ack(*side, cloid, Err(e.as_str()));
+                        all_ok = false;
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            warn!("[hl-mm] LIVE batch_cancel failed {}: {}", sym, e);
+            for (side, _, cloid) in &items {
+                lo.on_cancel_ack(*side, cloid, Err(e.as_str()));
+            }
+            all_ok = false;
+        }
+    }
+    (true, all_ok)
+}
+
+/// Cancel ALL resting open orders for our managed symbols on `venue` and verify 0 remain via
+/// `frontendOpenOrders` (never touches unmanaged symbols belonging to other bots!).
+async fn emergency_cancel_managed_on_venue(
+    venue: VenueId,
+    adp: &HyperliquidAdapter,
+    managed_syms: &HashSet<String>,
+    live_orders: &mut HashMap<String, LiveOrders>,
+    now: i64,
+) -> bool {
+    let mut all_ok = true;
+    // 1. Cancel every locally tracked resting order (including flat symbols!)
+    for sym in managed_syms {
+        let k = sym_key(venue, sym);
+        if let Some(lo) = live_orders.get_mut(&k) {
+            let has_b = lo.bid.is_some();
+            let has_a = lo.ask.is_some();
+            if has_b || has_a {
+                let (_, ok) = cancel_live_sides(adp, sym, lo, has_b, has_a, now).await;
+                if !ok {
+                    all_ok = false;
+                }
+            }
+        }
+    }
+    // 2. Verify against authoritative exchange openOrders and cancel any stragglers for managed syms
+    match adp.fetch_open_orders().await {
+        Ok(oo) => {
+            let mut remaining = 0usize;
+            for o in oo {
+                let su = o.symbol.to_uppercase();
+                if !managed_syms.contains(&su) {
+                    continue;
+                }
+                remaining += 1;
+                if let Err(e) = adp.cancel_order(&su, &o.order_id, &o.cloid).await {
+                    warn!("[hl-mm] emergency cancel straggler {}:{} oid={} failed: {}", venue, su, o.order_id, e);
+                    all_ok = false;
+                }
+            }
+            if remaining > 0 {
+                // Re-verify 0 remaining managed orders
+                match adp.fetch_open_orders().await {
+                    Ok(after) => {
+                        let left = after
+                            .iter()
+                            .filter(|o| managed_syms.contains(&o.symbol.to_uppercase()))
+                            .count();
+                        if left > 0 {
+                            warn!("[hl-mm] emergency cancel verify on {} still sees {} open orders", venue, left);
+                            all_ok = false;
+                        }
+                    }
+                    Err(e) => {
+                        warn!("[hl-mm] emergency cancel re-verify failed on {}: {}", venue, e);
+                        all_ok = false;
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            warn!("[hl-mm] fetch_open_orders failed during emergency cancel on {}: {}", venue, e);
+            all_ok = false;
+        }
+    }
+    all_ok
+}
+
+/// Full authoritative live reconciliation for one maker venue: fetches account snapshot + open orders,
+/// restores exact positions and resting orders into local ledgers/OMS, and cancels duplicate-side orphans.
+async fn reconcile_live_venue(
+    venue: VenueId,
+    adp: &HyperliquidAdapter,
+    managed_syms: &HashSet<String>,
+    oms_guard: &mut LiveOmsGuard,
+    ledgers: &mut HashMap<String, SymbolLedger>,
+    live_orders: &mut HashMap<String, LiveOrders>,
+    now: i64,
+) -> Result<f64> {
+    let snap = adp.fetch_account_snapshot().await?;
+    let oo = adp.fetch_open_orders().await?;
+    let rep = oms_guard.apply_exchange_reconcile(
+        venue,
+        managed_syms,
+        &snap,
+        &oo,
+        live_orders,
+        |sym, sz, epx| {
+            let k = sym_key(venue, sym);
+            if let Some(l) = ledgers.get_mut(&k) {
+                l.restore_exchange_position(sz, epx, now);
+            }
+        },
+    );
+    if !rep.orphan_orders_to_cancel.is_empty() {
+        let mut all_canceled = true;
+        for (sym, oid, cloid) in &rep.orphan_orders_to_cancel {
+            if let Err(e) = adp.cancel_order(sym, oid, cloid).await {
+                warn!("[hl-mm] reconcile cancel duplicate {}:{} oid={} failed: {}", venue, sym, oid, e);
+                all_canceled = false;
+            }
+        }
+        if all_canceled {
+            if let Some(vh) = oms_guard.venues.get_mut(&venue) {
+                if !vh.pending_cancel_all {
+                    vh.reconciled = true;
+                    vh.freeze_reason = None;
+                }
+            }
+        }
+    }
+    info!(
+        "[hl-mm] LIVE reconciled {} | equity=${:.2} | positions_restored={} | orders_restored={} | duplicates_canceled={}",
+        venue,
+        snap.equity_usd,
+        rep.positions_restored,
+        rep.orders_restored,
+        rep.orphan_orders_to_cancel.len(),
+    );
+    Ok(snap.equity_usd)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let _ = dotenvy::from_path("/root/code/entropy/.env");
@@ -106,12 +283,17 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    let cfg = MmConfig::load(&args.config)?;
+
+    if let Some(tape_path) = &args.replay {
+        return run_ab_replay_cli(&cfg, tape_path);
+    }
+
     let is_live = args.live && !args.shadow;
     let mode_str = if is_live { "live" } else { "shadow" };
 
-    let cfg = MmConfig::load(&args.config)?;
     info!(
-        "=== hl-mm v2 starting | mode={} | io_maker={}({}) | alt_spike={}({}) | xyz_spike={}({}) ===",
+        "=== hl-mm v2.3 starting | mode={} | io_maker={}({}) | alt_spike={}({}) | xyz_spike={}({}) | strict_sim(cap={:.1},cancel_ms={},alo_rej={}) ===",
         mode_str,
         cfg.track_io.enabled,
         cfg.track_io.symbols.len(),
@@ -119,6 +301,9 @@ async fn main() -> Result<()> {
         cfg.track_alt.symbols.len(),
         cfg.track_xyz.enabled,
         cfg.track_xyz.symbols.len(),
+        cfg.shadow.trade_through_cap_mult,
+        cfg.shadow.cancel_latency_ms,
+        cfg.shadow.simulate_alo_reject,
     );
 
     // Strict wallet isolation: `--live` ONLY accepts dedicated MM_HL_PRIVATE_KEY + MM_HL_ACCOUNT_ADDRESS
@@ -140,7 +325,7 @@ async fn main() -> Result<()> {
         );
         Some(Arc::new(s))
     } else {
-        info!("[hl-mm] SHADOW v2 mode active — real trade-tape fills only, zero HL write quota");
+        info!("[hl-mm] SHADOW v2.3 mode active — conservative volume-capped fills + cancel-race + ALO arrival reject");
         None
     };
 
@@ -163,7 +348,6 @@ async fn main() -> Result<()> {
         None
     };
 
-    // Single shared `hl-xyz` adapter serves BOTH Track 1 Leader AND Track 3 (`xyz-spike`) Maker!
     let xyz_adapter = if cfg.track_io.enabled || cfg.track_xyz.enabled {
         Some(Arc::new(
             HyperliquidAdapter::new(
@@ -239,8 +423,9 @@ async fn main() -> Result<()> {
 
     let mut symbol_metas: HashMap<String, SymbolMeta> = HashMap::new();
     let mut leader_to_keys: HashMap<(VenueId, String), Vec<String>> = HashMap::new();
+    let mut managed_syms_by_venue: HashMap<VenueId, HashSet<String>> = HashMap::new();
 
-    // Track 1: io-maker anchored to hl-xyz (supports ratio-normalized leader overrides like ANTH -> ANT)
+    // Track 1: io-maker anchored to hl-xyz
     if let Some(io) = &io_adapter {
         let reqs: Vec<(String, Option<String>)> = cfg
             .track_io
@@ -259,6 +444,10 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|| su.clone());
             if io_loaded.contains(&su) && xyz_loaded.contains(&lsym) {
                 let k = sym_key(VenueId::EntropyIo, &su);
+                managed_syms_by_venue
+                    .entry(VenueId::EntropyIo)
+                    .or_default()
+                    .insert(su.clone());
                 symbol_metas.insert(
                     k.clone(),
                     SymbolMeta {
@@ -285,7 +474,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Track 2: alt-spike (HL Main outer-layer spike-catcher anchored to Binance Futures)
+    // Track 2: alt-spike anchored to Binance Futures
     if let (Some(hlm), Some(bn)) = (&hl_main_adapter, &binance_leader) {
         let reqs: Vec<(String, Option<String>)> = cfg
             .track_alt
@@ -299,6 +488,10 @@ async fn main() -> Result<()> {
             let su = sym.to_uppercase();
             if hlm_loaded.contains(&su) && bn_loaded.contains(&su) {
                 let k = sym_key(VenueId::HlMain, &su);
+                managed_syms_by_venue
+                    .entry(VenueId::HlMain)
+                    .or_default()
+                    .insert(su.clone());
                 symbol_metas.insert(
                     k.clone(),
                     SymbolMeta {
@@ -324,12 +517,16 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Track 3: xyz-spike (Trade.xyz HIP-3 0.30bp self-anchored thin-book spike-catcher)
+    // Track 3: xyz-spike (disabled by default in v2.3)
     if cfg.track_xyz.enabled {
         for sym in &cfg.track_xyz.symbols {
             let su = sym.to_uppercase();
             if xyz_loaded.contains(&su) {
                 let k = sym_key(VenueId::HlXyz, &su);
+                managed_syms_by_venue
+                    .entry(VenueId::HlXyz)
+                    .or_default()
+                    .insert(su.clone());
                 symbol_metas.insert(
                     k.clone(),
                     SymbolMeta {
@@ -349,18 +546,110 @@ async fn main() -> Result<()> {
     if symbol_metas.is_empty() {
         return Err(anyhow!("No active symbols loaded across any track!"));
     }
-    info!("[hl-mm] v2 loaded {} active Maker pairs across 3 tracks", symbol_metas.len());
 
-    let mut start_capital = cfg.general.shadow_capital_usd;
-    if is_live {
-        if let Some(adp) = io_adapter.as_ref().or(hl_main_adapter.as_ref()).or(xyz_adapter.as_ref()) {
-            if let Ok(snap) = adp.fetch_account_snapshot().await {
-                if snap.equity_usd > 0.0 {
-                    start_capital = snap.equity_usd;
-                    info!("[hl-mm] LIVE HL equity=${:.2}", start_capital);
+    // Calibrate account fee tier from live HL `userFees` (read-only; works in BOTH Live and Shadow!)
+    let fee_probe_addr = std::env::var("MM_HL_ACCOUNT_ADDRESS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("HL_ACCOUNT_ADDRESS").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| std::env::var("HYPERLIQUID_ACCOUNT_ADDRESS").ok().filter(|s| !s.trim().is_empty()));
+    if let Some(adp) = io_adapter.as_ref().or(hl_main_adapter.as_ref()).or(xyz_adapter.as_ref()) {
+        match adp.fetch_user_fees(fee_probe_addr.as_deref()).await {
+            Ok((base_maker_bps, base_taker_bps)) => {
+                info!(
+                    "[hl-mm] calibrated HL account userFees: base perp maker={:.2}bp taker={:.2}bp (HIP-3 Growth 0.2x => {:.2}bp/{:.2}bp)",
+                    base_maker_bps,
+                    base_taker_bps,
+                    base_maker_bps * 0.2,
+                    base_taker_bps * 0.2
+                );
+                let mut sp = specs.write();
+                for ((v, _), spec) in sp.iter_mut() {
+                    if *v == VenueId::HlMain {
+                        spec.maker_fee_bps = base_maker_bps;
+                        spec.taker_fee_bps = base_taker_bps;
+                    } else if matches!(*v, VenueId::EntropyIo | VenueId::HlXyz) {
+                        // Scale HIP-3 Growth Mode fee proportionally if base tier differs from 1.50bp
+                        let scale = if base_maker_bps > 0.0 { base_maker_bps / 1.50 } else { 1.0 };
+                        spec.maker_fee_bps = (spec.maker_fee_bps * scale * 1000.0).round() / 1000.0;
+                        spec.taker_fee_bps = (spec.taker_fee_bps * scale * 1000.0).round() / 1000.0;
+                    }
                 }
             }
+            Err(e) => {
+                warn!("[hl-mm] userFees check skipped (using default tier): {:#}", e);
+            }
         }
+    }
+
+    info!("[hl-mm] v2.3 loaded {} active Maker pairs", symbol_metas.len());
+
+    let started_ts_ms = now_ms();
+    let mut ledgers: HashMap<String, SymbolLedger> = HashMap::new();
+    let mut signals: HashMap<String, SymbolSignalState> = HashMap::new();
+    let mut shadow_orders: HashMap<String, ShadowOrders> = HashMap::new();
+    let mut live_orders: HashMap<String, LiveOrders> = HashMap::new();
+    let mut oms_guard = LiveOmsGuard::default();
+
+    for v in [VenueId::EntropyIo, VenueId::HlMain, VenueId::HlXyz, VenueId::BinanceF] {
+        oms_guard.register_venue(v, !is_live);
+    }
+
+    for meta in symbol_metas.values() {
+        let leader_lbl = match &meta.leader {
+            Some((v, lsym)) if lsym != &meta.symbol => format!("{}:{}", v.as_str(), lsym),
+            Some((v, _)) => v.as_str().to_string(),
+            None => "self-ema".to_string(),
+        };
+        let m_fee = specs
+            .read()
+            .get(&(meta.maker_venue, meta.symbol.clone()))
+            .map(|s| s.maker_fee_bps)
+            .unwrap_or(1.50);
+        ledgers.insert(
+            meta.key.clone(),
+            SymbolLedger::new(
+                meta.symbol.clone(),
+                meta.track,
+                meta.maker_venue.as_str(),
+                &leader_lbl,
+                m_fee,
+            ),
+        );
+        signals.insert(meta.key.clone(), SymbolSignalState::default());
+        shadow_orders.insert(meta.key.clone(), ShadowOrders::default());
+        live_orders.insert(meta.key.clone(), LiveOrders::default());
+    }
+
+    // Strict LIVE boot reconciliation: MUST succeed fetching equity + positions + openOrders
+    // across every enabled maker venue (NEVER fall back to shadow_capital_usd on error!).
+    let mut start_capital = cfg.general.shadow_capital_usd;
+    if is_live {
+        let mut live_eq = 0.0f64;
+        for (&venue, syms) in &managed_syms_by_venue {
+            let adp = adapter_for_venue(venue, &io_adapter, &hl_main_adapter, &xyz_adapter)
+                .ok_or_else(|| anyhow!("Missing adapter for live maker venue {}", venue))?;
+            let eq = reconcile_live_venue(
+                venue,
+                adp,
+                syms,
+                &mut oms_guard,
+                &mut ledgers,
+                &mut live_orders,
+                started_ts_ms,
+            )
+            .await
+            .map_err(|e| anyhow!("Refusing --live boot: reconcile failed on {}: {:#}", venue, e))?;
+            live_eq += eq;
+        }
+        if live_eq <= 0.0 {
+            return Err(anyhow!(
+                "Refusing --live boot: reconciled live HL equity=${:.2} <= 0 (will NOT fall back to shadow capital)",
+                live_eq
+            ));
+        }
+        start_capital = live_eq;
+        info!("[hl-mm] LIVE boot reconciliation PASSED | equity=${:.2}", start_capital);
     }
 
     // Spawn WS streams
@@ -393,30 +682,15 @@ async fn main() -> Result<()> {
         bn.spawn_ws(market_tx.clone(), shutdown_rx.clone());
     }
 
-    let started_ts_ms = now_ms();
-    let mut ledgers: HashMap<String, SymbolLedger> = HashMap::new();
-    let mut signals: HashMap<String, SymbolSignalState> = HashMap::new();
-    let mut shadow_orders: HashMap<String, ShadowOrders> = HashMap::new();
-    let mut live_orders: HashMap<String, LiveOrders> = HashMap::new();
-    for meta in symbol_metas.values() {
-        let leader_lbl = match &meta.leader {
-            Some((v, lsym)) if lsym != &meta.symbol => format!("{}:{}", v.as_str(), lsym),
-            Some((v, _)) => v.as_str().to_string(),
-            None => "self-ema".to_string(),
-        };
-        ledgers.insert(
-            meta.key.clone(),
-            SymbolLedger::new(
-                meta.symbol.clone(),
-                meta.track,
-                meta.maker_venue.as_str(),
-                &leader_lbl,
-            ),
-        );
-        signals.insert(meta.key.clone(), SymbolSignalState::default());
-        shadow_orders.insert(meta.key.clone(), ShadowOrders::default());
-        live_orders.insert(meta.key.clone(), LiveOrders::default());
-    }
+    let mut tape_recorder = if !is_live && !cfg.shadow.record_tape_path.trim().is_empty() {
+        info!("[hl-mm] recording live tick+trade tape to {} (max {}MB)", cfg.shadow.record_tape_path, cfg.shadow.record_tape_max_mb);
+        Some(TapeRecorder::new(
+            &cfg.shadow.record_tape_path,
+            cfg.shadow.record_tape_max_mb,
+        ))
+    } else {
+        None
+    };
 
     let mut markouts = MarkoutTracker::default();
     let mut quota = QuotaState::default();
@@ -452,6 +726,7 @@ async fn main() -> Result<()> {
         io_adapter: &Option<Arc<HyperliquidAdapter>>,
         hl_main_adapter: &Option<Arc<HyperliquidAdapter>>,
         xyz_adapter: &Option<Arc<HyperliquidAdapter>>,
+        oms_guard: &LiveOmsGuard,
         ledgers: &mut HashMap<String, SymbolLedger>,
         signals: &mut HashMap<String, SymbolSignalState>,
         shadow_orders: &mut HashMap<String, ShadowOrders>,
@@ -461,6 +736,37 @@ async fn main() -> Result<()> {
         daily_halted: bool,
         fills_path: &Path,
     ) {
+        let adapter_opt = adapter_for_venue(meta.maker_venue, io_adapter, hl_main_adapter, xyz_adapter);
+
+        // 0. In LIVE mode, enforce venue stream health & reconciliation gate BEFORE reading book
+        if is_live {
+            let leader_v = meta.leader.as_ref().map(|(v, _)| *v);
+            if let Err(reason) = oms_guard.is_pair_allowed(meta.maker_venue, leader_v) {
+                if let Some(l) = ledgers.get_mut(key) {
+                    l.status_note = reason.to_string();
+                }
+                if let Some(adp) = adapter_opt {
+                    if let Some(lo) = live_orders.get_mut(key) {
+                        let has_b = lo.bid.is_some();
+                        let has_a = lo.ask.is_some();
+                        if has_b || has_a {
+                            let (sent, _) = cancel_live_sides(adp, &meta.symbol, lo, has_b, has_a, now).await;
+                            if sent {
+                                if let Some(l) = ledgers.get_mut(key) {
+                                    l.sim_requests += 1;
+                                }
+                            }
+                        }
+                        if let Some(l) = ledgers.get_mut(key) {
+                            l.quote_bid = lo.bid.as_ref().map(|o| o.price);
+                            l.quote_ask = lo.ask.as_ref().map(|o| o.price);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
         let (maker_bbo, leader_bbo_opt) = {
             let b = books.read();
             let mb = b
@@ -479,6 +785,24 @@ async fn main() -> Result<()> {
             return;
         }
 
+        // Advance Shadow cancel-latency & ALO arrival validation on EVERY BBO update
+        if !is_live {
+            if let Some(so) = shadow_orders.get_mut(key) {
+                let rejs = so.poll_lifecycle(
+                    &maker_bbo,
+                    now,
+                    cfg.shadow.order_latency_ms,
+                    cfg.shadow.simulate_alo_reject,
+                );
+                if rejs > 0 {
+                    if let Some(l) = ledgers.get_mut(key) {
+                        l.alo_rejections += rejs;
+                    }
+                }
+            }
+        }
+
+        // 1. Stale-book protection: cancels resting orders in BOTH Shadow AND Live!
         let now_u = now_us();
         let stale_us = cfg.risk.max_book_stale_ms * 1000;
         let leader_stale = leader_bbo_opt
@@ -487,23 +811,49 @@ async fn main() -> Result<()> {
         if now_u - maker_bbo.last_update_us > stale_us || leader_stale {
             if let Some(l) = ledgers.get_mut(key) {
                 l.status_note = "stale_book".into();
-                l.quote_bid = None;
-                l.quote_ask = None;
             }
             if !is_live {
                 if let Some(so) = shadow_orders.get_mut(key) {
-                    so.bid = None;
-                    so.ask = None;
+                    let cb = so.request_cancel(Side::Buy, now, cfg.shadow.cancel_latency_ms);
+                    let ca = so.request_cancel(Side::Sell, now, cfg.shadow.cancel_latency_ms);
+                    if cb || ca {
+                        so.last_action_ms = now;
+                        if let Some(l) = ledgers.get_mut(key) {
+                            l.sim_requests += 1;
+                        }
+                    }
+                    if let Some(l) = ledgers.get_mut(key) {
+                        l.quote_bid = so.bid.as_ref().map(|o| o.price);
+                        l.quote_ask = so.ask.as_ref().map(|o| o.price);
+                    }
+                }
+            } else if let Some(adp) = adapter_opt {
+                if let Some(lo) = live_orders.get_mut(key) {
+                    let has_b = lo.bid.is_some();
+                    let has_a = lo.ask.is_some();
+                    if has_b || has_a {
+                        let (sent, _) = cancel_live_sides(adp, &meta.symbol, lo, has_b, has_a, now).await;
+                        if sent {
+                            if let Some(l) = ledgers.get_mut(key) {
+                                l.sim_requests += 1;
+                            }
+                        }
+                    }
+                    if let Some(l) = ledgers.get_mut(key) {
+                        l.quote_bid = lo.bid.as_ref().map(|o| o.price);
+                        l.quote_ask = lo.ask.as_ref().map(|o| o.price);
+                    }
                 }
             }
             return;
         }
+
         let Some(spec) = specs.read().get(&(meta.maker_venue, meta.symbol.clone())).cloned() else {
             return;
         };
         let tcfg = track_cfg(cfg, meta.track);
 
-        // Optional strict book cross (default FALSE in v2 -> pure trade-tape ground truth!)
+        // Optional strict book cross (default FALSE in v2.3)
         if !is_live && cfg.shadow.allow_strict_book_cross {
             let fill_opt = shadow_orders
                 .get_mut(key)
@@ -514,9 +864,10 @@ async fn main() -> Result<()> {
                 }
                 if let Some(l) = ledgers.get_mut(key) {
                     l.last_maker_mid = maker_bbo.mid;
+                    let is_open = l.is_opening_fill(sf.side);
                     let (rpnl, fee_usd, hold_s) =
                         l.apply_fill(sf.side, sf.price, sf.qty, sf.fee_bps, sf.is_taker, now);
-                    markouts.push(key.to_string(), sf.side, sf.price, now);
+                    markouts.push(key.to_string(), sf.side, sf.price, now, is_open);
                     let _ = append_jsonl(
                         fills_path,
                         &FillLogRecord {
@@ -578,10 +929,10 @@ async fn main() -> Result<()> {
             l.status_note = dec.status_note.to_string();
         }
 
-        // Urgent reducing-exit requote uses faster cadence than idle outer-net requote!
+        // Dedicated faster requote cadence & tighter deadband on active reducing-exit leg!
         let has_open_inv = pos.qty.abs() >= spec.min_base;
         let base_requote_ms = if has_open_inv {
-            tcfg.min_requote_ms.min(500)
+            tcfg.exit_min_requote_ms.max(100)
         } else {
             tcfg.min_requote_ms
         };
@@ -591,16 +942,9 @@ async fn main() -> Result<()> {
             base_requote_ms
         };
         let eff_deadband_bps = if has_open_inv {
-            tcfg.requote_deadband_bps.min(1.0)
+            tcfg.exit_deadband_bps.max(0.1)
         } else {
             tcfg.requote_deadband_bps
-        };
-
-        let adapter_opt = match meta.maker_venue {
-            VenueId::EntropyIo => io_adapter.as_ref(),
-            VenueId::HlMain => hl_main_adapter.as_ref(),
-            VenueId::HlXyz => xyz_adapter.as_ref(),
-            _ => None,
         };
 
         // Extreme hard-stop flatten
@@ -622,6 +966,7 @@ async fn main() -> Result<()> {
                     l.sim_requests += 1;
                     l.quote_bid = None;
                     l.quote_ask = None;
+                    let is_open = l.is_opening_fill(close_side);
                     let (rpnl, fee_usd, hold_s) = l.apply_fill(
                         close_side,
                         exec_px,
@@ -630,7 +975,7 @@ async fn main() -> Result<()> {
                         true,
                         now,
                     );
-                    markouts.push(key.to_string(), close_side, exec_px, now);
+                    markouts.push(key.to_string(), close_side, exec_px, now, is_open);
                     let _ = append_jsonl(
                         fills_path,
                         &FillLogRecord {
@@ -660,15 +1005,10 @@ async fn main() -> Result<()> {
                 }
                 if let Some(adp) = adapter_opt {
                     let lo = live_orders.entry(key.to_string()).or_default();
-                    let mut cancels = Vec::new();
-                    if let Some(b) = lo.bid.take() {
-                        cancels.push((meta.symbol.clone(), b.cloid));
-                    }
-                    if let Some(a) = lo.ask.take() {
-                        cancels.push((meta.symbol.clone(), a.cloid));
-                    }
-                    if !cancels.is_empty() {
-                        let _ = adp.batch_cancel_by_cloid(cancels).await;
+                    let has_b = lo.bid.is_some();
+                    let has_a = lo.ask.is_some();
+                    if has_b || has_a {
+                        let _ = cancel_live_sides(adp, &meta.symbol, lo, has_b, has_a, now).await;
                     }
                     let req = TakerOrderReq {
                         symbol: meta.symbol.clone(),
@@ -689,7 +1029,7 @@ async fn main() -> Result<()> {
             return;
         }
 
-        // SHADOW execution path
+        // SHADOW execution path (with realistic cancel latency + ALO arrival re-validation)
         if !is_live {
             let so = shadow_orders.entry(key.to_string()).or_default();
             let mut action_sent = false;
@@ -697,19 +1037,21 @@ async fn main() -> Result<()> {
 
             if dec.bid.is_none() && so.bid.is_some() {
                 if dec.urgent_cancel_bid || now - so.last_action_ms >= eff_min_requote_ms {
-                    so.bid = None;
-                    action_sent = true;
-                    if dec.urgent_cancel_bid {
-                        pulled_toxic = true;
+                    if so.request_cancel(Side::Buy, now, cfg.shadow.cancel_latency_ms) {
+                        action_sent = true;
+                        if dec.urgent_cancel_bid {
+                            pulled_toxic = true;
+                        }
                     }
                 }
             }
             if dec.ask.is_none() && so.ask.is_some() {
                 if dec.urgent_cancel_ask || now - so.last_action_ms >= eff_min_requote_ms {
-                    so.ask = None;
-                    action_sent = true;
-                    if dec.urgent_cancel_ask {
-                        pulled_toxic = true;
+                    if so.request_cancel(Side::Sell, now, cfg.shadow.cancel_latency_ms) {
+                        action_sent = true;
+                        if dec.urgent_cancel_ask {
+                            pulled_toxic = true;
+                        }
                     }
                 }
             }
@@ -719,15 +1061,18 @@ async fn main() -> Result<()> {
                 .as_ref()
                 .map(|t| match &so.bid {
                     None => now - so.last_action_ms >= eff_min_requote_ms || so.last_action_ms == 0 || t.reduce_only,
-                    Some(r) => needs_requote(
-                        r.price,
-                        r.qty,
-                        t,
-                        so.last_action_ms,
-                        now,
-                        eff_min_requote_ms,
-                        eff_deadband_bps,
-                    ),
+                    Some(r) => {
+                        r.cancel_effective_at_ms.is_none()
+                            && needs_requote(
+                                r.price,
+                                r.qty,
+                                t,
+                                so.last_action_ms,
+                                now,
+                                eff_min_requote_ms,
+                                eff_deadband_bps,
+                            )
+                    }
                 })
                 .unwrap_or(false);
 
@@ -736,64 +1081,83 @@ async fn main() -> Result<()> {
                 .as_ref()
                 .map(|t| match &so.ask {
                     None => now - so.last_action_ms >= eff_min_requote_ms || so.last_action_ms == 0 || t.reduce_only,
-                    Some(r) => needs_requote(
-                        r.price,
-                        r.qty,
-                        t,
-                        so.last_action_ms,
-                        now,
-                        eff_min_requote_ms,
-                        eff_deadband_bps,
-                    ),
+                    Some(r) => {
+                        r.cancel_effective_at_ms.is_none()
+                            && needs_requote(
+                                r.price,
+                                r.qty,
+                                t,
+                                so.last_action_ms,
+                                now,
+                                eff_min_requote_ms,
+                                eff_deadband_bps,
+                            )
+                    }
                 })
                 .unwrap_or(false);
 
             if bid_needs || ask_needs {
                 if let Some(t) = dec.bid {
-                    let keep_queue = so
-                        .bid
-                        .as_ref()
-                        .filter(|r| (r.price - t.price).abs() <= 1e-12 && r.qty >= t.qty)
-                        .map(|r| r.queue_ahead_qty);
-                    let q_ahead = keep_queue.unwrap_or_else(|| {
-                        ShadowOrders::estimate_queue_ahead(
-                            Side::Buy,
-                            t.price,
-                            &maker_bbo,
-                            cfg.shadow.join_queue_fraction,
-                        )
-                    });
-                    so.bid = Some(ShadowOrder {
-                        side: Side::Buy,
-                        price: t.price,
-                        qty: t.qty,
-                        reduce_only: t.reduce_only,
-                        placed_ts_ms: now,
-                        queue_ahead_qty: q_ahead,
-                    });
+                    if so.bid.as_ref().and_then(|o| o.cancel_effective_at_ms).is_none() {
+                        let keep_queue = so
+                            .bid
+                            .as_ref()
+                            .filter(|r| (r.price - t.price).abs() <= 1e-12 && r.qty >= t.qty)
+                            .map(|r| (r.queue_ahead_qty, r.alo_validated, r.placed_ts_ms));
+                        let (q_ahead, alo_ok, pts) = keep_queue.unwrap_or_else(|| {
+                            (
+                                ShadowOrders::estimate_queue_ahead(
+                                    Side::Buy,
+                                    t.price,
+                                    &maker_bbo,
+                                    cfg.shadow.join_queue_fraction,
+                                ),
+                                false,
+                                now,
+                            )
+                        });
+                        so.bid = Some(ShadowOrder {
+                            side: Side::Buy,
+                            price: t.price,
+                            qty: t.qty,
+                            reduce_only: t.reduce_only,
+                            placed_ts_ms: pts,
+                            queue_ahead_qty: q_ahead,
+                            alo_validated: alo_ok,
+                            cancel_effective_at_ms: None,
+                        });
+                    }
                 }
                 if let Some(t) = dec.ask {
-                    let keep_queue = so
-                        .ask
-                        .as_ref()
-                        .filter(|r| (r.price - t.price).abs() <= 1e-12 && r.qty >= t.qty)
-                        .map(|r| r.queue_ahead_qty);
-                    let q_ahead = keep_queue.unwrap_or_else(|| {
-                        ShadowOrders::estimate_queue_ahead(
-                            Side::Sell,
-                            t.price,
-                            &maker_bbo,
-                            cfg.shadow.join_queue_fraction,
-                        )
-                    });
-                    so.ask = Some(ShadowOrder {
-                        side: Side::Sell,
-                        price: t.price,
-                        qty: t.qty,
-                        reduce_only: t.reduce_only,
-                        placed_ts_ms: now,
-                        queue_ahead_qty: q_ahead,
-                    });
+                    if so.ask.as_ref().and_then(|o| o.cancel_effective_at_ms).is_none() {
+                        let keep_queue = so
+                            .ask
+                            .as_ref()
+                            .filter(|r| (r.price - t.price).abs() <= 1e-12 && r.qty >= t.qty)
+                            .map(|r| (r.queue_ahead_qty, r.alo_validated, r.placed_ts_ms));
+                        let (q_ahead, alo_ok, pts) = keep_queue.unwrap_or_else(|| {
+                            (
+                                ShadowOrders::estimate_queue_ahead(
+                                    Side::Sell,
+                                    t.price,
+                                    &maker_bbo,
+                                    cfg.shadow.join_queue_fraction,
+                                ),
+                                false,
+                                now,
+                            )
+                        });
+                        so.ask = Some(ShadowOrder {
+                            side: Side::Sell,
+                            price: t.price,
+                            qty: t.qty,
+                            reduce_only: t.reduce_only,
+                            placed_ts_ms: pts,
+                            queue_ahead_qty: q_ahead,
+                            alo_validated: alo_ok,
+                            cancel_effective_at_ms: None,
+                        });
+                    }
                 }
                 action_sent = true;
             }
@@ -814,7 +1178,7 @@ async fn main() -> Result<()> {
             return;
         }
 
-        // LIVE execution path (batched ALO place/modify/cancel)
+        // LIVE execution path (strict confirmation-gated cancel/modify/place with rem_qty tracking)
         let Some(adp) = adapter_opt else {
             return;
         };
@@ -823,37 +1187,32 @@ async fn main() -> Result<()> {
         }
         let lo = live_orders.entry(key.to_string()).or_default();
 
-        let mut cancel_items: Vec<(String, String)> = Vec::new();
-        let mut pulled_toxic = false;
-        if dec.bid.is_none() && lo.bid.is_some() {
-            if dec.urgent_cancel_bid || now - lo.last_action_ms >= eff_min_requote_ms {
-                if let Some(b) = lo.bid.take() {
-                    cancel_items.push((meta.symbol.clone(), b.cloid));
-                    if dec.urgent_cancel_bid {
-                        pulled_toxic = true;
+        // Never place/modify new orders on a symbol awaiting exchange reconciliation!
+        let want_cancel_b = dec.bid.is_none()
+            && lo.bid.is_some()
+            && (dec.urgent_cancel_bid || now - lo.last_action_ms >= eff_min_requote_ms);
+        let want_cancel_a = dec.ask.is_none()
+            && lo.ask.is_some()
+            && (dec.urgent_cancel_ask || now - lo.last_action_ms >= eff_min_requote_ms);
+        if want_cancel_b || want_cancel_a {
+            let (sent, _) = cancel_live_sides(adp, &meta.symbol, lo, want_cancel_b, want_cancel_a, now).await;
+            if sent {
+                if let Some(l) = ledgers.get_mut(key) {
+                    l.sim_requests += 1;
+                    if (want_cancel_b && dec.urgent_cancel_bid) || (want_cancel_a && dec.urgent_cancel_ask) {
+                        l.toxic_pulls += 1;
                     }
                 }
             }
         }
-        if dec.ask.is_none() && lo.ask.is_some() {
-            if dec.urgent_cancel_ask || now - lo.last_action_ms >= eff_min_requote_ms {
-                if let Some(a) = lo.ask.take() {
-                    cancel_items.push((meta.symbol.clone(), a.cloid));
-                    if dec.urgent_cancel_ask {
-                        pulled_toxic = true;
-                    }
-                }
-            }
-        }
-        if !cancel_items.is_empty() {
-            let _ = adp.batch_cancel_by_cloid(cancel_items).await;
-            lo.last_action_ms = now;
+
+        if lo.needs_reconcile {
             if let Some(l) = ledgers.get_mut(key) {
-                l.sim_requests += 1;
-                if pulled_toxic {
-                    l.toxic_pulls += 1;
-                }
+                l.status_note = "oms_reconciling".into();
+                l.quote_bid = lo.bid.as_ref().map(|o| o.price);
+                l.quote_ask = lo.ask.as_ref().map(|o| o.price);
             }
+            return;
         }
 
         let mut to_place: Vec<(Side, QuoteSideTarget, String)> = Vec::new();
@@ -866,10 +1225,10 @@ async fn main() -> Result<()> {
                         to_place.push((Side::Buy, t, adp.next_cloid()));
                     }
                 }
-                Some(r) => {
+                Some(r) if r.status == LiveSlotStatus::Open => {
                     if needs_requote(
                         r.price,
-                        r.qty,
+                        r.rem_qty,
                         &t,
                         lo.last_action_ms,
                         now,
@@ -879,6 +1238,7 @@ async fn main() -> Result<()> {
                         to_modify.push((Side::Buy, t, r.clone(), adp.next_cloid()));
                     }
                 }
+                Some(_) => {} // Canceling in-flight -> wait for confirmation!
             }
         }
         if let Some(t) = dec.ask {
@@ -888,10 +1248,10 @@ async fn main() -> Result<()> {
                         to_place.push((Side::Sell, t, adp.next_cloid()));
                     }
                 }
-                Some(r) => {
+                Some(r) if r.status == LiveSlotStatus::Open => {
                     if needs_requote(
                         r.price,
-                        r.qty,
+                        r.rem_qty,
                         &t,
                         lo.last_action_ms,
                         now,
@@ -901,6 +1261,7 @@ async fn main() -> Result<()> {
                         to_modify.push((Side::Sell, t, r.clone(), adp.next_cloid()));
                     }
                 }
+                Some(_) => {}
             }
         }
 
@@ -926,19 +1287,23 @@ async fn main() -> Result<()> {
             for ((side, t, _old, nc), out) in to_modify.into_iter().zip(outs.into_iter()) {
                 match out.status {
                     OrderStatus::Open => {
-                        let rec = LiveRestingOrder {
-                            order_id: out.order_id.unwrap_or_default(),
-                            cloid: nc,
-                            price: t.price,
-                            qty: t.qty,
-                            reduce_only: t.reduce_only,
-                        };
-                        if side == Side::Buy { lo.bid = Some(rec); } else { lo.ask = Some(rec); }
+                        let rec = LiveRestingOrder::new_open(
+                            out.order_id.unwrap_or_default(),
+                            nc,
+                            side,
+                            t.price,
+                            t.qty,
+                            t.reduce_only,
+                        );
+                        *lo.slot_mut(side) = Some(rec);
                     }
                     OrderStatus::WouldCross | OrderStatus::Rejected => {
-                        if side == Side::Buy { lo.bid = None; } else { lo.ask = None; }
+                        // Modify rejected -> old order may still be alive or canceled; trigger reconcile!
+                        lo.needs_reconcile = true;
                     }
-                    _ => {}
+                    _ => {
+                        lo.needs_reconcile = true;
+                    }
                 }
             }
         }
@@ -962,14 +1327,21 @@ async fn main() -> Result<()> {
             }
             for ((side, t, cl), out) in to_place.into_iter().zip(outs.into_iter()) {
                 if out.status == OrderStatus::Open {
-                    let rec = LiveRestingOrder {
-                        order_id: out.order_id.unwrap_or_default(),
-                        cloid: cl,
-                        price: t.price,
-                        qty: t.qty,
-                        reduce_only: t.reduce_only,
-                    };
-                    if side == Side::Buy { lo.bid = Some(rec); } else { lo.ask = Some(rec); }
+                    let rec = LiveRestingOrder::new_open(
+                        out.order_id.unwrap_or_default(),
+                        cl,
+                        side,
+                        t.price,
+                        t.qty,
+                        t.reduce_only,
+                    );
+                    *lo.slot_mut(side) = Some(rec);
+                } else if out.status == OrderStatus::WouldCross {
+                    if let Some(l) = ledgers.get_mut(key) {
+                        l.alo_rejections += 1;
+                    }
+                } else if out.status == OrderStatus::Unknown {
+                    lo.needs_reconcile = true;
                 }
             }
         }
@@ -992,6 +1364,7 @@ async fn main() -> Result<()> {
         let mut all_holds: Vec<f64> = Vec::new();
         let mut tot_rpnl = 0.0;
         let mut tot_upnl = 0.0;
+        let mut tot_exec_upnl = 0.0;
         let mut tot_fees = 0.0;
         let mut tot_vol = 0.0;
         let mut tot_fills = 0u64;
@@ -999,22 +1372,35 @@ async fn main() -> Result<()> {
         let mut tot_taker = 0u64;
         let mut tot_rt = 0u64;
         let mut tot_wins = 0u64;
+        let mut tot_cyc = 0u64;
+        let mut tot_win_cyc = 0u64;
+        let mut tot_fast_15s = 0u64;
+        let mut tot_cyc_net = 0.0;
+        let mut best_single_cyc = 0.0f64;
+        let mut tot_cyc_opened = 0.0;
+        let mut tot_cyc_closed_15s = 0.0;
         let mut tot_gross = 0.0;
         let mut tot_reqs = 0u64;
         let mut tot_toxic = 0u64;
-        let mut m5_s = 0.0;
-        let mut m5_c = 0u64;
-        let mut m15_s = 0.0;
-        let mut m15_c = 0u64;
-        let mut m60_s = 0.0;
-        let mut m60_c = 0u64;
+        let mut tot_alo_rej = 0u64;
+        let mut tot_cancel_race = 0u64;
+        let mut tot_through = 0u64;
+        let mut tot_queue = 0u64;
+        let mut m5_s = 0.0; let mut m5_c = 0u64;
+        let mut m15_s = 0.0; let mut m15_c = 0u64;
+        let mut m60_s = 0.0; let mut m60_c = 0u64;
+        let mut om5_s = 0.0; let mut om5_c = 0u64;
+        let mut om15_s = 0.0; let mut om15_c = 0u64;
+        let mut om60_s = 0.0; let mut om60_c = 0u64;
 
         let mut keys: Vec<&String> = ledgers.keys().collect();
         keys.sort();
         for k in keys {
             let l = &ledgers[k];
             let upnl = l.unrealized_pnl_usd();
+            let exec_upnl = l.unrealized_exec_pnl_usd();
             let net = l.realized_pnl_usd + upnl - l.fees_usd;
+            let exec_net = l.realized_pnl_usd + exec_upnl - l.fees_usd;
             let not = (l.qty * l.last_maker_mid).abs();
             let hold_sec = if l.qty.abs() > 1e-12 && l.open_ts_ms > 0 {
                 ((now - l.open_ts_ms).max(0) as f64) / 1000.0
@@ -1022,10 +1408,15 @@ async fn main() -> Result<()> {
                 0.0
             };
             let (p50, p95) = l.hold_percentiles();
-            all_holds.extend(l.hold_secs.iter().copied());
+            if !l.cycle_hold_secs.is_empty() {
+                all_holds.extend(l.cycle_hold_secs.iter().copied());
+            } else {
+                all_holds.extend(l.hold_secs.iter().copied());
+            }
 
             tot_rpnl += l.realized_pnl_usd;
             tot_upnl += upnl;
+            tot_exec_upnl += exec_upnl;
             tot_fees += l.fees_usd;
             tot_vol += l.volume_usd;
             tot_fills += l.fill_count;
@@ -1033,15 +1424,26 @@ async fn main() -> Result<()> {
             tot_taker += l.taker_fills;
             tot_rt += l.roundtrips;
             tot_wins += l.win_roundtrips;
+            tot_cyc += l.completed_cycles;
+            tot_win_cyc += l.win_cycles;
+            tot_fast_15s += l.fast_15s_cycles;
+            tot_cyc_net += l.completed_cycles_net_pnl_usd;
+            best_single_cyc = best_single_cyc.max(l.max_single_cycle_profit_usd);
+            tot_cyc_opened += l.cycle_opened_notional_total_usd;
+            tot_cyc_closed_15s += l.cycle_closed_15s_notional_total_usd;
             tot_gross += not;
             tot_reqs += l.sim_requests;
             tot_toxic += l.toxic_pulls;
-            m5_s += l.markout.sum_5s_bps;
-            m5_c += l.markout.cnt_5s;
-            m15_s += l.markout.sum_15s_bps;
-            m15_c += l.markout.cnt_15s;
-            m60_s += l.markout.sum_60s_bps;
-            m60_c += l.markout.cnt_60s;
+            tot_alo_rej += l.alo_rejections;
+            tot_cancel_race += l.cancel_race_fills;
+            tot_through += l.trade_through_fills;
+            tot_queue += l.queue_fills;
+            m5_s += l.markout.sum_5s_bps; m5_c += l.markout.cnt_5s;
+            m15_s += l.markout.sum_15s_bps; m15_c += l.markout.cnt_15s;
+            m60_s += l.markout.sum_60s_bps; m60_c += l.markout.cnt_60s;
+            om5_s += l.markout.open_sum_5s_bps; om5_c += l.markout.open_cnt_5s;
+            om15_s += l.markout.open_sum_15s_bps; om15_c += l.markout.open_cnt_15s;
+            om60_s += l.markout.open_sum_60s_bps; om60_c += l.markout.open_cnt_60s;
 
             syms.push(SymbolSnapshotJson {
                 key: k.clone(),
@@ -1067,24 +1469,32 @@ async fn main() -> Result<()> {
                 maker_fills: l.maker_fills,
                 taker_fills: l.taker_fills,
                 roundtrips: l.roundtrips,
-                win_rate_pct: if l.roundtrips > 0 {
-                    (l.win_roundtrips as f64 / l.roundtrips as f64) * 100.0
-                } else {
-                    0.0
-                },
+                win_rate_pct: if l.roundtrips > 0 { (l.win_roundtrips as f64 / l.roundtrips as f64) * 100.0 } else { 0.0 },
+                completed_cycles: l.completed_cycles,
+                win_cycles: l.win_cycles,
+                cycle_win_rate_pct: if l.completed_cycles > 0 { (l.win_cycles as f64 / l.completed_cycles as f64) * 100.0 } else { 0.0 },
+                fast_15s_cycles: l.fast_15s_cycles,
+                completed_cycles_net_pnl_usd: l.completed_cycles_net_pnl_usd,
                 volume_usd: l.volume_usd,
                 realized_pnl_usd: l.realized_pnl_usd,
                 unrealized_pnl_usd: upnl,
+                unrealized_exec_pnl_usd: exec_upnl,
                 fees_usd: l.fees_usd,
                 net_pnl_usd: net,
+                exec_net_pnl_usd: exec_net,
                 markout_5s_bps: l.markout.mean_5s(),
                 markout_15s_bps: l.markout.mean_15s(),
                 markout_60s_bps: l.markout.mean_60s(),
+                open_markout_5s_bps: l.markout.open_mean_5s(),
+                open_markout_15s_bps: l.markout.open_mean_15s(),
+                open_markout_60s_bps: l.markout.open_mean_60s(),
                 hold_p50_sec: p50,
                 hold_p95_sec: p95,
                 sim_requests: l.sim_requests,
                 toxic_pulls: l.toxic_pulls,
                 trades_seen: l.trades_seen,
+                alo_rejections: l.alo_rejections,
+                cancel_race_fills: l.cancel_race_fills,
             });
         }
 
@@ -1093,18 +1503,23 @@ async fn main() -> Result<()> {
             let mut quoting = 0usize;
             let mut fills = 0u64;
             let mut mf = 0u64;
+            let mut cyc = 0u64;
+            let mut wcyc = 0u64;
+            let mut f15 = 0u64;
+            let mut cyc_net = 0.0;
             let mut vol = 0.0;
             let mut rpnl = 0.0;
             let mut upnl = 0.0;
+            let mut exec_upnl = 0.0;
             let mut fees = 0.0;
             let mut gross = 0.0;
             let mut reqs = 0u64;
-            let mut s5 = 0.0;
-            let mut c5 = 0u64;
-            let mut s15 = 0.0;
-            let mut c15 = 0u64;
-            let mut s60 = 0.0;
-            let mut c60 = 0u64;
+            let mut s5 = 0.0; let mut c5 = 0u64;
+            let mut s15 = 0.0; let mut c15 = 0u64;
+            let mut s60 = 0.0; let mut c60 = 0u64;
+            let mut os5 = 0.0; let mut oc5 = 0u64;
+            let mut os15 = 0.0; let mut oc15 = 0u64;
+            let mut os60 = 0.0; let mut oc60 = 0u64;
             for l in ledgers.values().filter(|x| x.track == tk) {
                 loaded += 1;
                 if l.quote_bid.is_some() || l.quote_ask.is_some() {
@@ -1112,18 +1527,23 @@ async fn main() -> Result<()> {
                 }
                 fills += l.fill_count;
                 mf += l.maker_fills;
+                cyc += l.completed_cycles;
+                wcyc += l.win_cycles;
+                f15 += l.fast_15s_cycles;
+                cyc_net += l.completed_cycles_net_pnl_usd;
                 vol += l.volume_usd;
                 rpnl += l.realized_pnl_usd;
                 upnl += l.unrealized_pnl_usd();
+                exec_upnl += l.unrealized_exec_pnl_usd();
                 fees += l.fees_usd;
                 gross += (l.qty * l.last_maker_mid).abs();
                 reqs += l.sim_requests;
-                s5 += l.markout.sum_5s_bps;
-                c5 += l.markout.cnt_5s;
-                s15 += l.markout.sum_15s_bps;
-                c15 += l.markout.cnt_15s;
-                s60 += l.markout.sum_60s_bps;
-                c60 += l.markout.cnt_60s;
+                s5 += l.markout.sum_5s_bps; c5 += l.markout.cnt_5s;
+                s15 += l.markout.sum_15s_bps; c15 += l.markout.cnt_15s;
+                s60 += l.markout.sum_60s_bps; c60 += l.markout.cnt_60s;
+                os5 += l.markout.open_sum_5s_bps; oc5 += l.markout.open_cnt_5s;
+                os15 += l.markout.open_sum_15s_bps; oc15 += l.markout.open_cnt_15s;
+                os60 += l.markout.open_sum_60s_bps; oc60 += l.markout.open_cnt_60s;
             }
             TrackSummaryJson {
                 track: tk.as_str().to_string(),
@@ -1131,15 +1551,23 @@ async fn main() -> Result<()> {
                 symbols_quoting: quoting,
                 fills,
                 maker_ratio_pct: if fills > 0 { (mf as f64 / fills as f64) * 100.0 } else { 100.0 },
+                completed_cycles: cyc,
+                win_cycles: wcyc,
+                fast_15s_cycles: f15,
+                completed_cycles_net_pnl_usd: cyc_net,
                 volume_usd: vol,
                 realized_pnl_usd: rpnl,
                 unrealized_pnl_usd: upnl,
                 fees_usd: fees,
                 net_pnl_usd: rpnl + upnl - fees,
+                exec_net_pnl_usd: rpnl + exec_upnl - fees,
                 gross_notional_usd: gross,
                 markout_5s_bps: if c5 > 0 { s5 / c5 as f64 } else { 0.0 },
                 markout_15s_bps: if c15 > 0 { s15 / c15 as f64 } else { 0.0 },
                 markout_60s_bps: if c60 > 0 { s60 / c60 as f64 } else { 0.0 },
+                open_markout_5s_bps: if oc5 > 0 { os5 / oc5 as f64 } else { 0.0 },
+                open_markout_15s_bps: if oc15 > 0 { os15 / oc15 as f64 } else { 0.0 },
+                open_markout_60s_bps: if oc60 > 0 { os60 / oc60 as f64 } else { 0.0 },
                 sim_requests: reqs,
                 reqs_per_dollar_vol: if vol > 1.0 { reqs as f64 / vol } else { 0.0 },
             }
@@ -1162,6 +1590,7 @@ async fn main() -> Result<()> {
         };
 
         let total_net = tot_rpnl + tot_upnl - tot_fees;
+        let total_exec_net = tot_rpnl + tot_exec_upnl - tot_fees;
         let usage_pct = if quota.hl_cap > 0 {
             (quota.hl_used as f64 / quota.hl_cap as f64) * 100.0
         } else {
@@ -1176,6 +1605,7 @@ async fn main() -> Result<()> {
             capital_usd: start_capital,
             equity_usd: start_capital + total_net,
             total_net_pnl_usd: total_net,
+            total_exec_net_pnl_usd: total_exec_net,
             daily_net_pnl_usd: daily_pnl,
             max_drawdown_usd: max_dd,
             daily_halted,
@@ -1189,13 +1619,28 @@ async fn main() -> Result<()> {
             total_taker_fills: tot_taker,
             total_roundtrips: tot_rt,
             win_rate_pct: if tot_rt > 0 { (tot_wins as f64 / tot_rt as f64) * 100.0 } else { 0.0 },
+            total_completed_cycles: tot_cyc,
+            total_win_cycles: tot_win_cyc,
+            cycle_win_rate_pct: if tot_cyc > 0 { (tot_win_cyc as f64 / tot_cyc as f64) * 100.0 } else { 0.0 },
+            fast_15s_cycles: tot_fast_15s,
+            closed_15s_notional_pct: if tot_cyc_opened > 0.0 { (tot_cyc_closed_15s / tot_cyc_opened) * 100.0 } else { 0.0 },
+            completed_cycles_net_pnl_usd: tot_cyc_net,
+            net_pnl_ex_best_cycle_usd: tot_cyc_net - best_single_cyc,
+            max_single_cycle_profit_usd: best_single_cyc,
             total_gross_notional_usd: tot_gross,
             overall_markout_5s_bps: if m5_c > 0 { m5_s / m5_c as f64 } else { 0.0 },
             overall_markout_15s_bps: if m15_c > 0 { m15_s / m15_c as f64 } else { 0.0 },
             overall_markout_60s_bps: if m60_c > 0 { m60_s / m60_c as f64 } else { 0.0 },
+            open_markout_5s_bps: if om5_c > 0 { om5_s / om5_c as f64 } else { 0.0 },
+            open_markout_15s_bps: if om15_c > 0 { om15_s / om15_c as f64 } else { 0.0 },
+            open_markout_60s_bps: if om60_c > 0 { om60_s / om60_c as f64 } else { 0.0 },
             hold_p50_sec: hp50,
             hold_p95_sec: hp95,
             total_toxic_pulls: tot_toxic,
+            total_alo_rejections: tot_alo_rej,
+            total_cancel_race_fills: tot_cancel_race,
+            total_trade_through_fills: tot_through,
+            total_queue_fills: tot_queue,
             quota: QuotaSnapshotJson {
                 live_polled: quota.live_polled,
                 hl_used: quota.hl_used,
@@ -1226,7 +1671,11 @@ async fn main() -> Result<()> {
                 let now = now_ms();
                 match ev {
                     MarketEvent::BookUpdated { venue, symbol, .. } => {
-                        // A. External Leader updated -> update toxic guard & re-evaluate mapped Maker symbols
+                        if let Some(rec) = tape_recorder.as_mut() {
+                            if let Some(bbo) = books.read().get(&(venue, symbol.clone())).and_then(|b| b.bbo()) {
+                                rec.record_bbo(venue, &symbol, &bbo, now);
+                            }
+                        }
                         if let Some(mapped_keys) = leader_to_keys.get(&(venue, symbol.clone())).cloned() {
                             let l_mid = books
                                 .read()
@@ -1242,7 +1691,7 @@ async fn main() -> Result<()> {
                                         }
                                         evaluate_symbol(
                                             &k, now, is_live, mode_str, &cfg, meta, &books, &specs,
-                                            &io_adapter, &hl_main_adapter, &xyz_adapter,
+                                            &io_adapter, &hl_main_adapter, &xyz_adapter, &oms_guard,
                                             &mut ledgers, &mut signals, &mut shadow_orders,
                                             &mut live_orders, &mut markouts, &quota, daily_halted, &fills_path,
                                         ).await;
@@ -1250,7 +1699,6 @@ async fn main() -> Result<()> {
                                 }
                             }
                         }
-                        // B. Maker book updated -> update ratio EWMA (or self robust EMA) & evaluate
                         let mk = sym_key(venue, &symbol);
                         if let Some(meta) = symbol_metas.get(&mk).cloned() {
                             let tcfg = track_cfg(&cfg, meta.track);
@@ -1283,16 +1731,18 @@ async fn main() -> Result<()> {
                             }
                             evaluate_symbol(
                                 &mk, now, is_live, mode_str, &cfg, &meta, &books, &specs,
-                                &io_adapter, &hl_main_adapter, &xyz_adapter,
+                                &io_adapter, &hl_main_adapter, &xyz_adapter, &oms_guard,
                                 &mut ledgers, &mut signals, &mut shadow_orders,
                                 &mut live_orders, &mut markouts, &quota, daily_halted, &fills_path,
                             ).await;
                         }
                     }
                     MarketEvent::Trade { venue, symbol, side, price, qty, ts_ms, .. } => {
-                        // Drop HL WS initial historical trades snapshot
                         if ts_ms < started_ts_ms + 2_000 || now - ts_ms > 5_000 {
                             continue;
+                        }
+                        if let Some(rec) = tape_recorder.as_mut() {
+                            rec.record_trade(venue, &symbol, side, price, qty, ts_ms);
                         }
                         let mk = sym_key(venue, &symbol);
                         if let Some(meta) = symbol_metas.get(&mk).cloned() {
@@ -1314,6 +1764,7 @@ async fn main() -> Result<()> {
                                         now,
                                         cfg.shadow.order_latency_ms,
                                         fee_bps,
+                                        cfg.shadow.trade_through_cap_mult,
                                     )
                                 });
                                 if let Some(sf) = fill_opt {
@@ -1322,10 +1773,17 @@ async fn main() -> Result<()> {
                                         sig.record_fill_cooldown(sf.side, now, tcfg.post_fill_cooldown_ms);
                                     }
                                     if let Some(l) = ledgers.get_mut(&mk) {
+                                        let is_open = l.is_opening_fill(sf.side);
                                         let (rpnl, fee_usd, hold_s) = l.apply_fill(
                                             sf.side, sf.price, sf.qty, sf.fee_bps, sf.is_taker, now,
                                         );
-                                        markouts.push(mk.clone(), sf.side, sf.price, now);
+                                        match sf.trigger {
+                                            "queue_fill" => l.queue_fills += 1,
+                                            "trade_through" => l.trade_through_fills += 1,
+                                            "cancel_race" => l.cancel_race_fills += 1,
+                                            _ => {}
+                                        }
+                                        markouts.push(mk.clone(), sf.side, sf.price, now, is_open);
                                         let _ = append_jsonl(
                                             &fills_path,
                                             &FillLogRecord {
@@ -1350,7 +1808,7 @@ async fn main() -> Result<()> {
                                     }
                                     evaluate_symbol(
                                         &mk, now, is_live, mode_str, &cfg, &meta, &books, &specs,
-                                        &io_adapter, &hl_main_adapter, &xyz_adapter,
+                                        &io_adapter, &hl_main_adapter, &xyz_adapter, &oms_guard,
                                         &mut ledgers, &mut signals, &mut shadow_orders,
                                         &mut live_orders, &mut markouts, &quota, daily_halted, &fills_path,
                                     ).await;
@@ -1358,8 +1816,59 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
-                    MarketEvent::StreamDown(v) => warn!("[hl-mm] stream down on {}", v),
-                    MarketEvent::StreamUp(v) => info!("[hl-mm] stream up on {}", v),
+                    MarketEvent::StreamDown(v) => {
+                        warn!("[hl-mm] market stream DOWN on {} — freezing & canceling affected orders!", v);
+                        oms_guard.on_market_stream_down(v);
+                        // Identify every maker venue affected directly OR as a dependent of leader `v`
+                        let mut affected_makers: HashSet<VenueId> = HashSet::new();
+                        if managed_syms_by_venue.contains_key(&v) {
+                            affected_makers.insert(v);
+                        }
+                        for meta in symbol_metas.values() {
+                            if meta.leader.as_ref().map(|(lv, _)| *lv == v).unwrap_or(false) {
+                                affected_makers.insert(meta.maker_venue);
+                            }
+                        }
+                        for mv in affected_makers {
+                            if !is_live {
+                                if let Some(syms) = managed_syms_by_venue.get(&mv) {
+                                    for s in syms {
+                                        let k = sym_key(mv, s);
+                                        if let Some(so) = shadow_orders.get_mut(&k) {
+                                            so.request_cancel(Side::Buy, now, cfg.shadow.cancel_latency_ms);
+                                            so.request_cancel(Side::Sell, now, cfg.shadow.cancel_latency_ms);
+                                        }
+                                    }
+                                }
+                            } else if let (Some(adp), Some(syms)) = (
+                                adapter_for_venue(mv, &io_adapter, &hl_main_adapter, &xyz_adapter),
+                                managed_syms_by_venue.get(&mv),
+                            ) {
+                                if let Some(vh) = oms_guard.venues.get_mut(&mv) {
+                                    vh.pending_cancel_all = true;
+                                }
+                                if emergency_cancel_managed_on_venue(mv, adp, syms, &mut live_orders, now).await {
+                                    oms_guard.mark_cancel_all_verified(mv);
+                                }
+                            }
+                        }
+                    }
+                    MarketEvent::StreamUp(v) => {
+                        info!("[hl-mm] market stream UP on {}", v);
+                        oms_guard.on_market_stream_up(v);
+                        if is_live {
+                            if let (Some(adp), Some(syms)) = (
+                                adapter_for_venue(v, &io_adapter, &hl_main_adapter, &xyz_adapter),
+                                managed_syms_by_venue.get(&v),
+                            ) {
+                                if oms_guard.venues.get(&v).map(|h| h.private_up && !h.pending_cancel_all).unwrap_or(false) {
+                                    if let Err(e) = reconcile_live_venue(v, adp, syms, &mut oms_guard, &mut ledgers, &mut live_orders, now).await {
+                                        warn!("[hl-mm] post-reconnect reconcile failed on {}: {:#}", v, e);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     MarketEvent::Funding(_) => {}
                 }
             }
@@ -1370,6 +1879,9 @@ async fn main() -> Result<()> {
                 let now = now_ms();
                 match pev {
                     PrivateEvent::Fill(f) => {
+                        if !f.trade_id.is_empty() && !oms_guard.deduper.insert_if_new(f.trade_id.clone()) {
+                            continue;
+                        }
                         let mk = sym_key(f.venue, &f.symbol);
                         if let Some(meta) = symbol_metas.get(&mk).cloned() {
                             let tcfg = track_cfg(&cfg, meta.track);
@@ -1382,11 +1894,24 @@ async fn main() -> Result<()> {
                             } else {
                                 0.0
                             };
+                            let min_base = specs
+                                .read()
+                                .get(&(meta.maker_venue, meta.symbol.clone()))
+                                .map(|s| s.min_base)
+                                .unwrap_or(1e-6);
+                            if let Some(lo) = live_orders.get_mut(&mk) {
+                                let matched = lo.apply_fill_event(&f, min_base);
+                                if !matched {
+                                    warn!("[hl-mm] LIVE unmatched/late fill {} {:?} oid={} cloid={} qty={} -> flagging reconcile", mk, f.side, f.order_id, f.client_order_id, fill_qty);
+                                    lo.needs_reconcile = true;
+                                }
+                            }
                             if let Some(l) = ledgers.get_mut(&mk) {
+                                let is_open = l.is_opening_fill(f.side);
                                 let (rpnl, fee_usd, hold_s) = l.apply_fill(
                                     f.side, f.price, fill_qty, fee_bps, !f.is_maker, now,
                                 );
-                                markouts.push(mk.clone(), f.side, f.price, now);
+                                markouts.push(mk.clone(), f.side, f.price, now, is_open);
                                 let _ = append_jsonl(
                                     &fills_path,
                                     &FillLogRecord {
@@ -1409,12 +1934,9 @@ async fn main() -> Result<()> {
                                     },
                                 );
                             }
-                            if let Some(lo) = live_orders.get_mut(&mk) {
-                                if f.side == Side::Buy { lo.bid = None; } else { lo.ask = None; }
-                            }
                             evaluate_symbol(
                                 &mk, now, is_live, mode_str, &cfg, &meta, &books, &specs,
-                                &io_adapter, &hl_main_adapter, &xyz_adapter,
+                                &io_adapter, &hl_main_adapter, &xyz_adapter, &oms_guard,
                                 &mut ledgers, &mut signals, &mut shadow_orders,
                                 &mut live_orders, &mut markouts, &quota, daily_halted, &fills_path,
                             ).await;
@@ -1422,37 +1944,56 @@ async fn main() -> Result<()> {
                     }
                     PrivateEvent::OrderUpdate(ou) => {
                         let mk = sym_key(ou.venue, &ou.symbol);
-                        if matches!(ou.status, OrderStatus::Filled | OrderStatus::Canceled | OrderStatus::Rejected) {
-                            if let Some(lo) = live_orders.get_mut(&mk) {
-                                if lo.bid.as_ref().map(|o| o.cloid == ou.client_order_id || o.order_id == ou.order_id).unwrap_or(false) {
-                                    lo.bid = None;
+                        let min_base = specs
+                            .read()
+                            .get(&(ou.venue, ou.symbol.clone()))
+                            .map(|s| s.min_base)
+                            .unwrap_or(1e-6);
+                        if let Some(lo) = live_orders.get_mut(&mk) {
+                            lo.apply_order_update(&ou, min_base);
+                        }
+                    }
+                    PrivateEvent::StreamReady(v) => {
+                        info!("[hl-mm] private stream READY on {} — running reconcile", v);
+                        oms_guard.on_private_stream_ready(v);
+                        if let (Some(adp), Some(syms)) = (
+                            adapter_for_venue(v, &io_adapter, &hl_main_adapter, &xyz_adapter),
+                            managed_syms_by_venue.get(&v),
+                        ) {
+                            if oms_guard.venues.get(&v).map(|h| h.pending_cancel_all).unwrap_or(false) {
+                                if emergency_cancel_managed_on_venue(v, adp, syms, &mut live_orders, now).await {
+                                    oms_guard.mark_cancel_all_verified(v);
                                 }
-                                if lo.ask.as_ref().map(|o| o.cloid == ou.client_order_id || o.order_id == ou.order_id).unwrap_or(false) {
-                                    lo.ask = None;
-                                }
+                            }
+                            if let Err(e) = reconcile_live_venue(v, adp, syms, &mut oms_guard, &mut ledgers, &mut live_orders, now).await {
+                                warn!("[hl-mm] private ready reconcile failed on {}: {:#}", v, e);
                             }
                         }
                     }
-                    PrivateEvent::StreamReady(v) => info!("[hl-mm] private stream ready on {}", v),
-                    PrivateEvent::StreamDown(v) => warn!("[hl-mm] private stream down on {}", v),
+                    PrivateEvent::StreamDown(v) => {
+                        warn!("[hl-mm] private stream DOWN on {} — freezing & emergency canceling ALL orders!", v);
+                        oms_guard.on_private_stream_down(v);
+                        if let (Some(adp), Some(syms)) = (
+                            adapter_for_venue(v, &io_adapter, &hl_main_adapter, &xyz_adapter),
+                            managed_syms_by_venue.get(&v),
+                        ) {
+                            if emergency_cancel_managed_on_venue(v, adp, syms, &mut live_orders, now).await {
+                                oms_guard.mark_cancel_all_verified(v);
+                            }
+                        }
+                    }
                 }
             }
             _ = watchdog_iv.tick() => {
                 let now = now_ms();
                 let completed = markouts.poll(now, |k| ledgers.get(k).map(|l| l.last_maker_mid));
-                for (k, horizon, bps) in completed {
+                for (k, horizon, bps, is_open) in completed {
                     if let Some(l) = ledgers.get_mut(&k) {
-                        match horizon {
-                            5 => { l.markout.sum_5s_bps += bps; l.markout.cnt_5s += 1; }
-                            15 => {
-                                l.markout.sum_15s_bps += bps;
-                                l.markout.cnt_15s += 1;
-                                if let Some(sig) = signals.get_mut(&k) {
-                                    sig.record_markout_15s(bps);
-                                }
+                        l.markout.record(horizon, bps, is_open);
+                        if horizon == 15 {
+                            if let Some(sig) = signals.get_mut(&k) {
+                                sig.record_markout_15s(bps);
                             }
-                            60 => { l.markout.sum_60s_bps += bps; l.markout.cnt_60s += 1; }
-                            _ => {}
                         }
                     }
                 }
@@ -1480,16 +2021,55 @@ async fn main() -> Result<()> {
                     ));
                     error!("[hl-mm] DAILY BREAKER TRIGGERED: {}", halt_reason.as_deref().unwrap_or(""));
                 }
-                let open_keys: Vec<String> = ledgers
-                    .iter()
-                    .filter(|(_, l)| l.qty.abs() > 1e-12)
-                    .map(|(k, _)| k.clone())
+
+                // In LIVE mode: retry pending emergency cancels & symbol/venue reconciliations!
+                if is_live {
+                    let venues_list: Vec<VenueId> = managed_syms_by_venue.keys().copied().collect();
+                    for v in venues_list {
+                        let needs_cancel = oms_guard.venues.get(&v).map(|h| h.pending_cancel_all).unwrap_or(false);
+                        let needs_rec = oms_guard
+                            .venues
+                            .get(&v)
+                            .map(|h| h.market_up && h.private_up && !h.reconciled && !h.pending_cancel_all)
+                            .unwrap_or(false)
+                            || live_orders.iter().any(|(k, lo)| {
+                                symbol_metas.get(k).map(|m| m.maker_venue == v).unwrap_or(false)
+                                    && (lo.needs_reconcile || lo.has_pending_cancel())
+                            });
+                        if let (Some(adp), Some(syms)) = (
+                            adapter_for_venue(v, &io_adapter, &hl_main_adapter, &xyz_adapter),
+                            managed_syms_by_venue.get(&v),
+                        ) {
+                            if needs_cancel {
+                                if emergency_cancel_managed_on_venue(v, adp, syms, &mut live_orders, now).await {
+                                    oms_guard.mark_cancel_all_verified(v);
+                                }
+                            } else if needs_rec {
+                                let _ = reconcile_live_venue(v, adp, syms, &mut oms_guard, &mut ledgers, &mut live_orders, now).await;
+                            }
+                        }
+                    }
+                }
+
+                // Watchdog sweeps ALL symbols with open inventory OR resting orders (including flat symbols!)
+                let sweep_keys: Vec<String> = symbol_metas
+                    .keys()
+                    .filter(|k| {
+                        let has_inv = ledgers.get(*k).map(|l| l.qty.abs() > 1e-12).unwrap_or(false);
+                        let has_ord = if is_live {
+                            live_orders.get(*k).map(|o| o.has_any()).unwrap_or(false)
+                        } else {
+                            shadow_orders.get(*k).map(|o| o.bid.is_some() || o.ask.is_some()).unwrap_or(false)
+                        };
+                        has_inv || has_ord
+                    })
+                    .cloned()
                     .collect();
-                for k in open_keys {
+                for k in sweep_keys {
                     if let Some(meta) = symbol_metas.get(&k).cloned() {
                         evaluate_symbol(
                             &k, now, is_live, mode_str, &cfg, &meta, &books, &specs,
-                            &io_adapter, &hl_main_adapter, &xyz_adapter,
+                            &io_adapter, &hl_main_adapter, &xyz_adapter, &oms_guard,
                             &mut ledgers, &mut signals, &mut shadow_orders,
                             &mut live_orders, &mut markouts, &quota, daily_halted, &fills_path,
                         ).await;
@@ -1524,9 +2104,11 @@ async fn main() -> Result<()> {
             _ = equity_iv.tick() => {
                 let now = now_ms();
                 let total_net: f64 = ledgers.values().map(|l| l.net_pnl_usd()).sum();
+                let total_exec_net: f64 = ledgers.values().map(|l| l.exec_net_pnl_usd()).sum();
                 let daily_pnl = total_net - day_start_net_pnl_usd;
                 let total_vol: f64 = ledgers.values().map(|l| l.volume_usd).sum();
                 let total_fills: u64 = ledgers.values().map(|l| l.fill_count).sum();
+                let total_cycles: u64 = ledgers.values().map(|l| l.completed_cycles).sum();
                 let total_gross: f64 = ledgers.values().map(|l| (l.qty * l.last_maker_mid).abs()).sum();
                 let io_pnl: f64 = ledgers.values().filter(|l| l.track == TrackKind::IoMaker).map(|l| l.net_pnl_usd()).sum();
                 let alt_pnl: f64 = ledgers.values().filter(|l| l.track == TrackKind::AltSpike).map(|l| l.net_pnl_usd()).sum();
@@ -1538,9 +2120,11 @@ async fn main() -> Result<()> {
                         mode: mode_str,
                         equity_usd: start_capital + total_net,
                         net_pnl_usd: total_net,
+                        exec_net_pnl_usd: total_exec_net,
                         daily_pnl_usd: daily_pnl,
                         volume_usd: total_vol,
                         fills: total_fills,
+                        completed_cycles: total_cycles,
                         gross_notional_usd: total_gross,
                         max_dd_usd: max_drawdown_usd,
                         io_pnl_usd: io_pnl,
@@ -1555,22 +2139,23 @@ async fn main() -> Result<()> {
                 let daily_pnl = total_net - day_start_net_pnl_usd;
                 let snap = build_snapshot(now, &ledgers, &quota, daily_pnl, max_drawdown_usd, daily_halted, &halt_reason);
                 info!(
-                    "[MM-v2] mode={} fills={} (maker={}) vol=${:.0} net=${:+.3} (rpnl=${:+.3} upnl=${:+.3} fee=${:.3}) dd=${:.2} gross=${:.0} mk5={:+.2}bp mk15={:+.2}bp p50={:.1}s req/$v={:.2} toxic={}",
-                    snap.mode,
-                    snap.total_fills,
-                    snap.total_maker_fills,
-                    snap.total_volume_usd,
+                    "[hl-mm {}] net=${:+.3} (exec=${:+.3} cyc=${:+.3} exBest=${:+.3}) | fills={} (q={}/thr={}/race={} aloRej={}) cyc={}(W:{:.0}% <=15s:{}) | openM15={:+.2}bp | p50={:.1}s | req/$v={:.2}",
+                    mode_str.to_uppercase(),
                     snap.total_net_pnl_usd,
-                    snap.total_realized_pnl_usd,
-                    snap.total_unrealized_pnl_usd,
-                    snap.total_fees_usd,
-                    snap.max_drawdown_usd,
-                    snap.total_gross_notional_usd,
-                    snap.overall_markout_5s_bps,
-                    snap.overall_markout_15s_bps,
+                    snap.total_exec_net_pnl_usd,
+                    snap.completed_cycles_net_pnl_usd,
+                    snap.net_pnl_ex_best_cycle_usd,
+                    snap.total_fills,
+                    snap.total_queue_fills,
+                    snap.total_trade_through_fills,
+                    snap.total_cancel_race_fills,
+                    snap.total_alo_rejections,
+                    snap.total_completed_cycles,
+                    snap.cycle_win_rate_pct,
+                    snap.fast_15s_cycles,
+                    snap.open_markout_15s_bps,
                     snap.hold_p50_sec,
                     snap.quota.session_reqs_per_dollar_vol,
-                    snap.total_toxic_pulls,
                 );
             }
         }
@@ -1578,9 +2163,17 @@ async fn main() -> Result<()> {
 
     let _ = shutdown_tx.send(true);
     if is_live {
-        if let Some(io) = &io_adapter { let _ = io.cancel_all(None).await; }
-        if let Some(hlm) = &hl_main_adapter { let _ = hlm.cancel_all(None).await; }
-        if let Some(xyz) = &xyz_adapter { if cfg.track_xyz.enabled { let _ = xyz.cancel_all(None).await; } }
+        let now = now_ms();
+        for (&v, syms) in &managed_syms_by_venue {
+            if let Some(adp) = adapter_for_venue(v, &io_adapter, &hl_main_adapter, &xyz_adapter) {
+                let _ = emergency_cancel_managed_on_venue(v, adp, syms, &mut live_orders, now).await;
+            }
+        }
     }
+    let now = now_ms();
+    let total_net: f64 = ledgers.values().map(|l| l.net_pnl_usd()).sum();
+    let snap = build_snapshot(now, &ledgers, &quota, total_net - day_start_net_pnl_usd, max_drawdown_usd, daily_halted, &halt_reason);
+    let _ = write_json_atomic(&state_path, &snap);
+    info!("[hl-mm] v2.3 clean shutdown complete");
     Ok(())
 }

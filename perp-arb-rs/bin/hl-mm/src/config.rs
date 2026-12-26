@@ -69,10 +69,27 @@ pub struct QuotaConfig {
 pub struct ShadowConfig {
     #[serde(default = "default_latency_ms")]
     pub order_latency_ms: i64,
+    /// Simulated cancel in-flight latency (ms): resting shadow order stays exposed to adverse fills
+    /// during `[cancel_sent_ms, cancel_sent_ms + cancel_latency_ms)`.
+    #[serde(default = "default_cancel_latency_ms")]
+    pub cancel_latency_ms: i64,
     #[serde(default = "default_queue_frac")]
     pub join_queue_fraction: f64,
+    /// Conservative trade-through fill volume multiplier (`1.0` caps fill at printed `trade_sz`;
+    /// `0.0` restores uncapped full-order fill for legacy comparison).
+    #[serde(default = "default_trade_through_cap")]
+    pub trade_through_cap_mult: f64,
+    /// Re-validate ALO post-only constraint when order arrives at matching engine (`placed + latency`).
+    #[serde(default = "default_true")]
+    pub simulate_alo_reject: bool,
     #[serde(default)]
     pub allow_strict_book_cross: bool,
+    /// Optional compact tick+trade tape output path for offline A/B replay (`""` disables).
+    #[serde(default)]
+    pub record_tape_path: String,
+    /// Max recorded tape file size in MB before rotating (prevents unbounded disk growth).
+    #[serde(default = "default_tape_max_mb")]
+    pub record_tape_max_mb: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -91,6 +108,16 @@ pub struct TrackConfig {
     pub spike_entry_offset_bps: f64,
     #[serde(default = "default_exit_edge")]
     pub exit_target_edge_bps: f64,
+    /// Additional monotonic exit aggressiveness (in bps) applied as `exit_urgency: 0 -> 1`
+    /// so negative `exit_target_edge_bps` gets MORE aggressive over time, never more conservative!
+    #[serde(default = "default_exit_urgency_extra")]
+    pub exit_urgency_extra_bps: f64,
+    /// Dedicated faster requote interval (ms) when actively unwinding inventory (`0` = default 400ms).
+    #[serde(default = "default_exit_min_requote_ms")]
+    pub exit_min_requote_ms: i64,
+    /// Dedicated tighter requote deadband (bps) when actively unwinding inventory.
+    #[serde(default = "default_exit_deadband_bps")]
+    pub exit_deadband_bps: f64,
     pub edge_bps: f64,
     pub vol_mult: f64,
     pub step_inside_spread_bps: f64,
@@ -131,9 +158,15 @@ fn default_soft_pct() -> f64 { 0.80 }
 fn default_hard_reserve() -> u64 { 300 }
 fn default_throttle_mult() -> f64 { 3.0 }
 fn default_latency_ms() -> i64 { 18 }
+fn default_cancel_latency_ms() -> i64 { 18 }
 fn default_queue_frac() -> f64 { 1.0 }
+fn default_trade_through_cap() -> f64 { 1.0 }
+fn default_tape_max_mb() -> u64 { 64 }
 fn default_spike_offset() -> f64 { 9.0 }
 fn default_exit_edge() -> f64 { 0.40 }
+fn default_exit_urgency_extra() -> f64 { 1.0 }
+fn default_exit_min_requote_ms() -> i64 { 400 }
+fn default_exit_deadband_bps() -> f64 { 0.60 }
 fn default_post_fill_cd() -> i64 { 3000 }
 fn default_true() -> bool { true }
 
@@ -147,6 +180,9 @@ fn default_disabled_track() -> TrackConfig {
         min_half_spread_bps: 0.80,
         spike_entry_offset_bps: 7.5,
         exit_target_edge_bps: 0.40,
+        exit_urgency_extra_bps: 1.0,
+        exit_min_requote_ms: 400,
+        exit_deadband_bps: 0.60,
         edge_bps: 0.40,
         vol_mult: 1.0,
         step_inside_spread_bps: 2.2,
