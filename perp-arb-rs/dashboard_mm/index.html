@@ -116,8 +116,8 @@
 
 <main>
   <div id="modeBanner" class="banner">
-    <span><b>v2.2 双轨纯外盘锚定 Maker：</b>Track 1 (<code>0x215df04b</code> · <code>io:*</code> 0.30bp 锚定 <code>xyz:*</code>) + Track 2 (<code>0x7ec66f20</code> · 精选 6 币 Binance 外盘 7bp 接针回归 · 低配额版)。</span>
-    <span id="liveHint" class="mono muted">SHADOW v2.2 纯实盘逐笔成交仿真（已停用无外盘 Track 3 · 目标 req/$v &lt; 0.50）</span>
+    <span><b>双轨 Maker 做市</b> · io 跟踪 xyz 报价，HL 主网跟踪 Binance 报价。</span>
+    <span id="liveHint" class="mono muted">等待引擎状态</span>
   </div>
 
   <section class="grid-5">
@@ -291,12 +291,15 @@ function renderSymbols(syms) {
     const tcls = s.track === 'io-maker' ? 'io' : (s.track === 'xyz-spike' ? 'xyz' : 'alt');
     const tlbl = s.track === 'io-maker' ? 'io↔xyz' : (s.track === 'xyz-spike' ? 'xyz接针' : 'HL接针');
     const stCls = (s.status === 'quoting' || s.status === 'spike_net' || s.status === 'unloading_inv') ? 'on' : (s.status.includes('toxic') || s.status.includes('cd') ? 'warn' : '');
-    const posStr = Math.abs(s.notional_usd) >= 1
-      ? `<b class="${s.qty>0?'pos':'neg'}">${s.qty>0?'+':''}${fmtUsd(s.qty>0?s.notional_usd:-s.notional_usd,0)}</b> <span class="muted">${s.hold_sec.toFixed(0)}s</span>`
+    const dust = s.status === 'dust_resting' || s.status === 'dust_wait';
+    const statusText = s.status === 'dust_resting' ? '小额余单挂单中' : (s.status === 'dust_wait' ? '小额仓位待减仓' : s.status);
+    const digits = Math.abs(s.notional_usd) < 1 ? 4 : (Math.abs(s.notional_usd) < 10 ? 2 : 0);
+    const posStr = Math.abs(s.qty) > 1e-12
+      ? `<b class="${s.qty>0?'pos':'neg'}">${s.qty>0?'+':''}${fmtUsd(s.qty>0?s.notional_usd:-s.notional_usd,digits)}</b> <span class="muted">${s.hold_sec.toFixed(0)}s</span>`
       : '<span class="muted">空仓</span>';
     return `<tr>
       <td><b class="mono">${s.symbol}</b> <span class="tag ${tcls}">${tlbl}</span></td>
-      <td><span class="pill ${stCls}" style="padding:1px 7px;font-size:10.5px;">${s.status}</span></td>
+      <td><span class="pill ${dust ? 'warn' : stCls}" style="padding:1px 7px;font-size:10.5px;">${statusText}</span></td>
       <td class="num">${s.spread_bps.toFixed(2)}bp</td>
       <td class="num">${fmtBp(s.basis_bps)}</td>
       <td class="num"><span class="pos">${fmtPx(s.quote_bid)}</span> / <span class="neg">${fmtPx(s.quote_ask)}</span></td>
@@ -326,6 +329,9 @@ async function refresh() {
     const isLive = st.mode === 'live';
     const pMode = document.getElementById('pMode');
     pMode.className = 'pill ' + (isLive ? 'on' : 'info');
+    document.getElementById('liveHint').textContent = isLive
+      ? 'LIVE · 实盘'
+      : 'SHADOW · 按逐笔成交模拟，计入手续费和紧急止损';
     pMode.innerHTML = `<span class="dot"></span>${isLive ? 'LIVE 实盘' : 'SHADOW 逐笔仿真'}`;
     document.getElementById('pUptime').textContent = `运行 ${fmtDur(st.uptime_sec || 0)}`;
 

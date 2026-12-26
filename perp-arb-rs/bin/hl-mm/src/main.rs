@@ -20,7 +20,7 @@ use oms::{LiveOmsGuard, LiveOrders, LiveRestingOrder, LiveSlotStatus};
 use parking_lot::RwLock;
 use quoter::{compute_quote, needs_requote, QuoteSideTarget, SymbolSignalState, TrackKind};
 use replay::{run_ab_replay_cli, TapeRecorder};
-use sim::{MarkoutTracker, ShadowOrder, ShadowOrders};
+use sim::{MarkoutTracker, ShadowOrders};
 use state::{
     append_jsonl, cst_day_key, write_json_atomic, EquityLogRecord, FillLogRecord, MmStateSnapshot,
     QuotaSnapshotJson, SymbolLedger, SymbolSnapshotJson, TrackSummaryJson,
@@ -290,6 +290,12 @@ async fn main() -> Result<()> {
     }
 
     let is_live = args.live && !args.shadow;
+    let cfg = if is_live { cfg } else { cfg.for_shadow()? };
+    if !is_live {
+        info!("[shadow] io_edge={} io_exit={}..{}s alt_clip={} alt_limit={} alt_dislocation={}",
+            cfg.track_io.edge_bps, cfg.track_io.exit_tighten_start_sec, cfg.track_io.exit_tighten_full_sec,
+            cfg.track_alt.clip_notional_usd, cfg.track_alt.max_sym_notional_usd, cfg.track_alt.max_dislocation_bps);
+    }
     let mode_str = if is_live { "live" } else { "shadow" };
 
     info!(
@@ -857,7 +863,10 @@ async fn main() -> Result<()> {
         if !is_live && cfg.shadow.allow_strict_book_cross {
             let fill_opt = shadow_orders
                 .get_mut(key)
-                .and_then(|so| so.on_book_cross(&maker_bbo, now, cfg.shadow.order_latency_ms, spec.maker_fee_bps));
+                .and_then(|so| {
+                    so.cap_reductions(ledgers.get(key).map_or(0.0, |l| l.qty), &spec);
+                    so.on_book_cross(&maker_bbo, now, cfg.shadow.order_latency_ms, spec.maker_fee_bps)
+                });
             if let Some(sf) = fill_opt {
                 if let Some(sig) = signals.get_mut(key) {
                     sig.record_fill_cooldown(sf.side, now, tcfg.post_fill_cooldown_ms);
@@ -1032,136 +1041,19 @@ async fn main() -> Result<()> {
         // SHADOW execution path (with realistic cancel latency + ALO arrival re-validation)
         if !is_live {
             let so = shadow_orders.entry(key.to_string()).or_default();
-            let mut action_sent = false;
-            let mut pulled_toxic = false;
-
-            if dec.bid.is_none() && so.bid.is_some() {
-                if dec.urgent_cancel_bid || now - so.last_action_ms >= eff_min_requote_ms {
-                    if so.request_cancel(Side::Buy, now, cfg.shadow.cancel_latency_ms) {
-                        action_sent = true;
-                        if dec.urgent_cancel_bid {
-                            pulled_toxic = true;
-                        }
-                    }
+            let (action_sent, pulled_toxic) = so.sync_quotes(
+                &dec, &maker_bbo, &spec, pos.qty, now, eff_min_requote_ms, eff_deadband_bps, &cfg.shadow,
+            );
+            if let Some(l) = ledgers.get_mut(key) {
+                if pos.qty.abs() > 1e-12 && pos.qty.abs() * maker_bbo.mid < spec.min_notional {
+                    let exit = if pos.qty > 0.0 { &so.ask } else { &so.bid };
+                    l.status_note = if exit.as_ref().is_some_and(|o| o.reduce_only && o.cancel_effective_at_ms.is_none()) {
+                        "dust_resting"
+                    } else {
+                        "dust_wait"
+                    }.into();
                 }
             }
-            if dec.ask.is_none() && so.ask.is_some() {
-                if dec.urgent_cancel_ask || now - so.last_action_ms >= eff_min_requote_ms {
-                    if so.request_cancel(Side::Sell, now, cfg.shadow.cancel_latency_ms) {
-                        action_sent = true;
-                        if dec.urgent_cancel_ask {
-                            pulled_toxic = true;
-                        }
-                    }
-                }
-            }
-
-            let bid_needs = dec
-                .bid
-                .as_ref()
-                .map(|t| match &so.bid {
-                    None => now - so.last_action_ms >= eff_min_requote_ms || so.last_action_ms == 0 || t.reduce_only,
-                    Some(r) => {
-                        r.cancel_effective_at_ms.is_none()
-                            && needs_requote(
-                                r.price,
-                                r.qty,
-                                t,
-                                so.last_action_ms,
-                                now,
-                                eff_min_requote_ms,
-                                eff_deadband_bps,
-                            )
-                    }
-                })
-                .unwrap_or(false);
-
-            let ask_needs = dec
-                .ask
-                .as_ref()
-                .map(|t| match &so.ask {
-                    None => now - so.last_action_ms >= eff_min_requote_ms || so.last_action_ms == 0 || t.reduce_only,
-                    Some(r) => {
-                        r.cancel_effective_at_ms.is_none()
-                            && needs_requote(
-                                r.price,
-                                r.qty,
-                                t,
-                                so.last_action_ms,
-                                now,
-                                eff_min_requote_ms,
-                                eff_deadband_bps,
-                            )
-                    }
-                })
-                .unwrap_or(false);
-
-            if bid_needs || ask_needs {
-                if let Some(t) = dec.bid {
-                    if so.bid.as_ref().and_then(|o| o.cancel_effective_at_ms).is_none() {
-                        let keep_queue = so
-                            .bid
-                            .as_ref()
-                            .filter(|r| (r.price - t.price).abs() <= 1e-12 && r.qty >= t.qty)
-                            .map(|r| (r.queue_ahead_qty, r.alo_validated, r.placed_ts_ms));
-                        let (q_ahead, alo_ok, pts) = keep_queue.unwrap_or_else(|| {
-                            (
-                                ShadowOrders::estimate_queue_ahead(
-                                    Side::Buy,
-                                    t.price,
-                                    &maker_bbo,
-                                    cfg.shadow.join_queue_fraction,
-                                ),
-                                false,
-                                now,
-                            )
-                        });
-                        so.bid = Some(ShadowOrder {
-                            side: Side::Buy,
-                            price: t.price,
-                            qty: t.qty,
-                            reduce_only: t.reduce_only,
-                            placed_ts_ms: pts,
-                            queue_ahead_qty: q_ahead,
-                            alo_validated: alo_ok,
-                            cancel_effective_at_ms: None,
-                        });
-                    }
-                }
-                if let Some(t) = dec.ask {
-                    if so.ask.as_ref().and_then(|o| o.cancel_effective_at_ms).is_none() {
-                        let keep_queue = so
-                            .ask
-                            .as_ref()
-                            .filter(|r| (r.price - t.price).abs() <= 1e-12 && r.qty >= t.qty)
-                            .map(|r| (r.queue_ahead_qty, r.alo_validated, r.placed_ts_ms));
-                        let (q_ahead, alo_ok, pts) = keep_queue.unwrap_or_else(|| {
-                            (
-                                ShadowOrders::estimate_queue_ahead(
-                                    Side::Sell,
-                                    t.price,
-                                    &maker_bbo,
-                                    cfg.shadow.join_queue_fraction,
-                                ),
-                                false,
-                                now,
-                            )
-                        });
-                        so.ask = Some(ShadowOrder {
-                            side: Side::Sell,
-                            price: t.price,
-                            qty: t.qty,
-                            reduce_only: t.reduce_only,
-                            placed_ts_ms: pts,
-                            queue_ahead_qty: q_ahead,
-                            alo_validated: alo_ok,
-                            cancel_effective_at_ms: None,
-                        });
-                    }
-                }
-                action_sent = true;
-            }
-
             if action_sent {
                 so.last_action_ms = now;
                 if let Some(l) = ledgers.get_mut(key) {
@@ -1750,22 +1642,12 @@ async fn main() -> Result<()> {
                                 l.trades_seen += 1;
                             }
                             if !is_live {
-                                let fee_bps = specs
-                                    .read()
-                                    .get(&(meta.maker_venue, meta.symbol.clone()))
-                                    .map(|s| s.maker_fee_bps)
-                                    .unwrap_or(1.5);
+                                let Some(spec) = specs.read().get(&(meta.maker_venue, meta.symbol.clone())).cloned() else {
+                                    continue;
+                                };
+                                let position = ledgers.get(&mk).map_or(0.0, |l| l.qty);
                                 let fill_opt = shadow_orders.get_mut(&mk).and_then(|so| {
-                                    so.on_live_trade(
-                                        side,
-                                        price,
-                                        qty,
-                                        ts_ms,
-                                        now,
-                                        cfg.shadow.order_latency_ms,
-                                        fee_bps,
-                                        cfg.shadow.trade_through_cap_mult,
-                                    )
+                                    so.match_print(side, price, qty, ts_ms, now, &spec, position, &cfg.shadow)
                                 });
                                 if let Some(sf) = fill_opt {
                                     let tcfg = track_cfg(&cfg, meta.track);

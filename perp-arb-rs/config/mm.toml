@@ -35,6 +35,8 @@ hard_reserve_requests = 300
 throttle_multiplier = 3.0
 
 [shadow]
+# Venue metadata for the two December 26 historical tape segments.
+replay_size_decimals = { ANTH = 3, DRAM = 2, NVDA = 3, SNDK = 4, MON = 0, MORPHO = 1, SUPER = 0, VIRTUAL = 1 }
 # Simulated Tokyo order placement latency (ms)
 order_latency_ms = 18
 # Realistic cancel in-flight latency (ms): orders remain exposed to adverse fills during cancel flight!
@@ -159,3 +161,12 @@ requote_deadband_bps = 2.5
 basis_fast_halflife_sec = 15.0
 basis_slow_halflife_sec = 90.0
 symbols = []
+
+# Shadow only. Live always consumes the unmodified track tables above.
+[shadow.profile]
+io_edge_bps = 0.70
+io_step_inside_spread_bps = 1.80
+io_exit_start_sec = 3.0
+io_exit_full_sec = 20.0
+alt_size_fraction = 0.50
+alt_max_dislocation_bps = 10.0

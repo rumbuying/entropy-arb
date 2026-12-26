@@ -1,6 +1,6 @@
 use crate::config::{MmConfig, ShadowConfig, TrackConfig};
-use crate::quoter::{compute_quote, needs_requote, SymbolSignalState, TrackKind};
-use crate::sim::{MarkoutTracker, ShadowOrder, ShadowOrders};
+use crate::quoter::{compute_quote, SymbolSignalState, TrackKind};
+use crate::sim::{MarkoutTracker, ShadowOrders};
 use crate::state::SymbolLedger;
 use anyhow::{Context, Result};
 use arb_core::{BboSnapshot, InstrumentSpec, Side, VenueId};
@@ -111,6 +111,7 @@ impl TapeRecorder {
 pub struct ReplaySummary {
     pub label: String,
     pub fills: u64,
+    pub taker_fills: u64,
     pub queue_fills: u64,
     pub through_fills: u64,
     pub cancel_race_fills: u64,
@@ -141,14 +142,14 @@ fn parse_venue(s: &str) -> Option<VenueId> {
     }
 }
 
-fn synthetic_spec(venue: VenueId, sym: &str, sample_px: f64) -> InstrumentSpec {
-    let sz_dec = if sample_px >= 100.0 {
+fn synthetic_spec(venue: VenueId, sym: &str, sample_px: f64, decimals: Option<u32>) -> InstrumentSpec {
+    let sz_dec = decimals.unwrap_or(if sample_px >= 100.0 {
         3
     } else if sample_px >= 1.0 {
         1
     } else {
         0
-    };
+    });
     let min_base = 10f64.powi(-(sz_dec as i32));
     let (maker_fee, taker_fee) = match venue {
         VenueId::EntropyIo | VenueId::HlXyz => (0.30, 0.90),
@@ -274,6 +275,20 @@ pub fn replay_tape_variant(
                 }
             }
         }
+        let stale_us = cfg.risk.max_book_stale_ms * 1000;
+        if now * 1000 - mb.last_update_us > stale_us
+            || lb.is_some_and(|b| now * 1000 - b.last_update_us > stale_us)
+        {
+            if let Some(so) = orders.get_mut(k) {
+                let bid = so.request_cancel(Side::Buy, now, cfg.shadow.cancel_latency_ms);
+                let ask = so.request_cancel(Side::Sell, now, cfg.shadow.cancel_latency_ms);
+                if bid || ask {
+                    so.last_action_ms = now;
+                    if let Some(l) = ledgers.get_mut(k) { l.sim_requests += 1; }
+                }
+            }
+            return;
+        }
         let total_gross: f64 = ledgers.values().map(|l| (l.qty * l.last_maker_mid).abs()).sum();
         let pos = ledgers.get(k).map(|l| l.pos_view()).unwrap_or_default();
         let sig = signals.get(k).cloned().unwrap_or_default();
@@ -295,64 +310,29 @@ pub fn replay_tape_variant(
             tcfg.requote_deadband_bps
         };
         let so = orders.entry(k.to_string()).or_default();
-        let mut action = false;
-        if dec.bid.is_none() && so.bid.is_some() {
-            if dec.urgent_cancel_bid || now - so.last_action_ms >= eff_min_ms {
-                if so.request_cancel(Side::Buy, now, cfg.shadow.cancel_latency_ms) {
-                    action = true;
-                }
-            }
-        }
-        if dec.ask.is_none() && so.ask.is_some() {
-            if dec.urgent_cancel_ask || now - so.last_action_ms >= eff_min_ms {
-                if so.request_cancel(Side::Sell, now, cfg.shadow.cancel_latency_ms) {
-                    action = true;
-                }
-            }
-        }
-        let bid_needs = dec.bid.as_ref().map(|t| match &so.bid {
-            None => now - so.last_action_ms >= eff_min_ms || so.last_action_ms == 0 || t.reduce_only,
-            Some(r) => r.cancel_effective_at_ms.is_none()
-                && needs_requote(r.price, r.qty, t, so.last_action_ms, now, eff_min_ms, eff_deadband),
-        }).unwrap_or(false);
-        let ask_needs = dec.ask.as_ref().map(|t| match &so.ask {
-            None => now - so.last_action_ms >= eff_min_ms || so.last_action_ms == 0 || t.reduce_only,
-            Some(r) => r.cancel_effective_at_ms.is_none()
-                && needs_requote(r.price, r.qty, t, so.last_action_ms, now, eff_min_ms, eff_deadband),
-        }).unwrap_or(false);
-        if bid_needs || ask_needs {
-            if let Some(t) = dec.bid {
-                let q = ShadowOrders::estimate_queue_ahead(Side::Buy, t.price, mb, cfg.shadow.join_queue_fraction);
-                so.bid = Some(ShadowOrder {
-                    side: Side::Buy,
-                    price: t.price,
-                    qty: t.qty,
-                    reduce_only: t.reduce_only,
-                    placed_ts_ms: now,
-                    queue_ahead_qty: q,
-                    alo_validated: false,
-                    cancel_effective_at_ms: None,
-                });
-            }
-            if let Some(t) = dec.ask {
-                let q = ShadowOrders::estimate_queue_ahead(Side::Sell, t.price, mb, cfg.shadow.join_queue_fraction);
-                so.ask = Some(ShadowOrder {
-                    side: Side::Sell,
-                    price: t.price,
-                    qty: t.qty,
-                    reduce_only: t.reduce_only,
-                    placed_ts_ms: now,
-                    queue_ahead_qty: q,
-                    alo_validated: false,
-                    cancel_effective_at_ms: None,
-                });
-            }
-            action = true;
-        }
-        if action {
-            so.last_action_ms = now;
+        if let Some((side, qty, _)) = dec.emergency_flatten {
+            // The shadow engine crosses at the executable touch, pays the taker
+            // fee and observes a cooldown. Omitting this inflated replay PnL.
+            so.bid = None;
+            so.ask = None;
+            let px = if side == Side::Sell { mb.bid_px } else { mb.ask_px };
             if let Some(l) = ledgers.get_mut(k) {
                 l.sim_requests += 1;
+                l.apply_fill(side, px, qty, spec.taker_fee_bps, true, now);
+            }
+            if let Some(sig) = signals.get_mut(k) {
+                sig.record_fill_cooldown(side, now, tcfg.post_fill_cooldown_ms);
+                sig.record_hard_stop(now, cfg.risk.hard_stop_cooldown_sec);
+            }
+            return;
+        }
+        let (action, toxic) = so.sync_quotes(
+            &dec, mb, spec, pos.qty, now, eff_min_ms, eff_deadband, &cfg.shadow,
+        );
+        if action {
+            if let Some(l) = ledgers.get_mut(k) {
+                l.sim_requests += 1;
+                if toxic { l.toxic_pulls += 1; }
             }
         }
         // Track divergence between ideal exit target price and actual resting exit quote
@@ -387,7 +367,7 @@ pub fn replay_tape_variant(
                     last_update_us: ts * 1000,
                 };
                 let su = s.to_uppercase();
-                specs.entry((venue, su.clone())).or_insert_with(|| synthetic_spec(venue, &su, mid));
+                specs.entry((venue, su.clone())).or_insert_with(|| synthetic_spec(venue, &su, mid, cfg.shadow.replay_size_decimals.get(&su).copied()));
                 books.insert((venue, su.clone()), bbo);
 
                 if let Some(mapped) = leader_map.get(&(venue, su.clone())).cloned() {
@@ -425,6 +405,9 @@ pub fn replay_tape_variant(
                 for (k, h, bps, is_open) in markouts.poll(*ts, |k| ledgers.get(k).map(|l| l.last_maker_mid)) {
                     if let Some(l) = ledgers.get_mut(&k) {
                         l.markout.record(h, bps, is_open);
+                        if h == 15 {
+                            if let Some(sig) = signals.get_mut(&k) { sig.record_markout_15s(bps); }
+                        }
                     }
                 }
             }
@@ -433,19 +416,11 @@ pub fn replay_tape_variant(
                 let su = s.to_uppercase();
                 let mk = format!("{}:{}", venue, su);
                 let Some((_, tk, mv, _)) = sym_meta.get(&mk).cloned() else { continue };
-                let fee_bps = specs.get(&(mv, su)).map(|sp| sp.maker_fee_bps).unwrap_or(1.50);
+                let Some(spec) = specs.get(&(mv, su)) else { continue };
                 let agg_side = if side == "B" { Side::Buy } else { Side::Sell };
+                let position = ledgers.get(&mk).map_or(0.0, |l| l.qty);
                 if let Some(sf) = orders.get_mut(&mk).and_then(|so| {
-                    so.on_live_trade(
-                        agg_side,
-                        *px,
-                        *qty,
-                        *ts,
-                        *ts,
-                        cfg.shadow.order_latency_ms,
-                        fee_bps,
-                        cfg.shadow.trade_through_cap_mult,
-                    )
+                    so.match_print(agg_side, *px, *qty, *ts, *ts, spec, position, &cfg.shadow)
                 }) {
                     let tcfg = match tk {
                         TrackKind::IoMaker => &cfg.track_io,
@@ -485,6 +460,7 @@ pub fn replay_tape_variant(
     let mut holds = Vec::new();
     for l in ledgers.values() {
         sum.fills += l.fill_count;
+        sum.taker_fills += l.taker_fills;
         sum.queue_fills += l.queue_fills;
         sum.through_fills += l.trade_through_fills;
         sum.cancel_race_fills += l.cancel_race_fills;
@@ -540,31 +516,12 @@ pub fn run_ab_replay_cli(cfg: &MmConfig, tape_path: &Path) -> Result<()> {
         tape_path.display()
     );
 
-    // Variant A: v2.2 baseline (+0.40 exit, 2.5bp step-in, uncapped trade-through)
-    let mut alt_a = cfg.track_alt.clone();
-    alt_a.exit_target_edge_bps = 0.40;
-    alt_a.exit_urgency_extra_bps = 0.0;
-    alt_a.step_inside_spread_bps = 2.5;
-    let mut sh_a = cfg.shadow.clone();
-    sh_a.trade_through_cap_mult = 0.0;
-    sh_a.cancel_latency_ms = 0;
-    sh_a.simulate_alo_reject = false;
-
-    // Variant B: v2.3 conservative (-0.50 -> -1.50 monotonic exit, 0.6bp step-in, strict sim)
-    let mut sh_b = cfg.shadow.clone();
-    sh_b.trade_through_cap_mult = 1.0;
-    sh_b.cancel_latency_ms = 18;
-    sh_b.simulate_alo_reject = true;
-
-    // Variant C: conservative sim with +0.40 -> -0.60 monotonic exit
-    let mut alt_c = cfg.track_alt.clone();
-    alt_c.exit_target_edge_bps = 0.40;
-    alt_c.exit_urgency_extra_bps = 1.0;
-
-    let res = vec![
-        replay_tape_variant("A: legacy(+0.40bp, optim-sim)", &events, cfg, None, Some(alt_a), Some(sh_a)),
-        replay_tape_variant("B: v2.3(-0.50->-1.50, strict)", &events, cfg, None, None, Some(sh_b.clone())),
-        replay_tape_variant("C: v2.3(+0.40->-0.60, strict)", &events, cfg, None, Some(alt_c), Some(sh_b)),
+    // Use identical execution assumptions in both arms. Only the quote profile changes.
+    anyhow::ensure!(!events.is_empty(), "no usable events in tape");
+    let tuned = cfg.for_shadow()?;
+    let res = [
+        replay_tape_variant("A: baseline", &events, cfg, None, None, None),
+        replay_tape_variant("B: shadow", &events, &tuned, None, None, None),
     ];
 
     println!(
@@ -587,7 +544,8 @@ pub fn run_ab_replay_cli(cfg: &MmConfig, tape_path: &Path) -> Result<()> {
             r.exit_target_vs_resting_bps,
         );
         println!(
-            "    breakdown: q={} thr={} race={} alo_rej={} | req={} req/$v={:.2} | openM5={:+.2} M15={:+.2} M60={:+.2}",
+            "    taker={} q={} thr={} race={} alo_rej={} | req={} req/$v={:.2} | openM5={:+.2} M15={:+.2} M60={:+.2}",
+            r.taker_fills,
             r.queue_fills,
             r.through_fills,
             r.cancel_race_fills,
@@ -608,7 +566,7 @@ mod tests {
 
     #[test]
     fn test_same_tape_ab_replay_executes_and_differentiates_exit_configs() {
-        let cfg = MmConfig::load(Path::new("/root/code/entropy/perp-arb-rs/config/mm.toml"))
+        let cfg = toml::from_str::<MmConfig>(include_str!("../../../config/mm.toml"))
             .expect("load mm.toml");
         // Deterministic realistic MON spike-and-revert tape (spike up +12bp -> revert back to 100.00 in 6s!)
         let mut events = Vec::new();
@@ -641,6 +599,54 @@ mod tests {
         assert_eq!(res.completed_cycles, 1);
         assert_eq!(res.win_cycles, 1);
         assert_eq!(res.fast_15s_cycles, 1);
-        assert!(res.completed_net_pnl_usd > 0.05, "expected profitable fast reversion cycle, got {}", res.completed_net_pnl_usd);
+        // MON has whole lots. The synthetic $100 market admits exactly one unit per $150 clip.
+        assert!((res.completed_net_pnl_usd - 0.0399895).abs() < 1e-8);
+        let mut falling = events[..11].to_vec();
+        falling.push(TapeEvent::Bbo { ts: 5_000, v: "hl-main".into(), s: "MON".into(),
+            bid: 101.3, bsz: 2.0, ask: 101.4, asz: 2.0 });
+        let stopped = replay_tape_variant("stop", &falling, &cfg, None, None, None);
+        assert_eq!(stopped.taker_fills, 1);
+        assert!(stopped.exec_total_net_pnl_usd < -1.0);
+    }
+
+    #[test]
+    fn profile_does_not_mutate_live_tracks_or_allow_larger_orders() {
+        let mut cfg: MmConfig = toml::from_str(include_str!("../../../config/mm.toml")).unwrap();
+        let tuned = cfg.for_shadow().unwrap();
+        assert_eq!(cfg.track_alt.clip_notional_usd, 150.0);
+        assert_eq!(tuned.track_alt.clip_notional_usd, 75.0);
+        assert_eq!(tuned.track_alt.max_sym_notional_usd, 225.0);
+        assert_eq!(tuned.risk.max_daily_loss_usd, cfg.risk.max_daily_loss_usd);
+        cfg.shadow.profile.as_mut().unwrap().alt_size_fraction = 1.01;
+        assert!(cfg.for_shadow().is_err());
+    }
+
+    #[test]
+    fn partial_exit_preserves_queue_without_flipping_or_filling_fractional_lots() {
+        use crate::quoter::QuoteSideTarget;
+        use crate::sim::ShadowOrder;
+        let cfg: MmConfig = toml::from_str(include_str!("../../../config/mm.toml")).unwrap();
+        let spec = synthetic_spec(VenueId::HlMain, "MON", 1.0, Some(0));
+        let mut so = ShadowOrders::default();
+        so.ask = Some(ShadowOrder {
+            side: Side::Sell, price: 1.0, qty: 20.0, reduce_only: true, placed_ts_ms: 100,
+            queue_ahead_qty: 2.5, alo_validated: true, cancel_effective_at_ms: None,
+        });
+        let f = so.match_print(Side::Buy, 1.0, 18.0, 200, 200, &spec, 20.0, &cfg.shadow).unwrap();
+        assert_eq!(f.qty, 15.0);
+        let bbo = BboSnapshot { bid_px: 0.999, bid_sz: 20.0, ask_px: 1.0, ask_sz: 15.0,
+            microprice: 0.9995, mid: 0.9995, spread_bps: 10.0, ofi: 0.0, last_update_us: 1000000 };
+        let mut dec = compute_quote(1000, &bbo, None, &spec, &SymbolSignalState::default(),
+            crate::quoter::PositionView::default(), 0.0, false, false, &cfg.track_alt, &cfg.risk);
+        dec.ask = None;
+        dec.bid = Some(QuoteSideTarget { price: 0.95, qty: 15.0, reduce_only: false });
+        so.sync_quotes(&dec, &bbo, &spec, 5.0, 1000, 350, 0.6, &cfg.shadow);
+        let exit = so.ask.as_ref().unwrap();
+        assert!(exit.cancel_effective_at_ms.is_none());
+        assert_eq!(exit.placed_ts_ms, 100);
+        assert_eq!(exit.qty, 5.0);
+        let last = so.match_print(Side::Buy, 1.1, 10.0, 1200, 1200, &spec, 3.0, &cfg.shadow).unwrap();
+        assert_eq!(last.qty, 3.0);
+        assert!(so.ask.is_none());
     }
 }

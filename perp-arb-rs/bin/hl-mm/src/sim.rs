@@ -1,4 +1,6 @@
-use arb_core::{BboSnapshot, Side};
+use arb_core::{BboSnapshot, InstrumentSpec, Side};
+use crate::config::ShadowConfig;
+use crate::quoter::{needs_requote, QuoteDecision};
 use std::collections::VecDeque;
 
 /// Resting simulated PostOnly order with explicit queue-ahead tracking, ALO arrival validation,
@@ -152,182 +154,127 @@ impl ShadowOrders {
         alo_rejs
     }
 
-    /// Process a live exchange trade print against resting simulated PostOnly orders.
-    /// - Enforces BOTH local clock latency (`now_ms`) AND exchange trade timestamp (`trade_ts_ms`)
-    ///   >= `placed_ts_ms + latency_ms`.
-    /// - Respects in-flight cancel latency (`cancel_effective_at_ms`): cancels completed before
-    ///   `trade_ts_ms` cannot fill, while trades hitting BEFORE cancel arrival fill as `"cancel_race"`.
-    /// - Caps `trade_through` fill quantity by `trade_sz * trade_through_cap_mult` when `cap_mult > 0`
-    ///   so small dust sweeps cannot magically fill an entire `$150` order!
+    /// Use the same queue, cancellation and residual-order rules online and in replay.
     #[allow(clippy::too_many_arguments)]
-    pub fn on_live_trade(
-        &mut self,
-        aggressor_side: Side,
-        trade_px: f64,
-        trade_sz: f64,
-        trade_ts_ms: i64,
-        now_ms: i64,
-        latency_ms: i64,
-        maker_fee_bps: f64,
-        trade_through_cap_mult: f64,
+    pub fn sync_quotes(
+        &mut self, dec: &QuoteDecision, bbo: &BboSnapshot, spec: &InstrumentSpec,
+        position: f64, now: i64, min_ms: i64, deadband: f64, cfg: &ShadowConfig,
+    ) -> (bool, bool) {
+        let mut action = false;
+        let mut toxic = false;
+        for (side, target, urgent, reducing) in [
+            (Side::Buy, dec.bid, dec.urgent_cancel_bid, position < 0.0),
+            (Side::Sell, dec.ask, dec.urgent_cancel_ask, position > 0.0),
+        ] {
+            let slot = match side { Side::Buy => &mut self.bid, Side::Sell => &mut self.ask };
+            if slot.as_ref().is_some_and(|o| o.cancel_effective_at_ms.is_some()) {
+                continue;
+            }
+            let Some(t) = target else {
+                let Some(order) = slot.as_ref() else { continue };
+                // A partial fill can leave less than the minimum for a NEW order.
+                // Retain an existing reducing remainder only, never invent a fill or upsize it.
+                let keep = reducing && order.reduce_only && order.qty <= position.abs() + 1e-10
+                    && spec.floor_qty(position.abs()) * order.price < spec.min_notional;
+                if !urgent && (keep || now - self.last_action_ms < min_ms) {
+                    continue;
+                }
+                if self.request_cancel(side, now, cfg.cancel_latency_ms) {
+                    action = true;
+                    toxic |= urgent;
+                }
+                continue;
+            };
+            let replace = match slot.as_ref() {
+                None => t.reduce_only || self.last_action_ms == 0 || now - self.last_action_ms >= min_ms,
+                Some(r) => r.reduce_only != t.reduce_only || needs_requote(
+                    r.price, r.qty, &t, self.last_action_ms, now, min_ms, deadband,
+                ),
+            };
+            if !replace { continue; }
+            // Never reset the OTHER side's time priority or replenish its partial fill.
+            let keep_queue = slot.as_ref().filter(|o| o.reduce_only == t.reduce_only
+                && (o.price - t.price).abs() <= 1e-12 && o.qty >= t.qty);
+            let (queue, placed, validated) = keep_queue
+                .map(|o| (o.queue_ahead_qty, o.placed_ts_ms, o.alo_validated))
+                .unwrap_or_else(|| (Self::estimate_queue_ahead(
+                    side, t.price, bbo, cfg.join_queue_fraction,
+                ), now, false));
+            *slot = Some(ShadowOrder {
+                side, price: t.price, qty: t.qty, reduce_only: t.reduce_only,
+                placed_ts_ms: placed, queue_ahead_qty: queue, alo_validated: validated,
+                cancel_effective_at_ms: None,
+            });
+            action = true;
+        }
+        if action { self.last_action_ms = now; }
+        (action, toxic)
+    }
+
+    /// Bound a reduce-only order by actual inventory, even during a cancel race.
+    pub fn cap_reductions(&mut self, position: f64, spec: &InstrumentSpec) {
+        for (slot, limit) in [(&mut self.bid, -position), (&mut self.ask, position)] {
+            if let Some(o) = slot.as_mut().filter(|o| o.reduce_only) {
+                o.qty = spec.floor_qty(o.qty.min(limit.max(0.0)));
+                if o.qty < spec.min_base { *slot = None; }
+            }
+        }
+    }
+
+    /// A queue estimate may include a fractional lot, but an exchange fill cannot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn match_print(
+        &mut self, aggressor: Side, px: f64, qty: f64, trade_ts: i64, now: i64,
+        spec: &InstrumentSpec, position: f64, cfg: &ShadowConfig,
     ) -> Option<SimFill> {
-        if trade_px <= 0.0 || trade_sz <= 0.0 {
+        self.cap_reductions(position, spec);
+        self.on_live_trade(aggressor, px, qty, trade_ts, now, cfg.order_latency_ms,
+            spec.maker_fee_bps, cfg.trade_through_cap_mult, Some(spec))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_live_trade(
+        &mut self, aggressor: Side, px: f64, size: f64, trade_ts: i64, now: i64,
+        latency: i64, fee_bps: f64, cap: f64, spec: Option<&InstrumentSpec>,
+    ) -> Option<SimFill> {
+        if !(px.is_finite() && px > 0.0 && size.is_finite() && size > 0.0) { return None; }
+        let slot = match aggressor { Side::Sell => &mut self.bid, Side::Buy => &mut self.ask };
+        let ord = slot.as_mut()?;
+        if ord.cancel_effective_at_ms.is_some_and(|t| now >= t || trade_ts >= t) {
+            *slot = None;
             return None;
         }
-        match aggressor_side {
-            Side::Sell => {
-                if let Some(ct) = self.bid.as_ref().and_then(|o| o.cancel_effective_at_ms) {
-                    if now_ms >= ct || trade_ts_ms >= ct {
-                        self.bid = None;
-                        return None;
-                    }
-                }
-                let ord = self.bid.as_mut()?;
-                if now_ms - ord.placed_ts_ms < latency_ms || trade_ts_ms < ord.placed_ts_ms + latency_ms {
-                    return None;
-                }
-                let is_cancel_race = ord.cancel_effective_at_ms.is_some();
-                if trade_px < ord.price - 1e-12 {
-                    let cap_qty = if trade_through_cap_mult > 0.0 {
-                        (trade_sz * trade_through_cap_mult).min(ord.qty)
-                    } else {
-                        ord.qty
-                    };
-                    if cap_qty <= 1e-12 {
-                        return None;
-                    }
-                    let px = ord.price;
-                    ord.queue_ahead_qty = 0.0;
-                    ord.qty -= cap_qty;
-                    if ord.qty <= 1e-12 {
-                        self.bid = None;
-                    }
-                    let trigger = if is_cancel_race {
-                        self.stats.cancel_race_fills += 1;
-                        "cancel_race"
-                    } else {
-                        self.stats.trade_through_fills += 1;
-                        "trade_through"
-                    };
-                    return Some(SimFill {
-                        side: Side::Buy,
-                        price: px,
-                        qty: cap_qty,
-                        fee_bps: maker_fee_bps,
-                        is_taker: false,
-                        trigger,
-                    });
-                } else if (trade_px - ord.price).abs() <= 1e-12 {
-                    if ord.queue_ahead_qty >= trade_sz {
-                        ord.queue_ahead_qty -= trade_sz;
-                        return None;
-                    }
-                    let leftover = trade_sz - ord.queue_ahead_qty;
-                    ord.queue_ahead_qty = 0.0;
-                    let fill_qty = leftover.min(ord.qty);
-                    if fill_qty <= 1e-12 {
-                        return None;
-                    }
-                    let px = ord.price;
-                    ord.qty -= fill_qty;
-                    if ord.qty <= 1e-12 {
-                        self.bid = None;
-                    }
-                    let trigger = if is_cancel_race {
-                        self.stats.cancel_race_fills += 1;
-                        "cancel_race"
-                    } else {
-                        self.stats.queue_fills += 1;
-                        "queue_fill"
-                    };
-                    return Some(SimFill {
-                        side: Side::Buy,
-                        price: px,
-                        qty: fill_qty,
-                        fee_bps: maker_fee_bps,
-                        is_taker: false,
-                        trigger,
-                    });
-                }
-                None
-            }
-            Side::Buy => {
-                if let Some(ct) = self.ask.as_ref().and_then(|o| o.cancel_effective_at_ms) {
-                    if now_ms >= ct || trade_ts_ms >= ct {
-                        self.ask = None;
-                        return None;
-                    }
-                }
-                let ord = self.ask.as_mut()?;
-                if now_ms - ord.placed_ts_ms < latency_ms || trade_ts_ms < ord.placed_ts_ms + latency_ms {
-                    return None;
-                }
-                let is_cancel_race = ord.cancel_effective_at_ms.is_some();
-                if trade_px > ord.price + 1e-12 {
-                    let cap_qty = if trade_through_cap_mult > 0.0 {
-                        (trade_sz * trade_through_cap_mult).min(ord.qty)
-                    } else {
-                        ord.qty
-                    };
-                    if cap_qty <= 1e-12 {
-                        return None;
-                    }
-                    let px = ord.price;
-                    ord.queue_ahead_qty = 0.0;
-                    ord.qty -= cap_qty;
-                    if ord.qty <= 1e-12 {
-                        self.ask = None;
-                    }
-                    let trigger = if is_cancel_race {
-                        self.stats.cancel_race_fills += 1;
-                        "cancel_race"
-                    } else {
-                        self.stats.trade_through_fills += 1;
-                        "trade_through"
-                    };
-                    return Some(SimFill {
-                        side: Side::Sell,
-                        price: px,
-                        qty: cap_qty,
-                        fee_bps: maker_fee_bps,
-                        is_taker: false,
-                        trigger,
-                    });
-                } else if (trade_px - ord.price).abs() <= 1e-12 {
-                    if ord.queue_ahead_qty >= trade_sz {
-                        ord.queue_ahead_qty -= trade_sz;
-                        return None;
-                    }
-                    let leftover = trade_sz - ord.queue_ahead_qty;
-                    ord.queue_ahead_qty = 0.0;
-                    let fill_qty = leftover.min(ord.qty);
-                    if fill_qty <= 1e-12 {
-                        return None;
-                    }
-                    let px = ord.price;
-                    ord.qty -= fill_qty;
-                    if ord.qty <= 1e-12 {
-                        self.ask = None;
-                    }
-                    let trigger = if is_cancel_race {
-                        self.stats.cancel_race_fills += 1;
-                        "cancel_race"
-                    } else {
-                        self.stats.queue_fills += 1;
-                        "queue_fill"
-                    };
-                    return Some(SimFill {
-                        side: Side::Sell,
-                        price: px,
-                        qty: fill_qty,
-                        fee_bps: maker_fee_bps,
-                        is_taker: false,
-                        trigger,
-                    });
-                }
-                None
-            }
-        }
+        let arrival = ord.placed_ts_ms + latency;
+        if now < arrival || trade_ts < arrival { return None; }
+        let through = match aggressor {
+            Side::Sell => px < ord.price - 1e-12,
+            Side::Buy => px > ord.price + 1e-12,
+        };
+        let available = if through {
+            ord.queue_ahead_qty = 0.0;
+            if cap > 0.0 { size * cap } else { ord.qty }
+        } else if (px - ord.price).abs() <= 1e-12 {
+            let ahead = ord.queue_ahead_qty.min(size);
+            ord.queue_ahead_qty -= ahead;
+            size - ahead
+        } else { return None };
+        let raw = available.min(ord.qty);
+        let qty = spec.map_or(raw, |sp| sp.floor_qty(raw));
+        if qty <= 1e-12 { return None; }
+        let trigger = if ord.cancel_effective_at_ms.is_some() {
+            self.stats.cancel_race_fills += 1;
+            "cancel_race"
+        } else if through {
+            self.stats.trade_through_fills += 1;
+            "trade_through"
+        } else {
+            self.stats.queue_fills += 1;
+            "queue_fill"
+        };
+        let fill = SimFill { side: ord.side, price: ord.price, qty, fee_bps, is_taker: false, trigger };
+        ord.qty -= qty;
+        if ord.qty <= 1e-12 { *slot = None; }
+        Some(fill)
     }
 
     pub fn on_book_cross(
@@ -565,7 +512,7 @@ mod tests {
 
         // A small 0.4 trade prints strictly below 100.00 -> with cap_mult=1.0, fills ONLY 0.4 (NOT 1.5!)
         let f1 = so
-            .on_live_trade(Side::Sell, 99.95, 0.4, 1100, 1100, 18, 0.30, 1.0)
+            .on_live_trade(Side::Sell, 99.95, 0.4, 1100, 1100, 18, 0.30, 1.0, None)
             .unwrap();
         assert!((f1.qty - 0.4).abs() < 1e-9);
         assert_eq!(f1.trigger, "trade_through");
@@ -576,7 +523,7 @@ mod tests {
 
         // Next 2.0 trade clears the remaining 1.1
         let f2 = so
-            .on_live_trade(Side::Sell, 99.94, 2.0, 1150, 1150, 18, 0.30, 1.0)
+            .on_live_trade(Side::Sell, 99.94, 2.0, 1150, 1150, 18, 0.30, 1.0, None)
             .unwrap();
         assert!((f2.qty - 1.1).abs() < 1e-9);
         assert!(so.bid.is_none());
@@ -616,13 +563,13 @@ mod tests {
         assert!(so.request_cancel(Side::Buy, 2000, 18));
         // Trade arrives at t=2010 BEFORE cancel lands -> adverse fill hits as "cancel_race"!
         let race = so
-            .on_live_trade(Side::Sell, 99.95, 0.6, 2010, 2010, 18, 0.30, 1.0)
+            .on_live_trade(Side::Sell, 99.95, 0.6, 2010, 2010, 18, 0.30, 1.0, None)
             .unwrap();
         assert_eq!(race.trigger, "cancel_race");
         assert!((race.qty - 0.6).abs() < 1e-9);
         // At t=2020 (after cancel effective), remaining 0.4 is gone and cannot fill!
         assert!(so
-            .on_live_trade(Side::Sell, 99.90, 5.0, 2020, 2020, 18, 0.30, 1.0)
+            .on_live_trade(Side::Sell, 99.90, 5.0, 2020, 2020, 18, 0.30, 1.0, None)
             .is_none());
         assert!(so.bid.is_none());
     }

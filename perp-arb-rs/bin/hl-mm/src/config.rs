@@ -67,6 +67,11 @@ pub struct QuotaConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ShadowConfig {
+    #[serde(default)]
+    pub profile: Option<ShadowProfile>,
+    /// Lot precision for historical tapes that did not record instrument metadata.
+    #[serde(default)]
+    pub replay_size_decimals: HashMap<String, u32>,
     #[serde(default = "default_latency_ms")]
     pub order_latency_ms: i64,
     /// Simulated cancel in-flight latency (ms): resting shadow order stays exposed to adverse fills
@@ -90,6 +95,17 @@ pub struct ShadowConfig {
     /// Max recorded tape file size in MB before rotating (prevents unbounded disk growth).
     #[serde(default = "default_tape_max_mb")]
     pub record_tape_max_mb: u64,
+}
+
+/// Optional experiment applied only after mode selection. It cannot raise size limits.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ShadowProfile {
+    pub io_edge_bps: f64,
+    pub io_step_inside_spread_bps: f64,
+    pub io_exit_start_sec: f64,
+    pub io_exit_full_sec: f64,
+    pub alt_size_fraction: f64,
+    pub alt_max_dislocation_bps: f64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -203,6 +219,32 @@ fn default_disabled_track() -> TrackConfig {
 }
 
 impl MmConfig {
+    pub fn for_shadow(&self) -> Result<Self> {
+        let mut cfg = self.clone();
+        if let Some(p) = &self.shadow.profile {
+            anyhow::ensure!(
+                p.alt_size_fraction > 0.0 && p.alt_size_fraction <= 1.0
+                    && p.io_exit_start_sec >= 0.0 && p.io_exit_full_sec > p.io_exit_start_sec
+                    && p.io_exit_full_sec.is_finite()
+                    && [p.io_edge_bps, p.io_step_inside_spread_bps, p.alt_max_dislocation_bps]
+                        .iter().all(|x| x.is_finite() && *x > 0.0),
+                "invalid shadow-only profile"
+            );
+            cfg.track_io.edge_bps = p.io_edge_bps;
+            cfg.track_io.step_inside_spread_bps = p.io_step_inside_spread_bps;
+            cfg.track_io.exit_tighten_start_sec = p.io_exit_start_sec;
+            cfg.track_io.exit_tighten_full_sec = p.io_exit_full_sec;
+            cfg.track_alt.clip_notional_usd *= p.alt_size_fraction;
+            cfg.track_alt.max_sym_notional_usd *= p.alt_size_fraction;
+            cfg.track_alt.max_dislocation_bps = if self.track_alt.max_dislocation_bps > 0.0 {
+                p.alt_max_dislocation_bps.min(self.track_alt.max_dislocation_bps)
+            } else {
+                p.alt_max_dislocation_bps
+            };
+        }
+        Ok(cfg)
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read MM config {}", path.display()))?;
