@@ -18,7 +18,7 @@
 | 公网监控看板 | `https://taoli.coinfetcher.xyz/arb/`（Nginx Basic Auth 保护，严格只读） |
 | 环境变量文件 | `/root/code/entropy/.env`（含 4 所 API Key/私钥，**严禁提交进 Git**） |
 | 核心配置文件 | `/root/code/entropy/perp-arb-rs/config/strategy.toml` |
-| 持久化状态文件 | `logs/carry_state.json`（Mode A 持仓）、`logs/entry_basis.json`（Mode B 成本基差）、`logs/daily_baselines.json`（跨重启日初基准）、`logs/equity.jsonl`（15s 净值快照）、`logs/trades.jsonl`（成交记录）、`logs/run-24h.log`（运行日志） |
+| 持久化状态文件 | `logs/carry_state.json`（Mode A 持仓）、`logs/entry_basis.json`（Mode B 成本基差）、`logs/daily_baselines.json`（跨重启日初基准）、`logs/daily_risk_basis.json`（风控日初余额与净入金）、`logs/equity.jsonl`（15s 净值快照）、`logs/trades.jsonl`（成交记录）、`logs/run-24h.log`（运行日志） |
 
 ### 1.2 绝对隔离红线（给 AI 的强制约束）
 1. **绝不修改 `/root/code/entropy/entropy_arb/`** 及仓库根目录下的历史 Python 代码与配置；也不要碰宿主机上不相关的 `entropy-grid*` 等服务。
@@ -80,7 +80,7 @@
   - **费率反转保护**：若综合 APR 跌破 `-10%`（`flip_exit_apr_pct`），无视最短持仓时间立即止损退出。
 - **15 秒单腿防爆仓熔断阀（零额外 REST 开销）**：
   - 虽然组合是 Delta 中性的，但极端单边拉盘（如空腿暴涨 `+100%`）仍可能击穿单一交易所的空头保证金导致单腿强平。
-  - 引擎每 `15s` 对账同步检查 4 条硬红线，任一触发立即双腿同步市价平仓并冷却该币 1 小时：
+  - 引擎每 `15s` 独立调度安全检查。拉取费率历史和等待开仓间隔时仍能检查，已在执行的双腿下单、对冲或撤单完成后才可执行下一次操作。检查间隔超过 20 秒会记录 `[CARRY-GUARD] delayed`。检查覆盖 4 条硬红线，任一触发立即双腿同步市价平仓并冷却该币 1 小时：
     1. 空腿较开仓价上涨 `>= 45%`（`max_adverse_move_pct`）；
     2. 多腿较开仓价下跌 `>= 45%`；
     3. 任一腿链上真实强平距离 `< 45%`（`min_liq_distance_pct`）；
@@ -188,10 +188,11 @@ cd /root/code/entropy/perp-arb-rs
 
 1. **到账核验**：
    通过 `/api/state` 或各所只读 REST API 确认 4 所新余额均已到账，核算出每一所精确的净入金增量 `Δ_venue`（美元，精确到 4 位小数）。
-2. **盈亏基准校准（杜绝假盈利/假回撤）**：
-   - 在 `logs/daily_baselines.json` 中找到当日记录，把各所 `open_venues[venue]` 加上对应的 `Δ_venue`，并同步更新 `open_total_usd = sum(open_venues.values())`；
-   - 将旧 `logs/equity.jsonl` 归档到 `logs/archive-YYYYMMDD-pre-deposit/`（或为 `dashboard/server.py` 启用出入金流水扣减文件 `logs/capital_flows.jsonl`），使本轮净值曲线与当日真实 PnL 彻底剔除本金变动干扰；
-   - 重启 `perp-arb-web.service`，确认当日 PnL 数值与充值前一致（无 `+$Δ` 虚假跳变）。
+2. **核对日初余额和净入金**
+   - 确认 `entropy-ledger` 已按实际账户、时间、类型和金额记录该笔资金变动，避免重复记账。保留 `daily_baselines.json` 的日初值和原始净值记录，手动把入金加到日初值会重复扣减。
+   - `perp-arb-web` 每 5 秒检查账本和日初基准的变化，无需打开网页。核对 `logs/daily_risk_basis.json` 的上海日期、资金池和净入金。新资金池第一次快照已包含的初始入金不再扣除。
+   - 等待引擎下一次账户同步，核对 `/api/state` 的 `daily.pnl_usd` 和 `health.risk_snapshot.daily_pnl_usd`。同一快照应一致到美分。日志中的本次启动以来收益仍可独立查看。
+   - 账本读取失败时保留最近一次成功发布的文件。若出现 `[DAILY-BASIS]`，先核查网站进程、账本和当日基准。缺少有效文件时进程保留当日已知值，首次启动或跨日会暂用首次同步的余额，待文件恢复后自动校正。
 3. **检查流动性与扩充候选池**：
    若单腿 `position_notional_usd >= $500`，先用脚本实时抽检候选币在 4 所的前三档盘口深度；必要时从 Lighter 主网 / HL / Arcus 补充更多高流动性大中市值币种到 `[[carry.candidates]]`。
 4. **更新参数并热重启**：

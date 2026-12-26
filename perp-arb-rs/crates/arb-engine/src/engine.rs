@@ -2151,6 +2151,12 @@ impl ArbEngine {
         }
         // Load co-located perp-vol-rs cumulative per-venue realized cashflow ledger (local atomic JSON, <0.05ms)
         let ext_vol_cashflows = self.load_external_vol_ledger();
+        let day = chrono::Utc::now().with_timezone(&chrono_tz::Asia::Shanghai)
+            .format("%Y-%m-%d").to_string();
+        let basis = crate::daily::DayBasis::read(&self.cfg.telemetry.log_dir, &day);
+        if basis.is_none() {
+            warn!("[DAILY-BASIS] missing reference for {}, retaining same-day balances", day);
+        }
         let mut venue_map = HashMap::new();
         let mut synced_venues = Vec::new();
         let (tot, delta, raw_tot, vol_off, live_positions) = {
@@ -2164,6 +2170,12 @@ impl ArbEngine {
                     venue_map.insert(v.as_str().to_string(), rm.isolated_venue_equity(v));
                     synced_venues.push(v);
                 }
+            }
+            rm.refresh_day(day, basis);
+            // Partial responses must not remove a previously synchronized
+            // venue from the per-venue equity series while it remains in total.
+            for (venue, acct) in &rm.accounts {
+                venue_map.entry(venue.as_str().to_string()).or_insert(acct.isolated_equity_usd);
             }
             let mut lp = HashMap::new();
             for sym in tracked {

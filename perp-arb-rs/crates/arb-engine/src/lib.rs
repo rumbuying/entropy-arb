@@ -1,3 +1,4 @@
+mod daily;
 pub mod carry;
 pub mod engine;
 pub mod oms;

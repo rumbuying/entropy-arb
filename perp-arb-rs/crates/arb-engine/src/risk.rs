@@ -73,6 +73,7 @@ pub struct RiskManager {
     exposure_breach_since_us: Option<i64>,
     /// Timestamp when daily loss first breached limit (requires >=10s persistence to prevent single-glitch false halts)
     daily_loss_breach_since_us: Option<i64>,
+    day: crate::daily::DayBasis,
 }
 
 impl RiskManager {
@@ -94,6 +95,7 @@ impl RiskManager {
             halt_reason: None,
             exposure_breach_since_us: None,
             daily_loss_breach_since_us: None,
+            day: Default::default(),
         }
     }
 
@@ -306,6 +308,20 @@ impl RiskManager {
             .get(&venue)
             .map(|a| a.isolated_equity_usd)
             .unwrap_or(0.0)
+    }
+
+    pub(crate) fn refresh_day(&mut self, date: String, basis: Option<crate::daily::DayBasis>) {
+        if self.day.refresh(date, basis, &self.accounts) {
+            self.daily_loss_breach_since_us = None;
+        }
+    }
+
+    fn daily_pnl(&self) -> f64 {
+        if self.day.date.is_empty() {
+            self.total_pnl_delta_usd()
+        } else {
+            self.day.pnl(&self.accounts)
+        }
     }
 
     pub fn total_pnl_delta_usd(&self) -> f64 {
@@ -722,7 +738,7 @@ impl RiskManager {
         }
         // 1. Daily stop-loss check (require >=10s persistence so a transient REST glitch never false-halts!)
         let now = now_us();
-        let pnl = self.total_pnl_delta_usd();
+        let pnl = self.daily_pnl();
         if self.cfg.daily_loss_limit_usd > 0.0 && pnl <= -self.cfg.daily_loss_limit_usd {
             let since = *self.daily_loss_breach_since_us.get_or_insert(now);
             if now - since >= 10_000_000 {
@@ -820,7 +836,7 @@ impl RiskManager {
             global_unhedged_exposure_usd: (global_exp_usd * 100.0).round() / 100.0,
             max_global_exposure_usd: self.cfg.max_global_exposure_usd,
             top_unhedged_symbols: per_sym,
-            daily_pnl_usd: (self.total_pnl_delta_usd() * 100.0).round() / 100.0,
+            daily_pnl_usd: (self.daily_pnl() * 100.0).round() / 100.0,
             daily_loss_limit_usd: self.cfg.daily_loss_limit_usd,
             venue_circuits_open,
             paused_symbols,
@@ -832,6 +848,26 @@ impl RiskManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daily_breaker_uses_the_same_restart_adjusted_pnl_as_health() {
+        let cfg = toml::from_str::<RiskConfig>("daily_loss_limit_usd = 35.0").unwrap();
+        let mut rm = RiskManager::new(cfg, vec![]);
+        rm.accounts.insert(VenueId::Arcus, VenueAccountState {
+            isolated_equity_usd: 714.0,
+            start_equity_usd: Some(714.0),
+            ..Default::default()
+        });
+        let basis = serde_json::from_str(r#"{"date":"2026-12-26","open_venues":{"arcus":650},
+            "venue_deposits":{"arcus":100}}"#).unwrap();
+        rm.refresh_day("2026-12-26".into(), Some(basis));
+        assert_eq!(rm.total_pnl_delta_usd(), 0.0);
+        assert_eq!(rm.build_health_snapshot(&[], |_| None).daily_pnl_usd, -36.0);
+        assert!(rm.check_global_breakers(&[], |_| None).is_none());
+        rm.daily_loss_breach_since_us = Some(now_us() - 11_000_000);
+        assert!(rm.check_global_breakers(&[], |_| None).is_some());
+        assert!(rm.global_halted);
+    }
 
     #[test]
     fn test_risk_breakers_and_triangle_inventory() {

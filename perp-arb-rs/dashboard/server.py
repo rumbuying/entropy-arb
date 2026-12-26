@@ -1018,11 +1018,13 @@ def read_config() -> dict:
         return {}
 
 
-def _read_ledger_arb_flows(date_cst: str | None = None) -> list[tuple[float, str, float]]:
+def _read_ledger_arb_flows(date_cst: str | None = None, *, strict: bool = False) -> list[tuple[float, str, float]]:
     """Read deposit/withdrawal cash flows recorded in entropy-ledger (read-only) for arb pools.
     Returns list of (ts_us, arb_venue_key, signed_amount_usd) where deposit > 0, withdrawal < 0.
     """
     if not LEDGER_DB_PATH.exists():
+        if strict:
+            raise FileNotFoundError(LEDGER_DB_PATH)
         return []
     out: list[tuple[float, str, float]] = []
     try:
@@ -1056,6 +1058,8 @@ def _read_ledger_arb_flows(date_cst: str | None = None) -> list[tuple[float, str
             if abs(signed) > 1e-6:
                 out.append((float(ts_ms or 0) * 1000.0, vkey, signed))
     except Exception:
+        if strict:
+            raise
         return []
     return out
 
@@ -1274,7 +1278,37 @@ def _save_daily_baselines(data: dict) -> None:
         pass
 
 
-def parse_daily_summary(current_equity: dict) -> dict:
+def _publish_risk_basis(previous):
+    day = datetime.now(CST_TZ).strftime("%Y-%m-%d")
+    flows = _read_ledger_arb_flows(day, strict=True)
+    path = LOGS_DIR / "daily_risk_basis.json"
+    signature = (day, flows, _file_sig(BASELINES_PATH))
+    if signature == previous and path.exists():
+        return previous
+    with _CACHE_LOCK:
+        _DAILY_CACHE["ts"] = 0
+        summary = parse_daily_summary({}, verified_flows=flows)
+        if summary["date"] != day or not summary["open_venues"]:
+            return None
+        basis = {k: summary[k] for k in ("date", "open_ts", "open_venues", "venue_deposits")}
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(basis, allow_nan=False), encoding="utf-8")
+        tmp.replace(path)
+        return (day, flows, _file_sig(BASELINES_PATH))
+
+
+def _risk_reference_worker():
+    """Publish independently of visitors. Keep the last good basis on ledger read errors."""
+    previous = None
+    while True:
+        try:
+            previous = _publish_risk_basis(previous)
+        except Exception as exc:
+            print(f"daily risk basis refresh failed ({type(exc).__name__})", flush=True)
+        time.sleep(5)
+
+
+def parse_daily_summary(current_equity: dict, *, verified_flows=None) -> dict:
     """Aggregate restart-proof full-day PnL, equity curve & volume across logs + archives (CST calendar day)."""
     now = time.time()
     today_str = datetime.now(CST_TZ).strftime("%Y-%m-%d")
@@ -1332,7 +1366,7 @@ def parse_daily_summary(current_equity: dict) -> dict:
             first_tot = float(first.get("total_equity_usd") or 0.0)
             first_venues = collapse_venues(first.get("venues") or {})
             changed = False
-            if base is None or first_ts < float(base.get("open_ts", 1e18)):
+            if base is None or round(first_ts, 3) < float(base.get("open_ts", 1e18)):
                 base = {
                     "open_ts": round(first_ts, 3),
                     "open_total_usd": round(first_tot, 4),
@@ -1366,7 +1400,7 @@ def parse_daily_summary(current_equity: dict) -> dict:
 
         # Sync today's deposit/withdrawal cash flows from entropy-ledger so capital additions
         # never appear as fake PnL or chart spikes in /arb/!
-        day_flows_raw = _read_ledger_arb_flows(today_str)
+        day_flows_raw = verified_flows if verified_flows is not None else _read_ledger_arb_flows(today_str)
         day_flows = _align_flow_events_to_rows(eq_rows, day_flows_raw)
         day_venue_deps: dict[str, float] = {}
         for f_ts, vk, f_amt in day_flows:
@@ -1466,9 +1500,11 @@ def parse_daily_summary(current_equity: dict) -> dict:
     dep_vmap = res.get("venue_deposits") or {}
     daily_venues = {}
     for k in sorted(set(open_vmap.keys()) | set(cur_vmap.keys())):
-        cur_v = float((cur_vmap.get(k) or {}).get("current") or 0.0)
-        op_v = float(open_vmap.get(k) or cur_v)
         dep_v = float(dep_vmap.get(k) or 0.0)
+        # Missing balances contribute zero PnL until their first successful sync.
+        balance = (cur_vmap.get(k) or {}).get("current")
+        cur_v = float(balance if balance is not None else open_vmap.get(k, 0.0) + dep_v)
+        op_v = float(open_vmap.get(k, cur_v - dep_v))
         daily_venues[k] = {
             "open": round(op_v, 4),
             "current": round(cur_v, 4),
@@ -2447,6 +2483,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     ensure_funding_poller_started()
+    threading.Thread(target=_risk_reference_worker, daemon=True).start()
     srv = ThreadingHTTPServer((BIND_HOST, BIND_PORT), Handler)
     print(f"perp-arb-rs dashboard listening on http://{BIND_HOST}:{BIND_PORT}", flush=True)
     srv.serve_forever()

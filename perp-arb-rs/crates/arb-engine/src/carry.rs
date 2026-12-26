@@ -1227,6 +1227,9 @@ pub struct CarryPosition {
     /// Consecutive 5-min scans where live spread APR fell below `stale_live_apr` (< 3%).
     #[serde(default)]
     pub stale_live_streak: u32,
+    /// Only fresh, consecutive readings at or below the severe inversion threshold.
+    #[serde(default)]
+    pub severe_flip_streak: u32,
     /// Last execution timestamp (open, top-up, or delta-heal) in epoch us; guards Delta-Heal grace window.
     #[serde(default)]
     pub last_trade_ts_us: i64,
@@ -2352,7 +2355,7 @@ pub fn evaluate_carry_exit(
     if cfg.severe_flip_exit_apr_pct < 0.0
         && cfg.severe_flip_min_streak > 0
         && live_spread_apr <= cfg.severe_flip_exit_apr_pct
-        && pos.stale_live_streak >= cfg.severe_flip_min_streak
+        && pos.severe_flip_streak >= cfg.severe_flip_min_streak
     {
         return ExitDecision::Exit("funding_flip_severe");
     }
@@ -3081,6 +3084,9 @@ pub struct FundingCarryEngine {
     mismatch_streaks: Mutex<HashMap<String, (bool, u32)>>,
     naked_orphan_streaks: Mutex<HashMap<String, (VenueId, bool, u32)>>,
     maker_open_skip_streaks: Mutex<HashMap<(String, VenueId, VenueId), (u32, i64)>>,
+    // One complete action (including hedge / cancel) at a time. Funding reads
+    // and entry spacing never hold this lock, so safety can run during scans.
+    action: tokio::sync::Mutex<()>,
     shutdown_rx: Mutex<Option<watch::Receiver<bool>>>,
 }
 
@@ -3212,6 +3218,7 @@ impl FundingCarryEngine {
             mismatch_streaks: Mutex::new(HashMap::new()),
             naked_orphan_streaks: Mutex::new(HashMap::new()),
             maker_open_skip_streaks: Mutex::new(HashMap::new()),
+            action: tokio::sync::Mutex::new(()),
             shutdown_rx: Mutex::new(None),
         })
     }
@@ -3511,36 +3518,47 @@ impl FundingCarryEngine {
             let cadence = Duration::from_secs(this.cfg.rebalance_interval_sec.max(60));
             let mut iv = tokio::time::interval(cadence);
             iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // Fast 15s zero-REST local anti-liquidation safety loop (catches short squeezes immediately!)
-            let mut safety_iv = tokio::time::interval(Duration::from_secs(15));
-            safety_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            safety_iv.tick().await;
-            loop {
-                tokio::select! {
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() {
-                            info!("[CARRY] shutdown received — persisting state and stopping");
-                            this.persist_state();
-                            break;
-                        }
+            let mut safety_shutdown = shutdown.clone();
+            let safety = async {
+                let mut ticks = tokio::time::interval(Duration::from_secs(15));
+                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticks.tick().await;
+                let mut last = Instant::now();
+                let mut count = 0u64;
+                loop {
+                    tokio::select! {
+                        _ = safety_shutdown.changed() => break,
+                        _ = ticks.tick() => {}
                     }
-                    _ = safety_iv.tick() => {
-                        if *shutdown.borrow() {
-                            break;
-                        }
-                        this.check_emergency_liq_guards().await;
-                        this.check_untracked_naked_single_legs().await;
+                    let _action = this.action.lock().await;
+                    if this.is_shutdown() { break; }
+                    let gap = last.elapsed().as_secs_f64();
+                    last = Instant::now();
+                    if gap > 20.0 {
+                        warn!("[CARRY-GUARD] delayed gap={:.1}s", gap);
+                    } else if count % 20 == 0 {
+                        info!("[CARRY-GUARD] gap={:.1}s", gap);
                     }
-                    _ = iv.tick() => {
-                        if *shutdown.borrow() {
-                            break;
-                        }
-                        if let Err(e) = this.step_once().await {
-                            warn!("[CARRY] scan cycle error: {}", e);
+                    count += 1;
+                    this.check_emergency_liq_guards().await;
+                    this.check_untracked_naked_single_legs().await;
+                }
+            };
+            let scans = async {
+                loop {
+                    tokio::select! {
+                        _ = shutdown.changed() => break,
+                        _ = iv.tick() => {
+                            if this.is_shutdown() { break; }
+                            if let Err(e) = this.step_once().await {
+                                warn!("[CARRY] scan cycle error: {}", e);
+                            }
                         }
                     }
                 }
-            }
+            };
+            tokio::join!(safety, scans);
+            this.persist_state();
         });
     }
 
@@ -4222,7 +4240,7 @@ impl FundingCarryEngine {
                     })
             });
 
-            let mut opened_this_cycle = 0usize;
+            let mut next_entry = tokio::time::Instant::now();
             for q in &action_quotes {
                 if !q.eligible || self.is_shutdown() {
                     continue;
@@ -4326,6 +4344,20 @@ impl FundingCarryEngine {
                             "[CARRY] skip open {} — existing non-carry inventory still open (waiting for unwind)",
                             q.symbol
                         );
+                        continue;
+                    }
+                }
+                if next_entry > tokio::time::Instant::now() {
+                    tokio::time::sleep_until(next_entry).await;
+                }
+                let _action = self.action.lock().await;
+                if self.is_shutdown() { break; }
+                // Revalidate the top-up snapshot after waiting for safety or entry spacing.
+                if let Some(cur) = &existing_same_pair {
+                    if !self.state.lock().active_positions.iter().any(|p| {
+                        p.symbol == cur.symbol && p.opened_ts_us == cur.opened_ts_us
+                            && p.last_trade_ts_us == cur.last_trade_ts_us && p.qty == cur.qty
+                    }) {
                         continue;
                     }
                 }
@@ -4490,19 +4522,15 @@ impl FundingCarryEngine {
                     continue;
                 }
 
-                // Space sequential entries cleanly to respect HL / Arcus 1/10s drip pools
-                if opened_this_cycle > 0 && self.cfg.entry_spacing_sec > 0 {
-                    tokio::time::sleep(Duration::from_secs(self.cfg.entry_spacing_sec)).await;
-                }
-
                 if self.open_carry_position(q, target_notional).await {
-                    opened_this_cycle += 1;
+                    next_entry = tokio::time::Instant::now() + Duration::from_secs(self.cfg.entry_spacing_sec);
                 }
             }
         }
 
         // 3. Recompute portfolio KPIs & persist `logs/carry_state.json`
-        self.refresh_kpis_and_persist(&all_quotes, now, usdt_fx);
+        let _action = self.action.lock().await;
+        self.refresh_kpis_and_persist(&all_quotes, now_us(), usdt_fx);
         Ok(())
     }
 
@@ -5363,6 +5391,8 @@ impl FundingCarryEngine {
         now: i64,
         usdt_usd_rate: f64,
     ) {
+        let snapshot_guard = self.action.lock().await;
+        if self.is_shutdown() { return; }
         // 0. Runtime on-chain orphan auto-adoption: if any tracked Carry symbol holds a matched
         //    delta-neutral short+long pair (>= $20/leg, <= 5% imbalance) across two freshly synced
         //    venues that is missing from `active_positions`, re-adopt it under active monitoring!
@@ -5383,6 +5413,7 @@ impl FundingCarryEngine {
             for sym in &self.candidate_symbols {
                 if active_syms.contains(sym)
                     || maker_busy_sym.as_deref() == Some(sym.as_str())
+                    || self.risk.lock().is_symbol_paused(sym)
                     || self.excluded_symbols.contains(sym)
                 {
                     continue;
@@ -5500,6 +5531,7 @@ impl FundingCarryEngine {
                         min_liq_dist_pct: None,
                         min_venue_free_ratio: None,
                         stale_live_streak: 0,
+                        severe_flip_streak: 0,
                         last_trade_ts_us: now - 24 * 3_600_000_000,
                     });
                 }
@@ -5597,6 +5629,14 @@ impl FundingCarryEngine {
                     pos.last_hist24_apr_pct,
                     pos.last_hist72_apr_pct,
                 ),
+            };
+            pos.severe_flip_streak = if has_live_funding
+                && self.cfg.severe_flip_exit_apr_pct < 0.0
+                && live_spr <= self.cfg.severe_flip_exit_apr_pct
+            {
+                pos.severe_flip_streak.saturating_add(1)
+            } else {
+                0
             };
             if has_live_funding {
                 let stale_live_apr = (self.cfg.exit_apr_pct * 0.5).min(3.0);
@@ -5794,7 +5834,17 @@ impl FundingCarryEngine {
                 .retain(|p| !to_prune.contains(&p.symbol));
         }
 
+        drop(snapshot_guard);
         for (pos, reason, live_spr, h24_spr) in to_exit {
+            let _action = self.action.lock().await;
+            if self.is_shutdown() { return; }
+            // A queued safety action may have healed or closed this position.
+            if !self.state.lock().active_positions.iter().any(|p| {
+                p.symbol == pos.symbol && p.opened_ts_us == pos.opened_ts_us
+                    && p.last_trade_ts_us == pos.last_trade_ts_us && p.qty == pos.qty
+            }) {
+                continue;
+            }
             if self.shadow_mode {
                 info!(
                     "[CARRY-SHADOW-EXIT] {} reason={} live={:+.1}% h24={:+.1}%",
@@ -7126,6 +7176,7 @@ impl FundingCarryEngine {
                     min_liq_dist_pct: None,
                     min_venue_free_ratio: None,
                     stale_live_streak: 0,
+                    severe_flip_streak: 0,
                     last_trade_ts_us: now,
                 };
                 st.active_positions.retain(|p| p.symbol != q.symbol);
@@ -7662,6 +7713,8 @@ impl FundingCarryEngine {
             total_filled2 * venue_price_to_usd(v2, px2, usdt_fx) * (spec2.taker_fee_bps / 1e4);
 
         let closed_matched = filled1.min(total_filled2);
+        let tolerance = qty.abs().max(1.0) * 1e-12;
+        let matched_legs = closed_matched > 0.0 && (filled1 - total_filled2).abs() <= tolerance;
         let closed_frac = (closed_matched / qty.max(1e-12)).clamp(0.0, 1.0);
         let closed_notional_usd = closed_matched * 0.5 * (short_close_usd + long_close_usd);
         let realized_basis_net_usd = closed_notional_usd * (net_rt_bps / 1e4);
@@ -7684,7 +7737,7 @@ impl FundingCarryEngine {
             fill_recv_to_hedge_send_ms: ((send_ts2 - fill_ts1).max(0) as f64) / 1000.0,
             fill_to_hedge_ack_ms: ((ack_ts2 - fill_ts1).max(0) as f64) / 1000.0,
             fill_to_hedge_done_ms: ((fill_ts2 - fill_ts1).max(0) as f64) / 1000.0,
-            hedge_ok: total_filled2 > 1e-12,
+            hedge_ok: matched_legs,
             hedge_err: Some(format!(
                 "CARRY_CLOSE({}:{})",
                 reason,
@@ -7711,6 +7764,20 @@ impl FundingCarryEngine {
             } else {
                 st.active_positions.retain(|p| p.symbol != pos.symbol);
             }
+        }
+        if !matched_legs || rem_qty > tolerance {
+            warn!(
+                "[CARRY-CLOSE-PARTIAL] {} reason={} requested={} leg1={} leg2={} remaining={}",
+                pos.symbol, reason, qty, filled1, total_filled2, rem_qty
+            );
+            self.telemetry.notify_telegram_key(
+                "arb.carry_close",
+                format!(
+                    "⚠️ [套利部分平仓] {} ({})\n目标 {} · {} 成交 {} · {} 成交 {} · 双腿成交差 {}",
+                    pos.symbol, reason, qty, v1, filled1, v2, total_filled2, (filled1 - total_filled2).abs()
+                ),
+            );
+            return;
         }
         info!(
             "[CARRY-CLOSE-OK] {} mode={} reason={} qty={:.6}/{:.6} (rem={:.6}) | rt_basis_net={:+.2}bp | est_funding=${:+.3}",
@@ -8089,6 +8156,7 @@ mod tests {
             min_liq_dist_pct: None,
             min_venue_free_ratio: None,
             stale_live_streak: 0,
+            severe_flip_streak: 0,
             last_trade_ts_us: 0,
         };
 
@@ -8361,6 +8429,7 @@ mod tests {
             min_liq_dist_pct: None,
             min_venue_free_ratio: None,
             stale_live_streak: 0,
+            severe_flip_streak: 0,
             last_trade_ts_us: 0,
         };
 
@@ -9057,6 +9126,7 @@ mod tests {
             min_liq_dist_pct: None,
             min_venue_free_ratio: None,
             stale_live_streak: 6,
+            severe_flip_streak: 0,
             last_trade_ts_us: 0,
         };
         // Arcus returns liq_px = None, free_usd = $510 on $300 leg => synthetic 170% liq dist (healthy HOLD!)
@@ -9118,6 +9188,7 @@ mod tests {
             min_liq_dist_pct: None,
             min_venue_free_ratio: None,
             stale_live_streak: 6,
+            severe_flip_streak: 0,
             last_trade_ts_us: 0,
         };
         // apr_decay while non-inverted & < 72h -> net_floor = -2.0 + 7.6 - 7.0 = -1.4bp
@@ -9438,15 +9509,19 @@ mod tests {
             min_liq_dist_pct: None,
             min_venue_free_ratio: None,
             stale_live_streak: 11,
+            severe_flip_streak: 0,
             last_trade_ts_us: opened,
         };
+        // A long run of ordinary low APR does not establish severe inversion.
+        wlfi.stale_live_streak = 73;
+        wlfi.severe_flip_streak = 11;
         // Streak 11 (< 12) -> holds (waits for 60m confirmation)
         assert_eq!(
             evaluate_carry_exit(&cfg, &wlfi, base_hour_us, -80.5, 24.0, -2.0, None, false),
             ExitDecision::Hold
         );
         // Streak 12 -> triggers patient Maker `funding_flip_severe` (NOT a liquidation emergency!)
-        wlfi.stale_live_streak = 12;
+        wlfi.severe_flip_streak = 12;
         assert_eq!(
             evaluate_carry_exit(&cfg, &wlfi, base_hour_us, -80.5, 24.0, -2.0, None, false),
             ExitDecision::Exit("funding_flip_severe")
@@ -9523,6 +9598,7 @@ mod tests {
             min_liq_dist_pct: None,
             min_venue_free_ratio: None,
             stale_live_streak: 8,
+            severe_flip_streak: 0,
             last_trade_ts_us: 0,
         };
         // Patient stepped soft-close floors by bleeding severity (strictly protects earned funding!):
@@ -9868,6 +9944,7 @@ mod tests {
             min_liq_dist_pct: None,
             min_venue_free_ratio: None,
             stale_live_streak: 0,
+            severe_flip_streak: 0,
             last_trade_ts_us: opened,
         };
 
@@ -9999,6 +10076,7 @@ mod tests {
             min_liq_dist_pct: Some(28.0),
             min_venue_free_ratio: Some(0.53),
             stale_live_streak: 0,
+            severe_flip_streak: 0,
             last_trade_ts_us: now - 4 * 3600 * 1_000_000,
         };
         let ant = CarryPosition {
@@ -10022,6 +10100,7 @@ mod tests {
             min_liq_dist_pct: Some(28.0),
             min_venue_free_ratio: Some(0.57),
             stale_live_streak: 0,
+            severe_flip_streak: 0,
             last_trade_ts_us: now - 11 * 1_000_000,
         };
         let mut cfg = test_cfg();
@@ -10086,6 +10165,7 @@ mod tests {
             min_liq_dist_pct: Some(24.2),
             min_venue_free_ratio: Some(0.174),
             stale_live_streak: 0,
+            severe_flip_streak: 0,
             last_trade_ts_us: now - 3600 * 1_000_000,
         };
         let cashcat = CarryPosition {
@@ -10109,6 +10189,7 @@ mod tests {
             min_liq_dist_pct: Some(38.9),
             min_venue_free_ratio: Some(0.174),
             stale_live_streak: 0,
+            severe_flip_streak: 0,
             last_trade_ts_us: now - 14 * 1_000_000,
         };
         let snap_aave = SingleLegSafetySnapshot {
@@ -10178,6 +10259,7 @@ mod tests {
             min_liq_dist_pct: Some(194.0),
             min_venue_free_ratio: Some(0.41),
             stale_live_streak: 5,
+            severe_flip_streak: 0,
             last_trade_ts_us: opened,
         };
         // Streak 5 (< 6 = 30m) -> HOLD (anti-whipsaw)
