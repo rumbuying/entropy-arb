@@ -1,4 +1,4 @@
-use arb_core::{BboSnapshot, InstrumentSpec, Side};
+use arb_core::{BboSnapshot, InstrumentSpec, Side, VenueId};
 use crate::config::ShadowConfig;
 use crate::quoter::{needs_requote, QuoteDecision};
 use std::collections::VecDeque;
@@ -47,9 +47,33 @@ pub struct ShadowOrders {
     pub ask: Option<ShadowOrder>,
     pub last_action_ms: i64,
     pub stats: SimExecStats,
+    flow: VecDeque<(i64, Side, f64)>,
+    pub thin_market: bool,
 }
 
 impl ShadowOrders {
+    pub fn reset_flow(&mut self) {
+        self.flow.clear();
+    }
+
+    fn prune_flow(&mut self, now: i64, window_ms: i64) {
+        while self.flow.front().is_some_and(|(t, _, _)| *t <= now - window_ms) {
+            self.flow.pop_front();
+        }
+    }
+
+    fn enough_flow(&mut self, now: i64, window_ms: i64, clip: f64) -> bool {
+        self.prune_flow(now, window_ms);
+        let mut buy = 0.0;
+        let mut sell = 0.0;
+        for &(ts, side, amount) in self.flow.iter().rev() {
+            if ts > now || ts <= now - window_ms { continue; }
+            match side { Side::Buy => buy += amount, Side::Sell => sell += amount }
+            if buy >= clip && sell >= clip { return true; }
+        }
+        false
+    }
+
     /// Estimate conservative queue ahead when placing a passive order at `px` against current `bbo`.
     pub fn estimate_queue_ahead(
         side: Side,
@@ -162,6 +186,8 @@ impl ShadowOrders {
     ) -> (bool, bool) {
         let mut action = false;
         let mut toxic = false;
+        self.thin_market = spec.venue == VenueId::HlMain
+            && cfg.alt_flow.is_some_and(|(ms, clip)| !self.enough_flow(now, ms, clip));
         for (side, target, urgent, reducing) in [
             (Side::Buy, dec.bid, dec.urgent_cancel_bid, position < 0.0),
             (Side::Sell, dec.ask, dec.urgent_cancel_ask, position > 0.0),
@@ -170,13 +196,17 @@ impl ShadowOrders {
             if slot.as_ref().is_some_and(|o| o.cancel_effective_at_ms.is_some()) {
                 continue;
             }
+            // Withdraw only opening orders. Neither hard stops nor passive exits
+            // require a two-sided market, even during a prolonged trading lull.
+            let target = target.filter(|t| !self.thin_market || t.reduce_only);
             let Some(t) = target else {
                 let Some(order) = slot.as_ref() else { continue };
                 // A partial fill can leave less than the minimum for a NEW order.
                 // Retain an existing reducing remainder only, never invent a fill or upsize it.
                 let keep = reducing && order.reduce_only && order.qty <= position.abs() + 1e-10
                     && spec.floor_qty(position.abs()) * order.price < spec.min_notional;
-                if !urgent && (keep || now - self.last_action_ms < min_ms) {
+                let withdraw_open = self.thin_market && !order.reduce_only;
+                if !urgent && !withdraw_open && (keep || now - self.last_action_ms < min_ms) {
                     continue;
                 }
                 if self.request_cancel(side, now, cfg.cancel_latency_ms) {
@@ -228,8 +258,17 @@ impl ShadowOrders {
         spec: &InstrumentSpec, position: f64, cfg: &ShadowConfig,
     ) -> Option<SimFill> {
         self.cap_reductions(position, spec);
-        self.on_live_trade(aggressor, px, qty, trade_ts, now, cfg.order_latency_ms,
-            spec.maker_fee_bps, cfg.trade_through_cap_mult, Some(spec))
+        let fill = self.on_live_trade(aggressor, px, qty, trade_ts, now, cfg.order_latency_ms,
+            spec.maker_fee_bps, cfg.trade_through_cap_mult, Some(spec));
+        // Record after matching so a public print can never fill a quote it just enabled.
+        if let Some((window, _)) = cfg.alt_flow.filter(|_| spec.venue == VenueId::HlMain) {
+            let usd = px * qty;
+            if px > 0.0 && qty > 0.0 && usd.is_finite() {
+                self.prune_flow(now, window);
+                self.flow.push_back((now, aggressor, usd));
+            }
+        }
+        fill
     }
 
     #[allow(clippy::too_many_arguments)]

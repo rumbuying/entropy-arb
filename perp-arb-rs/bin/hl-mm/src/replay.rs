@@ -650,3 +650,41 @@ mod tests {
         assert!(so.ask.is_none());
     }
 }
+
+#[cfg(test)]
+mod flow_tests {
+    use super::*;
+    use crate::quoter::{PositionView, QuoteSideTarget};
+
+    #[test]
+    fn thin_alt_market_pauses_entries_but_never_blocks_reductions() {
+        let cfg: MmConfig = toml::from_str(include_str!("../../../config/mm.toml")).unwrap();
+        let tuned = cfg.for_shadow().unwrap();
+        assert_eq!(cfg.shadow.alt_flow, None);
+        assert_eq!(tuned.shadow.alt_flow, Some((60_000, 75.0)));
+        let spec = synthetic_spec(VenueId::HlMain, "MON", 1.0, Some(0));
+        let bbo = BboSnapshot { bid_px: 0.999, bid_sz: 20.0, ask_px: 1.001, ask_sz: 15.0,
+            microprice: 1.0, mid: 1.0, spread_bps: 20.0, ofi: 0.0, last_update_us: 1000000 };
+        let mut dec = compute_quote(1000, &bbo, None, &spec, &SymbolSignalState::default(),
+            PositionView::default(), 0.0, false, false, &tuned.track_alt, &tuned.risk);
+        let mut so = ShadowOrders::default();
+        assert!(dec.bid.is_some() && dec.ask.is_some());
+        let sh = &tuned.shadow;
+        so.match_print(Side::Buy, 1.0, 200.0, 1000, 1000, &spec, 0.0, sh);
+        so.sync_quotes(&dec, &bbo, &spec, 0.0, 1000, 350, 0.6, sh);
+        assert!(so.thin_market && so.bid.is_none() && so.ask.is_none());
+        // The trade completing the two-sided threshold cannot fill a newly enabled bid.
+        assert!(so.match_print(Side::Sell, 0.9, 100.0, 1100, 1100, &spec, 0.0, sh).is_none());
+        so.sync_quotes(&dec, &bbo, &spec, 0.0, 1100, 350, 0.6, sh);
+        assert!(!so.thin_market && so.bid.is_some() && so.ask.is_some());
+        dec.ask = Some(QuoteSideTarget { price: 1.001, qty: 30.0, reduce_only: true });
+        so.sync_quotes(&dec, &bbo, &spec, 30.0, 61_000, 350, 0.6, sh);
+        assert!(so.thin_market);
+        assert!(so.bid.as_ref().unwrap().cancel_effective_at_ms.is_some());
+        assert!(so.ask.as_ref().unwrap().reduce_only);
+        assert!(so.match_print(Side::Buy, 1.01, 50.0, 61_100, 61_100, &spec, 30.0, sh).is_some());
+        so.reset_flow();
+        so.sync_quotes(&dec, &bbo, &spec, 30.0, 61_101, 350, 0.6, sh);
+        assert!(so.thin_market);
+    }
+}

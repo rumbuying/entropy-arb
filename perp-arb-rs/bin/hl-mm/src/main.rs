@@ -1045,6 +1045,9 @@ async fn main() -> Result<()> {
                 &dec, &maker_bbo, &spec, pos.qty, now, eff_min_requote_ms, eff_deadband_bps, &cfg.shadow,
             );
             if let Some(l) = ledgers.get_mut(key) {
+                if so.thin_market && pos.qty.abs() <= 1e-12 {
+                    l.status_note = "thin_market".into();
+                }
                 if pos.qty.abs() > 1e-12 && pos.qty.abs() * maker_bbo.mid < spec.min_notional {
                     let exit = if pos.qty > 0.0 { &so.ask } else { &so.bid };
                     l.status_note = if exit.as_ref().is_some_and(|o| o.reduce_only && o.cancel_effective_at_ms.is_none()) {
@@ -1717,6 +1720,7 @@ async fn main() -> Result<()> {
                                     for s in syms {
                                         let k = sym_key(mv, s);
                                         if let Some(so) = shadow_orders.get_mut(&k) {
+                                            so.reset_flow();
                                             so.request_cancel(Side::Buy, now, cfg.shadow.cancel_latency_ms);
                                             so.request_cancel(Side::Sell, now, cfg.shadow.cancel_latency_ms);
                                         }

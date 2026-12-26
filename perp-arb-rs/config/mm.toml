@@ -169,4 +169,6 @@ io_step_inside_spread_bps = 1.80
 io_exit_start_sec = 3.0
 io_exit_full_sec = 20.0
 alt_size_fraction = 0.50
+# Require at least one clip of recent public prints on each side before new alt entries.
+alt_flow_window_sec = 60
 alt_max_dislocation_bps = 10.0

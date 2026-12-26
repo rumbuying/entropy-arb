@@ -69,6 +69,9 @@ pub struct QuotaConfig {
 pub struct ShadowConfig {
     #[serde(default)]
     pub profile: Option<ShadowProfile>,
+    // Enabled only in the experimental arm, after applying its size limits.
+    #[serde(skip)]
+    pub alt_flow: Option<(i64, f64)>,
     /// Lot precision for historical tapes that did not record instrument metadata.
     #[serde(default)]
     pub replay_size_decimals: HashMap<String, u32>,
@@ -105,6 +108,8 @@ pub struct ShadowProfile {
     pub io_exit_start_sec: f64,
     pub io_exit_full_sec: f64,
     pub alt_size_fraction: f64,
+    #[serde(default)]
+    pub alt_flow_window_sec: u32,
     pub alt_max_dislocation_bps: f64,
 }
 
@@ -236,6 +241,13 @@ impl MmConfig {
             cfg.track_io.exit_tighten_full_sec = p.io_exit_full_sec;
             cfg.track_alt.clip_notional_usd *= p.alt_size_fraction;
             cfg.track_alt.max_sym_notional_usd *= p.alt_size_fraction;
+            if p.alt_flow_window_sec > 0 {
+                anyhow::ensure!(p.alt_flow_window_sec <= 600, "shadow flow window exceeds 10 minutes");
+                cfg.shadow.alt_flow = Some((
+                    i64::from(p.alt_flow_window_sec) * 1000,
+                    cfg.track_alt.clip_notional_usd,
+                ));
+            }
             cfg.track_alt.max_dislocation_bps = if self.track_alt.max_dislocation_bps > 0.0 {
                 p.alt_max_dislocation_bps.min(self.track_alt.max_dislocation_bps)
             } else {

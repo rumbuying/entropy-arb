@@ -292,7 +292,7 @@ function renderSymbols(syms) {
     const tlbl = s.track === 'io-maker' ? 'io↔xyz' : (s.track === 'xyz-spike' ? 'xyz接针' : 'HL接针');
     const stCls = (s.status === 'quoting' || s.status === 'spike_net' || s.status === 'unloading_inv') ? 'on' : (s.status.includes('toxic') || s.status.includes('cd') ? 'warn' : '');
     const dust = s.status === 'dust_resting' || s.status === 'dust_wait';
-    const statusText = s.status === 'dust_resting' ? '小额余单挂单中' : (s.status === 'dust_wait' ? '小额仓位待减仓' : s.status);
+    const statusText = s.status === 'thin_market' ? '双向成交不足' : s.status === 'dust_resting' ? '小额余单挂单中' : (s.status === 'dust_wait' ? '小额仓位待减仓' : s.status);
     const digits = Math.abs(s.notional_usd) < 1 ? 4 : (Math.abs(s.notional_usd) < 10 ? 2 : 0);
     const posStr = Math.abs(s.qty) > 1e-12
       ? `<b class="${s.qty>0?'pos':'neg'}">${s.qty>0?'+':''}${fmtUsd(s.qty>0?s.notional_usd:-s.notional_usd,digits)}</b> <span class="muted">${s.hold_sec.toFixed(0)}s</span>`
