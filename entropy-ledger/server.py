@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from ledger_store import CST_TZ, LedgerStore
+from ledger_store import CST_TZ, LedgerStore, today_cst
 from tg_bot import TelegramQueryBot
 
 HERE = Path(__file__).resolve().parent
@@ -621,8 +621,61 @@ def maybe_alert_mev_low_gas() -> None:
             _LOW_GAS_LAST_SENT[ckey] = now_t
 
 
+# A completed sample is the unit of publication. Only cache the four default
+# dashboard reads. Historical queries, exports and manual actions stay live.
+_PAGE_SNAPSHOT: tuple[str, float, dict[str, bytes]] | None = None
+
+
+def _publish_page_snapshot() -> None:
+    global _PAGE_SNAPSHOT
+    assert STORE is not None
+    day = today_cst()
+    try:
+        sections = {
+            "/api/summary": STORE.get_summary(),
+            "/api/periods": STORE.query_periods("day"),
+            "/api/cashflows": {"cash_flows": STORE.list_cash_flows(limit=100)},
+            "/api/daily-report": STORE.get_daily_report(date_cst="today"),
+        }
+        payloads = {key: json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+                    for key, value in sections.items()}
+        _PAGE_SNAPSHOT = (day, time.monotonic(), payloads)
+    except Exception as exc:
+        # The page can always fall back to ordinary queries. A display failure
+        # must never turn a successful write or sample into an apparent failure.
+        _PAGE_SNAPSHOT = None
+        print(f"page snapshot unavailable ({type(exc).__name__})", flush=True)
+
+
+def _page_payload(path: str, qs: dict) -> bytes | None:
+    snapshot = _PAGE_SNAPSHOT
+    if snapshot is None or path not in snapshot[2]:
+        return None
+    day, ts, data = snapshot
+    if today_cst() != day or time.monotonic() - ts >= SAMPLE_INTERVAL_SEC + 20:
+        return None
+    if path == "/api/cashflows" and qs != {"limit": ["100"]}:
+        return None
+    if path == "/api/periods" and qs not in ({}, {"granularity": ["day"]}):
+        return None
+    if path == "/api/daily-report" and qs not in ({}, {"date": ["today"]}):
+        return None
+    return data[path]
+
+
+def _change_flow(change):
+    global _PAGE_SNAPSHOT
+    assert STORE is not None
+    with SAMPLER_LOCK:
+        result = change()
+        _PAGE_SNAPSHOT = None
+        STORE.rebuild_daily_ledger()
+        _publish_page_snapshot()
+        return result
+
+
 def run_sampler_once() -> None:
-    global LAST_SAMPLE_TS, LAST_SAMPLE_ERR
+    global LAST_SAMPLE_TS, LAST_SAMPLE_ERR, _PAGE_SNAPSHOT
     assert STORE is not None
     with SAMPLER_LOCK:
         try:
@@ -630,9 +683,11 @@ def run_sampler_once() -> None:
             STORE.rebuild_daily_ledger()
             LAST_SAMPLE_TS = time.time()
             LAST_SAMPLE_ERR = ""
+            _publish_page_snapshot()
             maybe_send_morning_digest()
             maybe_alert_mev_low_gas()
         except Exception as exc:
+            _PAGE_SNAPSHOT = None
             LAST_SAMPLE_ERR = str(exc)
             print(f"[entropy-ledger] sample/rebuild error: {exc}", file=sys.stderr, flush=True)
 
@@ -643,9 +698,9 @@ def refresh_if_stale(max_age_sec: float = 20.0) -> None:
 
 
 def sampler_loop() -> None:
-    while not STOP_EVENT.is_set():
+    # main() already took the initial sample before accepting connections.
+    while not STOP_EVENT.wait(timeout=SAMPLE_INTERVAL_SEC):
         run_sampler_once()
-        STOP_EVENT.wait(timeout=SAMPLE_INTERVAL_SEC)
 
 
 class LedgerHandler(BaseHTTPRequestHandler):
@@ -711,6 +766,11 @@ class LedgerHandler(BaseHTTPRequestHandler):
                     "db_path": str(DB_PATH),
                 },
             )
+            return
+
+        payload = _page_payload(path, qs)
+        if payload is not None:
+            self._send_bytes(200, payload, "application/json; charset=utf-8")
             return
 
         if path == "/api/summary":
@@ -802,15 +862,14 @@ class LedgerHandler(BaseHTTPRequestHandler):
         if path == "/api/cashflows":
             try:
                 body = self._read_json_body()
-                rec = STORE.add_cash_flow(
+                rec = _change_flow(lambda: STORE.add_cash_flow(
                     date_cst=str(body.get("date_cst") or ""),
                     flow_type=str(body.get("flow_type") or ""),
                     category=str(body.get("category") or "portfolio"),
                     venue=str(body.get("venue") or "other"),
                     amount_usd=float(body.get("amount_usd") or 0.0),
                     note=str(body.get("note") or ""),
-                )
-                STORE.rebuild_daily_ledger()
+                ))
                 self._send_json(200, {"ok": True, "cash_flow": rec})
             except Exception as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
@@ -837,8 +896,7 @@ class LedgerHandler(BaseHTTPRequestHandler):
         if path.startswith("/api/cashflows/"):
             try:
                 fid = int(path.rsplit("/", 1)[-1])
-                ok = STORE.delete_cash_flow(fid)
-                STORE.rebuild_daily_ledger()
+                ok = _change_flow(lambda: STORE.delete_cash_flow(fid))
                 self._send_json(200, {"ok": ok, "deleted_id": fid})
             except Exception as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
