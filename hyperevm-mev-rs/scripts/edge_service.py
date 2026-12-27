@@ -1,4 +1,4 @@
-"""Supervise the quote-only Base worker. No signer, secrets or transaction path."""
+"""Supervise read-only workers and an optional, separately funded pilot."""
 import asyncio
 import json
 import math
@@ -156,7 +156,7 @@ async def run_once(*args):
             await proc.wait()
 
 
-async def watch(db, health):
+async def watch(db, health, signals=None):
     while True:
         proc = await asyncio.create_subprocess_exec(*CMD, "--watch-secs", "0",
                                                     stdout=asyncio.subprocess.PIPE)
@@ -174,6 +174,11 @@ async def watch(db, health):
                     health["misses"] += 1
                 else:
                     observe(db, event, now)
+                    if (signals is not None and mode == "shadow" and event["trigger"]["block"] > cursor(db)[0]
+                            and select(event)["candidate_count"] and health.get("pilot") == "armed"
+                            and not signals.full() and now - health["ws_ts"] <= 45
+                            and now - cursor(db)[1] <= 120 and not health["lag"]):
+                        signals.put_nowait(event)
         except (asyncio.TimeoutError, ValueError) as err:
             print("WS observation interrupted", type(err).__name__)
         finally:
@@ -243,10 +248,43 @@ async def publish(db, health):
         await asyncio.sleep(5)
 
 
+async def trade(signals, health):
+    # One consumer, no catch-up or retries. A connection error after submission
+    # leaves a durable pending entry, preventing competing nonces on restart.
+    from edge_live import Pilot, Guard
+    pilot = Pilot(STATE)
+    while True:
+        try:
+            await asyncio.to_thread(pilot.refresh)
+            health.update(pilot.stats())
+            if pilot.status != "armed":
+                await asyncio.sleep(5 if pilot.status == "pending" else 60)
+                continue
+            try:
+                signal = await asyncio.wait_for(signals.get(), 35)
+            except asyncio.TimeoutError:
+                continue
+            await asyncio.to_thread(pilot.execute, signal)
+            pilot.last_skip = ""
+        except Exception as exc:
+            pilot.last_skip = str(exc) if isinstance(exc, Guard) else type(exc).__name__
+            print("Base pilot guard", pilot.last_skip)
+            if pilot.status == "checking":
+                await asyncio.sleep(5)
+        finally:
+            health.update(pilot.stats())
+
+
 async def main():
     db = database(STATE / "edge.sqlite3")
     health = dict(ws_ts=0, lag=0, misses=0, reconnects=0, audit_errors=0)
-    await asyncio.gather(watch(db, health), audit(db, health), replay(db), publish(db, health))
+    enabled = os.getenv("BASE_EDGE_PILOT") == "base-8453-five"
+    health["pilot"] = "checking" if enabled else "off"
+    signals = asyncio.Queue(maxsize=1) if enabled else None
+    tasks = [watch(db, health, signals), audit(db, health), replay(db), publish(db, health)]
+    if enabled:
+        tasks.append(trade(signals, health))
+    await asyncio.gather(*tasks)
 
 
 if __name__ == "__main__":

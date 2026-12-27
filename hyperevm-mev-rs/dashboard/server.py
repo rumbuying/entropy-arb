@@ -1380,12 +1380,19 @@ def edge_summary(path=Path("/var/lib/entropy-base-edge/status.json")):
             data = json.loads(f.read(4096))
         fields = ("ts height audit_ts live backfill pending liquidations swaps candidates "
                   "b1 b5 replay_candidates advanced partial latest failed liquidation_candidates "
+                  "attempts successes profit_raw spent_wei gas_wei "
                   "last_candidate last_usdc last_net_cents last_buy_aero "
                   "head_checked head_pass p50 p95 arrival_p50 misses reconnects audit_errors").split()
         stats = {k: data[k] for k in fields if type(data.get(k)) is int}
         if not -5 <= time.time() - stats["ts"] <= 30 or "height" not in stats:
             return None
         stats["warnings"] = [s for s in data["warnings"] if isinstance(s, str)][:3]
+        if data.get("pilot") in ("checking", "armed", "pending", "stopped", "completed", "off"):
+            stats["pilot"] = data["pilot"]
+        if re.fullmatch(r"0x[a-fA-F0-9]{64}", data.get("last_tx", "")):
+            stats["last_tx"] = data["last_tx"]
+        if re.fullmatch(r"[a-zA-Z0-9_]{1,40}", data.get("last_skip", "")):
+            stats["last_skip"] = data["last_skip"]
         return stats
     except (OSError, ValueError, KeyError, AttributeError, TypeError):
         return None

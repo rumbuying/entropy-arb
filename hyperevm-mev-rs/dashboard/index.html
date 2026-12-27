@@ -400,8 +400,11 @@
 
   <section class="card" id="baseEdge" hidden>
     <div class="card-title">
-      <span>Base 清算后套利 · cbBTC / USDC · 只读监控</span>
+      <span>Base 清算后套利 · cbBTC / USDC · <span id="edgeMode">状态待核对</span></span>
       <span id="edgeStatus" class="pill">连接中</span>
+    </div>
+    <div class="subline" id="edgePilot" style="display:none">
+      <span id="edgeTrades"></span><b id="edgePnL"></b><a target="_blank" rel="noopener noreferrer" id="edgeReceipt">最近交易 ↗</a>
     </div>
     <div class="subline"><span>近 24 小时 · 已核对区块</span><b id="edgeVolume"></b></div>
     <div class="subline"><span>实时模拟净额 ≥ $2 · 同金额同方向</span><b id="edgeCandidates"></b></div>
@@ -876,6 +879,16 @@ function renderEdge(chain, edge) {
   const el = id => document.getElementById(id);
   el('baseEdge').hidden = chain !== 'base';
   if (chain !== 'base') return;
+  const modes = {armed:'小额实盘已开启', checking:'实盘检查中', pending:'等待交易确认', stopped:'实盘已停机', completed:'已达试运行上限', off:'只读监控'};
+  el('edgeMode').textContent = modes[edge?.pilot] || '实盘状态未知';
+  el('edgeMode').className = edge?.pilot === 'armed' ? 'pos' : 'warn-c';
+  el('edgePilot').style.display = edge?.pilot && edge.pilot !== 'off' ? 'flex' : 'none';
+  if (edge?.pilot) {
+    el('edgeTrades').textContent = `实盘累计尝试 ${edge.attempts ?? 0}/5 · 成功 ${edge.successes ?? 0}` + (edge.last_skip ? ' · 最近拦截 ' + edge.last_skip : '');
+    el('edgePnL').textContent = `已收 ${((edge.profit_raw || 0)/1e6).toFixed(4)} USDC · 交易费 ${((edge.spent_wei || 0)/1e18).toFixed(8)} ETH · Gas 余额 ${((edge.gas_wei || 0)/1e18).toFixed(7)} ETH`;
+    el('edgeReceipt').hidden = !edge.last_tx;
+    if (edge.last_tx) el('edgeReceipt').href = 'https://basescan.org/tx/' + edge.last_tx;
+  }
   const warnings = edge ? edge.warnings : ['监控状态过期或不可用'];
   el('edgeStatus').className = warnings.length ? 'pill warn' : 'pill on';
   el('edgeStatus').textContent = warnings.length ? warnings.join(' · ') : '订阅正常 · 已核对至 #' + edge.height;
