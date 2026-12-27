@@ -1,0 +1,34 @@
+[Unit]
+Description=Base cbBTC liquidation residual monitor (read-only)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=entropy-base-edge
+StateDirectoryMode=0700
+WorkingDirectory=/opt/entropy-base-edge/current
+Environment=BASE_EDGE_WS=wss://base-rpc.publicnode.com
+ExecStart=/usr/bin/python3 -Bu scripts/edge_service.py
+Restart=always
+RestartSec=8
+TimeoutStopSec=10
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryMax=128M
+CPUQuota=15%
+TasksMax=20
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

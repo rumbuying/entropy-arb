@@ -44,6 +44,14 @@ struct Args {
     /// Use a historical window ending at this block instead of the latest safe height.
     #[arg(long, requires = "recent_blocks")]
     through_block: Option<u64>,
+    /// Only list trigger blocks, without quoting. Includes the covered range for resumable audits.
+    #[arg(long, requires = "recent_blocks")]
+    discover: bool,
+    #[arg(long, requires = "discover", conflicts_with = "through_block")]
+    since_block: Option<u64>,
+    /// Limit the log subscription and history to cbBTC/USDC.
+    #[arg(long)]
+    btc_only: bool,
     /// Listen to filtered WS logs on both markets (BASE_EDGE_WS). Zero runs until interrupted.
     #[arg(long)]
     watch_secs: Option<u64>,
@@ -172,10 +180,23 @@ impl Study {
                 .await?;
             samples.push(snapshot);
         }
-        let latency = samples[0]["quote_ms"].as_u64().unwrap_or_default();
+        let latency = if live {
+            start.elapsed().as_millis() as u64
+        } else {
+            samples[0]["quote_ms"].as_u64().unwrap_or_default()
+        };
         let mut head = None;
         if live {
-            let now = self.rpc.head().await?;
+            let mut now = self.rpc.head().await?;
+            // WS logs can race the HTTP provider's cached head. Never treat an older
+            // HTTP height as evidence that a route survived.
+            for delay in [40, 80] {
+                if now >= event.block {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                now = self.rpc.head().await?;
+            }
             ensure!(now >= event.block, "HTTP provider behind event");
             head = Some(now);
             if now > event.block {
@@ -188,8 +209,8 @@ impl Study {
     }
     async fn rpc_retry(&self, b: u64, m: Market, live: bool, hash: Option<&str>) -> Result<Value> {
         let mut result = self.quote(b, m, hash).await;
-        if result.is_err() && !live {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+        if result.is_err() {
+            tokio::time::sleep(Duration::from_millis(if live { 60 } else { 500 })).await;
             result = self.quote(b, m, hash).await;
         }
         result.with_context(|| format!("quote failed at {b} {m:?}"))
@@ -245,7 +266,15 @@ async fn main() -> Result<()> {
         return trigger::watch(&study, secs).await;
     }
     let events = if let Some(depth) = study.args.recent_blocks {
-        trigger::recent(&study, depth).await?
+        let (start, end, safe, events) = trigger::recent(&study, depth).await?;
+        if study.args.discover {
+            println!(
+                "{}",
+                json!({"mode":"scan","from":start,"to":end,"safe":safe,"events":events})
+            );
+            return Ok(());
+        }
+        events
     } else if study.args.blocks.is_empty() {
         let head = study.rpc.head().await?;
         println!(
@@ -340,7 +369,7 @@ mod archive_tests {
         )?;
         rpc.verify().await?;
         let mut study = Study { args, cfg, rpc };
-        let mut events = trigger::recent(&study, 1).await?;
+        let mut events = trigger::recent(&study, 1).await?.3;
         assert_eq!(events.len(), 1);
         let record = study.event(events.pop().unwrap(), false).await?;
         let samples = record["samples"].as_array().unwrap();
@@ -355,7 +384,7 @@ mod archive_tests {
             assert_eq!(row["output_raw"], expected);
         }
         study.args.through_block = Some(75443582);
-        let mut events = trigger::recent(&study, 1).await?;
+        let mut events = trigger::recent(&study, 1).await?.3;
         assert_eq!(events.len(), 1);
         let e = events.pop().unwrap();
         assert_eq!(e.kind, "psm");

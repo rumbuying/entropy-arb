@@ -6,7 +6,7 @@ use mev_core::{
 };
 use reader::quantity;
 use serde::Serialize;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 const MORPHO: &str = "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb";
@@ -36,7 +36,11 @@ pub struct Event {
     pub kind: &'static str,
 }
 
-fn filter() -> Value {
+fn filter(btc: bool) -> Value {
+    if btc {
+        return json!({"address":[BTC_UNI,BTC_AERO,MORPHO,AAVE],
+        "topics":[[swap_topic(),TOPIC_AAVE_V3_LIQUIDATION_CALL,TOPIC_MORPHO_LIQUIDATE]]});
+    }
     json!({"address":[BTC_UNI,BTC_AERO,USD_UNI,USD_AERO,MORPHO,AAVE,PSM],
     "topics":[[swap_topic(),psm_topic(),TOPIC_AAVE_V3_LIQUIDATION_CALL,TOPIC_MORPHO_LIQUIDATE]]})
 }
@@ -116,7 +120,19 @@ fn classify(log: &Value, min: u64) -> Result<Option<Event>> {
         kind,
     }))
 }
-pub async fn recent(study: &Study, depth: u64) -> Result<Vec<Event>> {
+fn merge_event(events: &mut HashMap<(Market, u64), Event>, e: Event) -> Result<()> {
+    let key = (e.market, e.block);
+    if let Some(old) = events.get(&key) {
+        ensure!(old.hash == e.hash, "mixed forks in log window");
+        if old.kind != "swap" {
+            return Ok(());
+        }
+    }
+    events.insert(key, e);
+    Ok(())
+}
+
+pub async fn recent(study: &Study, depth: u64) -> Result<(u64, u64, u64, Vec<Event>)> {
     let head = study
         .rpc
         .head()
@@ -126,6 +142,7 @@ pub async fn recent(study: &Study, depth: u64) -> Result<Vec<Event>> {
     let end = head
         .checked_sub(*study.args.offsets.iter().max().unwrap_or(&0))
         .context("bad head")?;
+    let safe = end;
     let end = if let Some(last) = study.args.through_block {
         ensure!(
             last <= end,
@@ -135,20 +152,24 @@ pub async fn recent(study: &Study, depth: u64) -> Result<Vec<Event>> {
     } else {
         end
     };
-    let start = end.checked_sub(depth - 1).context("invalid depth")?;
-    let mut f = filter();
+    let (start, end) = if let Some(first) = study.args.since_block {
+        ensure!(first <= end, "RPC behind requested cursor");
+        (first, first.saturating_add(depth - 1).min(end))
+    } else {
+        (end.checked_sub(depth - 1).context("invalid depth")?, end)
+    };
+    let mut f = filter(study.args.btc_only);
     f["fromBlock"] = json!(format!("{start:#x}"));
     f["toBlock"] = json!(format!("{end:#x}"));
-    let mut events = vec![];
-    let mut seen = HashSet::new();
+    let mut events = HashMap::new();
     for log in study.rpc.logs(f).await? {
         if let Some(e) = classify(&log, study.args.swap_min_usdc)? {
             ensure!(
                 (start..=end).contains(&e.block),
                 "RPC returned event outside requested window"
             );
-            if seen.insert((e.market, e.block)) {
-                events.push(e);
+            if !study.args.btc_only || e.market == Market::Btc {
+                merge_event(&mut events, e)?;
             }
         }
     }
@@ -157,10 +178,12 @@ pub async fn recent(study: &Study, depth: u64) -> Result<Vec<Event>> {
         events.len()
     );
     ensure!(
-        events.len() <= 200,
+        study.args.discover || events.len() <= 200,
         "too many events, reduce window or raise swap threshold"
     );
-    Ok(events)
+    let mut events: Vec<_> = events.into_values().collect();
+    events.sort_by_key(|e| e.block);
+    Ok((start, end, safe, events))
 }
 
 // Bounded single worker. Don't let a burst accumulate a stale queue, or silently
@@ -171,8 +194,7 @@ pub async fn watch(study: &Study, secs: u64) -> Result<()> {
     let (mut ws, _) = tokio::time::timeout(Duration::from_secs(12), connect_async(url))
         .await?
         .map_err(|_| anyhow::anyhow!("websocket connection failed"))?;
-    let request =
-        json!({"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["logs",filter()]});
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["logs",filter(study.args.btc_only)]});
     ws.send(Message::Text(request.to_string())).await?;
     let mut seen = VecDeque::new();
     let mut subscription = None;
@@ -200,6 +222,7 @@ pub async fn watch(study: &Study, secs: u64) -> Result<()> {
             _=ping.tick()=>{
                 ensure!(rx.elapsed()<Duration::from_secs(55),"WS stalled, observation gap");
                 ws.send(Message::Ping(vec![])).await?;
+                if subscription.is_some(){println!("{}",json!({"mode":"heartbeat","rx_ms":rx.elapsed().as_millis()}));}
             }
             res=async {pending.as_mut().unwrap().await},if pending.is_some()=>{
                 pending=None;
@@ -225,6 +248,7 @@ pub async fn watch(study: &Study, secs: u64) -> Result<()> {
                 let msg:Value=serde_json::from_str(frame.to_text()?)?;
                 if msg["id"]==1{
                     subscription=Some(msg["result"].as_str().context("WS subscription rejected")?.to_owned());
+                    println!("{}",json!({"mode":"ready"}));
                     eprintln!("Base quote-only subscription ready");
                     continue
                 }
@@ -238,6 +262,7 @@ pub async fn watch(study: &Study, secs: u64) -> Result<()> {
                     continue
                 }
                 if let Some(e)=classify(log,study.args.swap_min_usdc)?{
+                    if study.args.btc_only && e.market!=Market::Btc {continue}
                     let key=(e.market,e.block);
                     if seen.contains(&key){continue}
                     seen.push_back(key);
@@ -270,6 +295,30 @@ mod tests {
     use super::*;
     fn event(address: &str, t: Value) -> Value {
         json!({"address":address,"topics":t,"blockNumber":"0x2a","blockHash":format!("0x{}", "ab".repeat(32))})
+    }
+    #[test]
+    fn liquidations_win_both_log_orders_and_reorgs_fail_closed() {
+        let mut events = HashMap::new();
+        let mut e = Event {
+            block: 1,
+            hash: Some("a".into()),
+            kind: "swap",
+            market: Market::Btc,
+        };
+        merge_event(&mut events, e.clone()).unwrap();
+        merge_event(
+            &mut events,
+            Event {
+                kind: "aave",
+                ..e.clone()
+            },
+        )
+        .unwrap();
+        merge_event(&mut events, e.clone()).unwrap();
+        assert_eq!(events[&(Market::Btc, 1)].kind, "aave");
+        e.hash = Some("b".into());
+        assert!(merge_event(&mut events, e).is_err());
+        assert_eq!(filter(true)["address"].as_array().unwrap().len(), 4);
     }
     #[test]
     fn watches_only_target_liquidations() {

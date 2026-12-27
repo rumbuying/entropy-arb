@@ -1373,6 +1373,24 @@ def build_overview(force: bool = False) -> dict:
     return items
 
 
+def edge_summary(path=Path("/var/lib/entropy-base-edge/status.json")):
+    """An absent, stale or corrupt sidecar must never affect liquidation state."""
+    try:
+        with path.open() as f:
+            data = json.loads(f.read(4096))
+        fields = ("ts height audit_ts live backfill pending liquidations swaps candidates "
+                  "b1 b5 replay_candidates advanced partial latest failed liquidation_candidates "
+                  "last_candidate last_usdc last_net_cents last_buy_aero "
+                  "head_checked head_pass p50 p95 arrival_p50 misses reconnects audit_errors").split()
+        stats = {k: data[k] for k in fields if type(data.get(k)) is int}
+        if not -5 <= time.time() - stats["ts"] <= 30 or "height" not in stats:
+            return None
+        stats["warnings"] = [s for s in data["warnings"] if isinstance(s, str)][:3]
+        return stats
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return None
+
+
 class MevDashboardHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:
         return
@@ -1407,6 +1425,8 @@ class MevDashboardHandler(BaseHTTPRequestHandler):
             force = qs.get("force", ["0"])[0] in ("1", "true")
             st = dict(build_chain_state(chain, force=force))
             st["chains_overview"] = build_overview(force=False)
+            if chain == "base":
+                st["base_edge"] = edge_summary()
             payload = json.dumps(st, ensure_ascii=False).encode("utf-8")
             self._send(200, payload, "application/json; charset=utf-8")
             return
