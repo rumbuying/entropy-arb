@@ -1,0 +1,26 @@
+{
+    "block": 75745424,
+    "block_hash": "0x8a0e16e8f6c89668a20ee990077f5a37b4871018e8addc583f27a31da61bc090",
+    "mode": "vault_preview_only",
+    "rows": [
+        {
+            "input_usdc": 100,
+            "preview_redeem_raw": "99999999",
+            "shares_raw": "94781169295143553116",
+            "within_current_owner_limit": null
+        },
+        {
+            "input_usdc": 500,
+            "preview_redeem_raw": "499999999",
+            "shares_raw": "473905846475717765584",
+            "within_current_owner_limit": null
+        },
+        {
+            "input_usdc": 2500,
+            "preview_redeem_raw": "2499999999",
+            "shares_raw": "2369529232378588827922",
+            "within_current_owner_limit": null
+        }
+    ],
+    "vault": "0x050cE30b927Da55177A4914EC73480238BAD56f0"
+}

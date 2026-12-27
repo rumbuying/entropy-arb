@@ -1,0 +1,70 @@
+{
+    "boros": [
+        {
+            "ask_apr": 0.09417182189790144,
+            "bid_apr": 0.0898039853021413,
+            "id": 264,
+            "name": "Hyperliquid HYPE 29 Jan 2027",
+            "synced_at": 1798339916,
+            "volume24h": 0
+        }
+    ],
+    "carry": [
+        {
+            "break_even_funding_bp": 24.60067991777028,
+            "coin": "HYPE",
+            "entry_basis_bp": -1.5953820940117769,
+            "funding_7d_bp": 19.370865999999953,
+            "if_repeated_7d_flat_basis_usdc": -0.2614261730593057,
+            "perp_ms": 1798339915282,
+            "qty": 7.25,
+            "roundtrip_book_cost_usdc": 0.08005000000002838,
+            "short_notional_usdc": 499.8005,
+            "spot": "@107",
+            "spot_ms": 1798339915282,
+            "spot_usdc": 499.88025,
+            "taker_fees_usdc": 1.149680485
+        },
+        {
+            "break_even_funding_bp": 84.90755852859719,
+            "coin": "PURR",
+            "entry_basis_bp": 37.6854116539227,
+            "funding_7d_bp": 77.59050100000029,
+            "if_repeated_7d_flat_basis_usdc": -0.36538034085464766,
+            "perp_ms": 1798339915821,
+            "qty": 6696.0,
+            "roundtrip_book_cost_usdc": 3.0884490000000824,
+            "short_notional_usdc": 501.871064,
+            "spot": "PURR/USDC",
+            "spot_ms": 1798339915821,
+            "spot_usdc": 499.986843,
+            "taker_fees_usdc": 1.1514455963
+        }
+    ],
+    "complete": true,
+    "mode": "public_snapshot",
+    "perp_fee_bp": 4.5,
+    "spot_fee_bp": 7.0,
+    "staking": {
+        "block": 54984009,
+        "mint_hype_per_khype": 1.0304630063542435,
+        "pools": [
+            {
+                "gross_premium_bp": -4.408560653087479,
+                "hype_per_khype": 1.0300087204878159,
+                "pool": "PRJX-WHYPE-kHYPE-1bp"
+            },
+            {
+                "gross_premium_bp": -4.433354712251036,
+                "hype_per_khype": 1.0300061655517414,
+                "pool": "HS-WHYPE-kHYPE-1bp"
+            },
+            {
+                "gross_premium_bp": -1.96666680815194,
+                "hype_per_khype": 1.030260348615081,
+                "pool": "PRJX-WHYPE-kHYPE-30bp"
+            }
+        ]
+    },
+    "ts_ms": 1798339917579
+}
