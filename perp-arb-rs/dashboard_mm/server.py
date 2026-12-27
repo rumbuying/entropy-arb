@@ -10,7 +10,7 @@ import json
 import os
 import subprocess
 import time
-from collections import deque
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -60,25 +60,35 @@ def _read_service_status() -> dict:
 
 
 def _read_jsonl_tail(path: Path, limit: int = 80) -> list[dict]:
-    if not path.exists():
+    if limit <= 0:
         return []
-    out: deque[dict] = deque(maxlen=limit)
+    out = []
+    # Read backward in chunks so the cost of polling is independent of log age.
     try:
-        with path.open("r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                s = line.strip()
-                if not s:
-                    continue
-                try:
-                    out.append(json.loads(s))
-                except Exception:
-                    continue
-    except Exception:
+        with path.open("rb") as f:
+            pos = f.seek(0, os.SEEK_END)
+            partial = b""
+            while pos:
+                size = min(pos, 65536)
+                pos -= size
+                f.seek(pos)
+                lines = (f.read(size) + partial).split(b"\n")
+                partial = lines.pop(0) if pos else b""
+                for line in reversed(lines):
+                    if not line.strip():
+                        continue
+                    try:
+                        out.append(json.loads(line.decode("utf-8", errors="ignore")))
+                    except ValueError:
+                        continue
+                    if len(out) == limit:
+                        return out[::-1]
+    except OSError:
         return []
-    return list(out)
+    return out[::-1]
 
 
-def _build_api_state() -> dict:
+def _build_api_state(*, portal=False) -> dict:
     service = _read_service_status()
     state = {}
     if STATE_PATH.exists():
@@ -86,6 +96,8 @@ def _build_api_state() -> dict:
             state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
         except Exception:
             state = {}
+    if portal:
+        return {"service": service, "state": {"mode": state.get("mode")}}
     fills = _read_jsonl_tail(FILLS_PATH, limit=80)
     fills.reverse()
     equity_curve = _read_jsonl_tail(EQUITY_PATH, limit=360)
@@ -122,7 +134,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(404, b"index.html missing", "text/plain; charset=utf-8")
             return
         if path == "/api/state":
-            payload = json.dumps(_build_api_state(), ensure_ascii=False).encode("utf-8")
+            portal = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("view") == ["portal"]
+            payload = json.dumps(_build_api_state(portal=portal), ensure_ascii=False).encode("utf-8")
             self._send(200, payload, "application/json; charset=utf-8")
             return
         if path == "/health":

@@ -161,7 +161,9 @@ _EQUITY_CACHE: dict = {"sig": None, "data": None}
 _TRADES_CACHE: dict = {"sig": None, "data": None}
 _LOG_TAIL_CACHE: dict = {"sig": None, "data": ([], {})}
 _CARRY_CACHE: dict = {"sig": None, "data": None}
-_STATE_PAYLOAD_CACHE: dict = {"ts": 0.0, "payload": b""}
+_STATE_PAYLOAD_CACHE: dict = {}
+_SNAPSHOT_LOCK = threading.Lock()
+_MAX_SNAPSHOT_AGE = 10.0
 STATE_CACHE_TTL_SEC = 2.0
 
 _FUNDING_UA = {"User-Agent": "Mozilla/5.0"}
@@ -1181,7 +1183,7 @@ def parse_equity() -> dict:
     min_eq = 1e18
     max_eq = -1e18
     def _norm_eq(r: dict) -> float:
-        cv = collapse_venues(r.get("venues") or {})
+        cv = collapse_venues(r.get("venues") or {}) if added_ts else {}
         eq = float(r.get("total_equity_usd") or 0.0)
         r_ts = float(r.get("ts_us") or 0.0)
         for k, join_ts in added_ts.items():
@@ -1192,8 +1194,16 @@ def parse_equity() -> dict:
                 eq -= f_amt
         return eq
 
-    for r in rows:
-        eq = _norm_eq(r)
+    # read_jsonl appends to the same list until rotation or truncation.
+    # Realigning a deposit or onboarding a venue changes historical values.
+    basis = (tuple(v_first.items()), tuple(added_ts.items()), tuple(run_flows))
+    roll = _EQUITY_CACHE.get("roll")
+    offset = 0
+    if roll and roll["rows"] is rows and roll["basis"] == basis and roll["count"] <= len(rows):
+        offset = roll["count"]
+        min_eq, max_eq, peak, max_dd = roll["extrema"]
+    for idx in range(offset, len(rows)):
+        eq = _norm_eq(rows[idx])
         if eq <= 0:
             continue
         min_eq = min(min_eq, eq)
@@ -1255,6 +1265,7 @@ def parse_equity() -> dict:
         "venues": venues,
         "series": series,
     }
+    _EQUITY_CACHE["roll"] = dict(rows=rows, basis=basis, count=n, extrema=(min_eq, max_eq, peak, max_dd))
     _EQUITY_CACHE["sig"] = cache_sig
     _EQUITY_CACHE["data"] = res
     return res
@@ -1311,7 +1322,8 @@ def _risk_reference_worker():
 def parse_daily_summary(current_equity: dict, *, verified_flows=None) -> dict:
     """Aggregate restart-proof full-day PnL, equity curve & volume across logs + archives (CST calendar day)."""
     now = time.time()
-    today_str = datetime.now(CST_TZ).strftime("%Y-%m-%d")
+    midnight = datetime.now(CST_TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+    today_str = midnight.strftime("%Y-%m-%d")
 
     cached = _DAILY_CACHE.get("data")
     if (
@@ -1323,7 +1335,9 @@ def parse_daily_summary(current_equity: dict, *, verified_flows=None) -> dict:
     else:
         eq_paths = [LOGS_DIR / "equity.jsonl"]
         tr_paths = [LOGS_DIR / "trades.jsonl"]
-        day_start_epoch = datetime.now(CST_TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        day_start_epoch = midnight.timestamp()
+        day_start_us = day_start_epoch * 1e6
+        day_end_us = day_start_us + 86_400_000_000
         try:
             for d in sorted(LOGS_DIR.iterdir()):
                 if d.is_dir() and d.name.startswith("archive-"):
@@ -1343,7 +1357,7 @@ def parse_daily_summary(current_equity: dict, *, verified_flows=None) -> dict:
                 ts_us = r.get("ts_us")
                 if not ts_us:
                     continue
-                if datetime.fromtimestamp(float(ts_us) / 1e6, tz=CST_TZ).strftime("%Y-%m-%d") != today_str:
+                if not day_start_us <= float(ts_us) < day_end_us:
                     continue
                 venues = collapse_venues(r.get("venues") or {})
                 tot = float(r.get("total_equity_usd") or 0.0)
@@ -1464,7 +1478,7 @@ def parse_daily_summary(current_equity: dict, *, verified_flows=None) -> dict:
                 ts_us = t.get("ts_us")
                 if not ts_us:
                     continue
-                if datetime.fromtimestamp(float(ts_us) / 1e6, tz=CST_TZ).strftime("%Y-%m-%d") != today_str:
+                if not day_start_us <= float(ts_us) < day_end_us:
                     continue
                 t_total += 1
                 if t.get("hedge_ok"):
@@ -2239,8 +2253,8 @@ def execute_service_action(unit: str, action: str, note: str = "", remote_ip: st
 
         # Invalidate cached dashboard state so both /arb/ and /arb/ops reflect immediately
         with _CACHE_LOCK:
-            _STATE_PAYLOAD_CACHE["ts"] = 0.0
-            _STATE_PAYLOAD_CACHE["payload"] = b""
+            with _SNAPSHOT_LOCK:
+                _STATE_PAYLOAD_CACHE.clear()
 
         entry = {
             "ts": round(now_ts, 3),
@@ -2381,6 +2395,55 @@ def build_state() -> dict:
     }
 
 
+def _portal_state(state: dict) -> dict:
+    carry = state["carry"]
+    return {
+        "service": state["service"],
+        "us_equity_session": state["us_equity_session"],
+        "health": {"toxic_defenses": (state.get("health") or {}).get("toxic_defenses")},
+        "daily": {k: state["daily"].get(k) for k in ("venues", "pnl_usd", "trades_total")},
+        "carry": {k: carry.get(k) for k in (
+            "pool_balances", "active_positions", "max_active_positions", "weighted_live_apr_pct",
+            "est_daily_usd", "portfolio_notional_usd", "weighted_hist_apr_pct")},
+    }
+
+
+def state_payload(*, portal=False, refresh=False) -> bytes:
+    key = "portal" if portal else "payload"
+    ttl = STATE_CACHE_TTL_SEC if refresh else _MAX_SNAPSHOT_AGE
+
+    def cached():
+        with _SNAPSHOT_LOCK:
+            if time.monotonic() - _STATE_PAYLOAD_CACHE.get("ts", 0) < ttl:
+                return _STATE_PAYLOAD_CACHE.get(key)
+        return None
+
+    payload = cached()
+    if payload is not None:
+        return payload
+    # Keep existing serialization with the daily risk publisher, but never make
+    # readers of a valid snapshot wait behind a log scan or a ledger query.
+    with _CACHE_LOCK:
+        payload = cached()
+        if payload is not None:
+            return payload
+        state = build_state()
+        full = json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode()
+        small = json.dumps(_portal_state(state), ensure_ascii=False, separators=(",", ":")).encode()
+        with _SNAPSHOT_LOCK:
+            _STATE_PAYLOAD_CACHE.update(ts=time.monotonic(), payload=full, portal=small)
+        return small if portal else full
+
+
+def _snapshot_worker():
+    while True:
+        try:
+            state_payload(refresh=True)
+        except Exception as exc:
+            print(f"dashboard refresh failed ({type(exc).__name__})", flush=True)
+        time.sleep(STATE_CACHE_TTL_SEC)
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         return  # quiet access logs (nginx logs if needed)
@@ -2414,17 +2477,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(500, "text/plain; charset=utf-8", f"missing ops.html: {e}".encode())
         elif path == "/api/state":
             try:
-                now = time.time()
-                with _CACHE_LOCK:
-                    if (
-                        _STATE_PAYLOAD_CACHE["payload"]
-                        and now - _STATE_PAYLOAD_CACHE["ts"] < STATE_CACHE_TTL_SEC
-                    ):
-                        payload = _STATE_PAYLOAD_CACHE["payload"]
-                    else:
-                        payload = json.dumps(build_state(), ensure_ascii=False).encode("utf-8")
-                        _STATE_PAYLOAD_CACHE["ts"] = now
-                        _STATE_PAYLOAD_CACHE["payload"] = payload
+                portal = qs.get("view") == ["portal"]
+                payload = state_payload(portal=portal)
                 self._send(200, "application/json; charset=utf-8", payload)
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 pass
@@ -2484,6 +2538,7 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     ensure_funding_poller_started()
     threading.Thread(target=_risk_reference_worker, daemon=True).start()
+    threading.Thread(target=_snapshot_worker, daemon=True).start()
     srv = ThreadingHTTPServer((BIND_HOST, BIND_PORT), Handler)
     print(f"perp-arb-rs dashboard listening on http://{BIND_HOST}:{BIND_PORT}", flush=True)
     srv.serve_forever()

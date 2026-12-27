@@ -114,6 +114,7 @@ _STATE_LOCK = threading.Lock()
 _STATE_CACHE: dict[str, dict] = {}
 _BUILD_LOCKS: dict[str, threading.Lock] = {k: threading.Lock() for k in CHAINS}
 STATE_CACHE_TTL = 4.0
+MAX_SNAPSHOT_AGE = 15.0
 
 _RPC_LOCK = threading.Lock()
 _RPC_CACHE: dict[str, dict] = {}
@@ -906,7 +907,7 @@ def _read_journal_events(unit: str) -> tuple[list[dict], list[str]]:
     tail_lines: list[str] = []
     try:
         res = subprocess.run(
-            ["journalctl", "-u", unit, "-n", "300", "--no-pager", "--output=short-iso"],
+            ["journalctl", f"_SYSTEMD_UNIT={unit}", "-n", "300", "--no-pager", "--output=short-iso"],
             capture_output=True,
             text=True,
             timeout=3,
@@ -1226,20 +1227,24 @@ def _fetch_onchain_state_blocking(chain_def: dict, cfg: dict, native_px: float) 
     return result
 
 
-def build_chain_state(chain_key: str, force: bool = False, allow_blocking_rpc: bool = False) -> dict:
+def build_chain_state(chain_key: str, force: bool = False, allow_blocking_rpc: bool = False,
+                      *, refresh: bool = False) -> dict:
     chain_def = CHAINS.get(chain_key, CHAINS["hyperevm"])
     ckey = chain_def["key"]
-    now = time.time()
+    # Browsers can read the previous complete snapshot during a refresh. A cold
+    # start, an explicit refresh or a stalled worker still uses the build lock.
+    ttl = STATE_CACHE_TTL if refresh else MAX_SNAPSHOT_AGE
+    now = time.monotonic()
     with _STATE_LOCK:
         cached = _STATE_CACHE.get(ckey)
-        if not force and cached and (now - cached["ts"]) < STATE_CACHE_TTL:
+        if not force and cached and (now - cached["ts"]) < ttl:
             return cached["data"]
 
     with _BUILD_LOCKS[ckey]:
-        now = time.time()
+        now = time.monotonic()
         with _STATE_LOCK:
             cached = _STATE_CACHE.get(ckey)
-            if not force and cached and (now - cached["ts"]) < STATE_CACHE_TTL:
+            if not force and cached and (now - cached["ts"]) < ttl:
                 return cached["data"]
 
         cfg = _read_config(chain_def["config_path"])
@@ -1341,7 +1346,7 @@ def build_chain_state(chain_key: str, force: bool = False, allow_blocking_rpc: b
         }
 
         with _STATE_LOCK:
-            _STATE_CACHE[ckey] = {"ts": now, "data": state}
+            _STATE_CACHE[ckey] = {"ts": time.monotonic(), "data": state}
         return state
 
 
@@ -1432,7 +1437,10 @@ class MevDashboardHandler(BaseHTTPRequestHandler):
             force = qs.get("force", ["0"])[0] in ("1", "true")
             st = dict(build_chain_state(chain, force=force))
             st["chains_overview"] = build_overview(force=False)
-            if chain == "base":
+            if qs.get("view") == ["portal"]:
+                st = {"chains_overview": st["chains_overview"], "watchlist": st["watchlist"][:4],
+                      "scanner": {"rpc_p50_ms": st["scanner"]["rpc_p50_ms"]}}
+            elif chain == "base":
                 st["base_edge"] = edge_summary()
             payload = json.dumps(st, ensure_ascii=False).encode("utf-8")
             self._send(200, payload, "application/json; charset=utf-8")
@@ -1453,12 +1461,12 @@ class MevDashboardHandler(BaseHTTPRequestHandler):
 
 def _bg_state_refresher() -> None:
     while True:
-        for k in tuple(CHAINS.keys()):
+        for k in tuple(CHAINS):
             try:
-                build_chain_state(k, force=False, allow_blocking_rpc=False)
-            except Exception:
-                pass
-        time.sleep(5.0)
+                build_chain_state(k, refresh=True)
+            except Exception as exc:
+                print(f"refresh {k} failed ({type(exc).__name__})", flush=True)
+        time.sleep(1.0)
 
 
 def main() -> None:

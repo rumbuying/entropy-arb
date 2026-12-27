@@ -1,0 +1,886 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>entropy · Rust 量化总控门户</title>
+<script>
+(function () {
+  try {
+    var t = localStorage.getItem("entropy-theme")
+      || localStorage.getItem("grid-rs-theme")
+      || localStorage.getItem("arb-rs-theme")
+      || localStorage.getItem("vol-rs-theme");
+    if (t === "dark") document.documentElement.classList.add("dark");
+  } catch (e) {}
+})();
+</script>
+<style>
+  :root {
+    --bg: #f6f8fb;
+    --header-bg: rgba(255, 255, 255, 0.84);
+    --panel: #ffffff;
+    --panel-soft: #f8fafd;
+    --panel-hover: #f2f6fc;
+    --border: #e7ecf3;
+    --border-strong: #d5dde8;
+    --line: #eef2f7;
+    --shadow: 0 1px 2px rgba(15, 23, 42, 0.03), 0 8px 24px rgba(15, 23, 42, 0.035);
+    --text: #0f172a;
+    --dim: #526071;
+    --muted: #8b98a9;
+    --accent: #0d9488;
+    --accent-soft: rgba(13, 148, 136, 0.10);
+    --green: #059669;
+    --green-soft: rgba(5, 150, 105, 0.10);
+    --red: #dc2626;
+    --red-soft: rgba(220, 38, 38, 0.10);
+    --yellow: #b45309;
+    --yellow-soft: rgba(217, 119, 6, 0.11);
+    --blue: #2563eb;
+    --blue-soft: rgba(37, 99, 235, 0.10);
+    --purple: #7c3aed;
+    --purple-soft: rgba(124, 58, 237, 0.10);
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+    --radius: 12px;
+  }
+  html.dark {
+    --bg: #0b0e13;
+    --header-bg: rgba(15, 19, 27, 0.86);
+    --panel: #111620;
+    --panel-soft: #0d1119;
+    --panel-hover: #171d2a;
+    --border: #1e2533;
+    --border-strong: #2c3649;
+    --line: #181f2c;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.28), 0 8px 24px rgba(0, 0, 0, 0.22);
+    --text: #e6ebf2;
+    --dim: #94a3b8;
+    --muted: #64748b;
+    --accent: #2dd4bf;
+    --accent-soft: rgba(45, 212, 191, 0.13);
+    --green: #34d399;
+    --green-soft: rgba(52, 211, 153, 0.13);
+    --red: #f87171;
+    --red-soft: rgba(248, 113, 113, 0.13);
+    --yellow: #fbbf24;
+    --yellow-soft: rgba(251, 191, 36, 0.13);
+    --blue: #60a5fa;
+    --blue-soft: rgba(96, 165, 250, 0.13);
+    --purple: #a78bfa;
+    --purple-soft: rgba(167, 139, 250, 0.13);
+  }
+
+  * { box-sizing: border-box; }
+  html { background: var(--bg); color-scheme: light; }
+  html.dark { color-scheme: dark; }
+  body {
+    margin: 0; min-height: 100vh;
+    background: var(--bg); color: var(--text);
+    font: 13.5px/1.55 var(--sans);
+    -webkit-font-smoothing: antialiased;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+  a { color: inherit; text-decoration: none; }
+
+  header {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    min-height: 56px; padding: 8px 24px;
+    border-bottom: 1px solid var(--border);
+    background: var(--header-bg);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    position: sticky; top: 0; z-index: 30;
+  }
+  .brand { display: inline-flex; align-items: center; gap: 8px; }
+  .mark {
+    width: 11px; height: 11px; border-radius: 3px;
+    background: linear-gradient(135deg, var(--accent), var(--blue));
+    flex: 0 0 auto;
+  }
+  header b { font-size: 15px; font-weight: 600; letter-spacing: -.2px; }
+  header .sub { color: var(--muted); font-size: 12px; }
+  .spacer { flex: 1; }
+
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
+    background: var(--panel-soft); border: 1px solid var(--border);
+    font-family: var(--mono); font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+  .pill.on { background: var(--green-soft); border-color: transparent; color: var(--green); }
+  .pill.on .dot { background: var(--green); }
+  .pill.warn { background: var(--yellow-soft); border-color: transparent; color: var(--yellow); }
+  .pill.warn .dot { background: var(--yellow); }
+  .pill.bad { background: var(--red-soft); border-color: transparent; color: var(--red); }
+  .pill.bad .dot { background: var(--red); }
+  .pill.info { background: var(--blue-soft); border-color: transparent; color: var(--blue); }
+  .pill.info .dot { background: var(--blue); }
+  .pill.rwa { background: var(--purple-soft); border-color: transparent; color: var(--purple); }
+  .pill.rwa .dot { background: var(--purple); }
+
+  .clock { font-family: var(--mono); font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .btn {
+    background: var(--panel); color: var(--dim); border: 1px solid var(--border);
+    border-radius: 7px; padding: 5px 11px; font-size: 12px; cursor: pointer;
+    font-family: var(--sans); font-weight: 500; transition: all .15s ease;
+  }
+  .btn:hover { color: var(--text); border-color: var(--border-strong); background: var(--panel-soft); }
+
+  main { max-width: 1280px; margin: 0 auto; padding: 20px 24px 48px; }
+
+  .grid-5 { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px; margin-bottom: 16px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; }
+  .grid-2-eq { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; }
+  .grid-2 { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; margin-bottom: 16px; }
+  @media (max-width: 1240px) {
+    .grid-5 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+  @media (max-width: 1080px) {
+    .grid-5, .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-3, .grid-2-eq { grid-template-columns: 1fr; }
+    .grid-2 { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 640px) {
+    .grid-5, .grid-4 { grid-template-columns: 1fr; }
+    header { padding: 8px 14px; }
+    main { padding: 14px 14px 36px; }
+  }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 18px 20px; box-shadow: var(--shadow);
+  }
+  .card-title {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 12.5px; font-weight: 600; color: var(--dim); margin-bottom: 10px;
+  }
+  .card-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .big {
+    font-family: var(--mono); font-size: 27px; font-weight: 600;
+    line-height: 1.18; letter-spacing: -.6px; font-variant-numeric: tabular-nums;
+  }
+  .subline {
+    margin-top: 8px; font-size: 11.5px; color: var(--dim);
+    display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    font-family: var(--mono); font-variant-numeric: tabular-nums;
+  }
+  .subline b { color: var(--text); font-weight: 600; }
+
+  .pos { color: var(--green); }
+  .neg { color: var(--red); }
+  .warn-c { color: var(--yellow); }
+  .muted { color: var(--muted); }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  /* Engine Overview Cards */
+  .eng-card {
+    display: flex; flex-direction: column; gap: 12px;
+    transition: border-color .15s ease, transform .15s ease;
+  }
+  .eng-card:hover { border-color: var(--border-strong); }
+  .eng-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .eng-title { font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .eng-go {
+    font-size: 12px; font-weight: 500; color: var(--accent);
+    padding: 4px 10px; border-radius: 7px; background: var(--accent-soft);
+    transition: filter .15s ease;
+  }
+  .eng-go:hover { filter: brightness(0.95); }
+  .eng-kpis {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+  }
+  .mini-box {
+    background: var(--panel-soft); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px;
+  }
+  .mini-box .k { font-size: 11px; color: var(--muted); }
+  .mini-box .v { font-family: var(--mono); font-size: 14.5px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .eng-list {
+    display: flex; flex-direction: column; gap: 6px;
+    border-top: 1px solid var(--line); padding-top: 10px;
+  }
+  .eng-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 12px; padding: 4px 6px; border-radius: 6px; background: var(--panel-soft);
+  }
+  .eng-item .left { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .bar-wrap { margin-top: 8px; height: 5px; border-radius: 99px; background: var(--line); overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--accent), var(--blue)); }
+
+  .scroll { overflow-x: auto; max-height: 360px; overflow-y: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; font-size: 11.5px; background: var(--panel); position: sticky; top: 0; }
+  tbody tr:hover { background: var(--panel-hover); }
+  tbody tr:last-child td { border-bottom: 0; }
+  .num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  .tag {
+    display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 10.5px; font-weight: 500;
+    background: var(--panel-soft); border: 1px solid var(--border); color: var(--dim); margin-right: 3px;
+  }
+  .tag.arb { background: var(--blue-soft); border-color: transparent; color: var(--blue); }
+  .tag.grid { background: var(--purple-soft); border-color: transparent; color: var(--purple); }
+  .tag.vol { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
+  .tag.mev { background: var(--yellow-soft); border-color: transparent; color: var(--yellow); }
+
+  footer {
+    margin-top: 8px; color: var(--muted); font-size: 11.5px;
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  }
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">
+    <span class="mark"></span>
+    <b>entropy</b>
+    <span class="sub">Rust 多策略实盘总控中心</span>
+  </span>
+  <a href="/arb/" id="pArb" class="pill"><span class="dot"></span>套利 --</a>
+  <a href="/grid/" id="pGrid" class="pill"><span class="dot"></span>网格 --</a>
+  <a href="/vol/" id="pVol" class="pill"><span class="dot"></span>刷量 --</a>
+  <a href="/mev/" id="pMev" class="pill"><span class="dot"></span>清算 --</a>
+  <a href="/mm/" id="pMm" class="pill"><span class="dot"></span>做市 --</a>
+  <a href="/ledger/" id="pLedger" class="pill info"><span class="dot"></span>总账本 --</a>
+  <a href="/ledger/?date=yesterday#daily" class="pill" title="查看昨日复盘看板">昨日复盘</a>
+  <a href="/ledger/notifications" class="pill" title="配置 Telegram 推送通知开关">🔔 通知设置</a>
+  <a href="/arb/ops" class="pill" title="查看熔断原因、启停与重启各策略服务">⚙️ 运维管理</a>
+  <span id="pSession" class="pill info"><span class="dot"></span>美股 --</span>
+  <span class="spacer"></span>
+  <span class="clock" id="clock">--:--:--</span>
+  <button class="btn" onclick="refreshAll()">刷新全景</button>
+  <button class="btn" id="themeBtn" onclick="toggleTheme()">切换深色</button>
+</header>
+
+<main>
+  <!-- Top 5 Deduplicated Portfolio & Strategy KPIs -->
+  <section class="grid-5">
+    <div class="card">
+      <div class="card-title">
+        <span>全平台去重总权益</span>
+        <a href="/ledger/" id="kpiPoolCnt" class="card-meta" style="color:var(--accent);">日/月/年总账本 →</a>
+      </div>
+      <div id="kpiTotalEq" class="big">$--</div>
+      <div id="kpiEqSub" class="subline"><span>可用均值 <b>--%</b></span><span>已严防共享重复计账</span></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>套利今日 PnL & Carry 年化</span>
+        <span id="kpiArbCarryCnt" class="card-meta">Carry --/5</span>
+      </div>
+      <div id="kpiArbPnl" class="big">$--</div>
+      <div id="kpiArbSub" class="subline"><span>实时APR <b>--%</b></span><span>日估息 <b>$--</b></span></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>网格组合净盈亏 & 敞口</span>
+        <span id="kpiGridCnt" class="card-meta">-- 网格</span>
+      </div>
+      <div id="kpiGridPnl" class="big">$--</div>
+      <div id="kpiGridSub" class="subline"><span>已实现 <b>$--</b></span><span>未实现 <b>$--</b></span></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>刷量今日有效量 & 磨损</span>
+        <span id="kpiVolOi" class="card-meta">OI $0</span>
+      </div>
+      <div id="kpiVolToday" class="big">$0</div>
+      <div id="kpiVolSub" class="subline"><span>磨损 <b>0.00 bp</b></span><span>净损益 <b>$0.00</b></span></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>链上清算可提取 & 盯盘</span>
+        <a href="/mev/" id="kpiMevMode" class="card-meta" style="color:var(--accent);">双链 LIVE →</a>
+      </div>
+      <div id="kpiMevClaim" class="big">$0.00</div>
+      <div id="kpiMevSub" class="subline"><span>高危 <b>--</b></span><span>最低HF <b>--</b></span></div>
+    </div>
+  </section>
+
+  <!-- 4 Live Engine Command Cards (Arb / Grid / Vol / HyperEVM Liquidation) -->
+  <section class="grid-2-eq">
+    <!-- Engine 1: Arbitrage -->
+    <div class="card eng-card">
+      <div class="eng-head">
+        <div class="eng-title">
+          <span>Rust 套利</span>
+          <span id="arbBadge" class="pill">--</span>
+        </div>
+        <a class="eng-go" href="/arb/">进入控制台 →</a>
+      </div>
+      <div class="eng-kpis">
+        <div class="mini-box"><div class="k">Carry 活跃名义值</div><div id="arbCarryNtl" class="v">$--</div></div>
+        <div class="mini-box"><div class="k">加权实时 / 72h APR</div><div id="arbApr" class="v">--</div></div>
+        <div class="mini-box"><div class="k">今日成交 / 毒流拦截</div><div id="arbTrades" class="v">--</div></div>
+        <div class="mini-box"><div class="k">内存 / 连续运行</div><div id="arbSys" class="v">--</div></div>
+      </div>
+      <div id="arbList" class="eng-list"><span class="muted">加载 Carry 持仓中...</span></div>
+    </div>
+
+    <!-- Engine 2: Grid -->
+    <div class="card eng-card">
+      <div class="eng-head">
+        <div class="eng-title">
+          <span>Rust 网格</span>
+          <span id="gridBadge" class="pill">--</span>
+        </div>
+        <a class="eng-go" href="/grid/">进入控制台 →</a>
+      </div>
+      <div class="eng-kpis">
+        <div class="mini-box"><div class="k">运行中 / 持仓观察</div><div id="gridStates" class="v">--</div></div>
+        <div class="mini-box"><div class="k">组合净 PnL</div><div id="gridNet" class="v">$--</div></div>
+        <div class="mini-box"><div class="k">资金池 (Bulk + HL)</div><div id="gridPools" class="v">$--</div></div>
+        <div class="mini-box"><div class="k">连续运行 / 模式</div><div id="gridSys" class="v">--</div></div>
+      </div>
+      <div id="gridList" class="eng-list"><span class="muted">加载活跃网格中...</span></div>
+    </div>
+
+    <!-- Engine 3: Volume Farming -->
+    <div class="card eng-card">
+      <div class="eng-head">
+        <div class="eng-title">
+          <span>Rust 刷量</span>
+          <span id="volBadge" class="pill">--</span>
+        </div>
+        <a class="eng-go" href="/vol/">进入控制台 →</a>
+      </div>
+      <div class="eng-kpis">
+        <div class="mini-box"><div class="k">Bulk / Arcus 今日量</div><div id="volSplit" class="v">$0 / $0</div></div>
+        <div class="mini-box"><div class="k">持续目标 OI / CPM</div><div id="volOiCpm" class="v">$0 · $0/1M</div></div>
+        <div class="mini-box"><div class="k">USDG/USDC 基差</div><div id="volFx" class="v">0.00 bp</div></div>
+        <div class="mini-box"><div class="k">Maker追单 / 冲突保护</div><div id="volGuard" class="v">--</div></div>
+      </div>
+      <div id="volList" class="eng-list"><span class="muted">加载三轨任务中...</span></div>
+    </div>
+
+    <!-- Engine 4: Multi-Chain Atomic Flash-Liquidator (HyperEVM + Base) -->
+    <div class="card eng-card">
+      <div class="eng-head">
+        <div class="eng-title">
+          <span>链上清算 (HyperEVM + Base)</span>
+          <span id="mevBadge" class="pill">--</span>
+        </div>
+        <a class="eng-go" href="/mev/">进入控制台 →</a>
+      </div>
+      <div class="eng-kpis">
+        <div class="mini-box"><div class="k">双链可提取收益 / 成交</div><div id="mevProfit" class="v">$0.00 · 0笔</div></div>
+        <div class="mini-box"><div class="k">双链热钱包 Gas</div><div id="mevGas" class="v">-- HYPE · -- ETH</div></div>
+        <div class="mini-box"><div class="k">双链活跃负债 / 1s 高危</div><div id="mevWatch" class="v">--</div></div>
+        <div class="mini-box"><div class="k">全网最低 HF / RPC P50</div><div id="mevSys" class="v">--</div></div>
+      </div>
+      <div id="mevList" class="eng-list"><span class="muted">加载多链清算盯盘榜中...</span></div>
+    </div>
+  </section>
+
+  <!-- Cross-Venue Capital Matrix + Symbol Allocation & Best Spreads -->
+  <section class="grid-2">
+    <div class="card">
+      <div class="card-title">
+        <span>全交易所资金池全景（已去重 · 共享账户实时对齐）</span>
+        <span id="lastSync" class="card-meta">--</span>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>资金池 / 交易所</th>
+              <th>归属引擎</th>
+              <th>WS</th>
+              <th class="num">实时权益</th>
+              <th class="num">今日变动</th>
+              <th class="num">可用保证金</th>
+              <th class="num">持仓数</th>
+            </tr>
+          </thead>
+          <tbody id="capitalBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>实时低磨损刷量雷达（最优可刷标的 Top 8）</span>
+        <a href="/vol/" class="card-meta" style="color:var(--accent);">去刷量台管理 →</a>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>币种 / 通道</th>
+              <th class="num">主所点差</th>
+              <th class="num">对冲点差</th>
+              <th class="num">去汇基差</th>
+              <th class="num">评分</th>
+            </tr>
+          </thead>
+          <tbody id="radarBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span>四套 Rust 引擎（套利 / 网格 / 刷量 / HyperEVM+Base 多链清算）共享同一 HTTPS Basic Auth 登录凭据，进程、钱包与配置完全物理隔离；共享 API 账号由 `perp-vol-rs` 冲突守卫自动防撞。</span>
+    <span id="footHealth" class="mono">--</span>
+  </footer>
+</main>
+
+<script>
+const fmtUsd = (v, d=2) => (v < 0 ? '-$' : '$') + Math.abs(v || 0).toLocaleString('en-US', {minimumFractionDigits: d, maximumFractionDigits: d});
+const fmtSignUsd = (v, d=2) => ((v >= 0 ? '+$' : '-$') + Math.abs(v || 0).toLocaleString('en-US', {minimumFractionDigits: d, maximumFractionDigits: d}));
+const fmtDur = (s) => {
+  if (!s || s < 0) return '--';
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+  return h > 0 ? `${h}h ${m}m` : `${m}m`;
+};
+
+function tickClock() {
+  const d = new Date();
+  const u = new Date(d.getTime() + (d.getTimezoneOffset() + 480) * 60000);
+  const p = (n) => String(n).padStart(2, '0');
+  document.getElementById('clock').textContent = `CST ${p(u.getHours())}:${p(u.getMinutes())}:${p(u.getSeconds())}`;
+}
+tickClock(); setInterval(tickClock, 1000);
+
+function syncThemeLabel() {
+  const dark = document.documentElement.classList.contains('dark');
+  document.getElementById('themeBtn').textContent = dark ? '切换浅色' : '切换深色';
+}
+function toggleTheme() {
+  const dark = document.documentElement.classList.toggle('dark');
+  const val = dark ? 'dark' : 'light';
+  try {
+    localStorage.setItem('entropy-theme', val);
+    localStorage.setItem('arb-rs-theme', val);
+    localStorage.setItem('grid-rs-theme', val);
+    localStorage.setItem('vol-rs-theme', val);
+  } catch (e) {}
+  syncThemeLabel();
+}
+syncThemeLabel();
+
+const feeds = {
+  arb: '/arb/api/state?view=portal', gridSt: '/grid/api/status',
+  gridLs: '/grid/api/grids', vol: '/vol/api/status',
+  mev: '/mev/api/state?view=portal', mm: '/mm/api/state?view=portal',
+  ledger: '/ledger/api/summary',
+};
+let refreshing = false;
+async function refreshAll() {
+  if (refreshing || document.hidden) return;
+  refreshing = true;
+  const data = {};
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 4500);
+  try {
+    await Promise.allSettled(Object.entries(feeds).map(async ([name, url]) => {
+      try {
+        const res = await fetch(url, { cache: 'no-store', signal: controller.signal });
+        data[name] = res.ok ? await res.json() : null;
+      } catch {
+        data[name] = null;
+      }
+      try {
+        renderDashboard(data, name);
+      } catch (error) {
+        data[name] = null;
+        console.warn('无法显示模块', name, error);
+      }
+    }));
+    const now = new Date().toLocaleTimeString('zh-CN', {hour12:false});
+    const missing = Object.keys(feeds).filter(key => !data[key]);
+    document.getElementById('lastSync').textContent = missing.length
+      ? '部分数据未更新 · ' + now : '实时同步 ' + now;
+    document.getElementById('footHealth').textContent =
+      Object.keys(feeds).map(k => k.toUpperCase() + (data[k] ? ':OK' : ':ERR')).join(' · ') + ' · ' + now;
+    if (!data.arb || !data.vol || !data.gridSt || !data.mev) {
+      document.getElementById('kpiTotalEq').textContent = '—';
+      document.getElementById('kpiEqSub').textContent = '资金数据不完整，暂不合计';
+      document.getElementById('capitalBody').innerHTML = '<tr><td colspan="7">等待完整资金数据</td></tr>';
+    }
+  } finally {
+    clearTimeout(timeout);
+    refreshing = false;
+  }
+}
+
+function renderCapital(arb, arbDailyVenues, volVenues, gridVenues, mev, ledger) {
+  const pools = [
+    {
+      name: 'PopDEX (USDT)',
+      tags: ['arb', 'vol'],
+      ws: volVenues.popdex ? volVenues.popdex.stream_healthy : true,
+      eq: (volVenues.popdex && volVenues.popdex.equity_usd) || (arbDailyVenues.popdex && arbDailyVenues.popdex.current) || 0,
+      delta: arbDailyVenues.popdex ? arbDailyVenues.popdex.delta : null,
+      freeRatio: volVenues.popdex ? volVenues.popdex.free_margin_ratio : null,
+      pos: volVenues.popdex ? volVenues.popdex.open_positions_count : 0,
+    },
+    {
+      name: 'Arcus',
+      tags: ['arb', 'vol'],
+      ws: volVenues.arcus ? volVenues.arcus.stream_healthy : true,
+      eq: (volVenues.arcus && volVenues.arcus.equity_usd) || (arbDailyVenues.arcus && arbDailyVenues.arcus.current) || 0,
+      delta: arbDailyVenues.arcus ? arbDailyVenues.arcus.delta : null,
+      freeRatio: volVenues.arcus ? volVenues.arcus.free_margin_ratio : null,
+      pos: volVenues.arcus ? volVenues.arcus.open_positions_count : 0,
+    },
+    {
+      name: 'Bulk-Arb (套利+刷量)',
+      tags: ['arb', 'vol'],
+      ws: !!(volVenues.bulk && volVenues.bulk.stream_healthy),
+      eq: (volVenues.bulk && volVenues.bulk.equity_usd) || (((arb && arb.carry && arb.carry.pool_balances) || []).find(p => p.venue === 'bulk') || {}).equity_usd || 0,
+      delta: arbDailyVenues.bulk ? arbDailyVenues.bulk.delta : null,
+      freeRatio: volVenues.bulk ? volVenues.bulk.free_margin_ratio : ((((arb && arb.carry && arb.carry.pool_balances) || []).find(p => p.venue === 'bulk') || {}).free_margin_ratio ?? null),
+      pos: volVenues.bulk ? volVenues.bulk.open_positions_count : ((arb && arb.carry && arb.carry.active_positions) || []).filter(p => p.short_venue === 'bulk' || p.long_venue === 'bulk').length,
+    },
+    {
+      name: 'Bulk-Grid (网格独立)',
+      tags: ['grid'],
+      ws: !!(gridVenues.bulk && gridVenues.bulk.stream_healthy),
+      eq: (gridVenues.bulk && gridVenues.bulk.account && gridVenues.bulk.account.equity_usd) || 0,
+      delta: null,
+      freeRatio: gridVenues.bulk && gridVenues.bulk.account && gridVenues.bulk.account.equity_usd > 0
+        ? gridVenues.bulk.account.free_margin_usd / gridVenues.bulk.account.equity_usd : null,
+      pos: Object.keys((gridVenues.bulk && gridVenues.bulk.account && gridVenues.bulk.account.positions) || {}).length,
+    },
+    {
+      name: 'Hyperliquid (hl:io 统一)',
+      tags: ['arb'],
+      ws: !!(arb && arb.service && arb.service.active),
+      eq: (arbDailyVenues['entropy-io'] && arbDailyVenues['entropy-io'].current) || 0,
+      delta: arbDailyVenues['entropy-io'] ? arbDailyVenues['entropy-io'].delta : null,
+      freeRatio: null,
+      pos: ((arb && arb.carry && arb.carry.active_positions) || []).filter(p => p.short_venue === 'hl-main' || p.long_venue === 'hl-main').length,
+    },
+    {
+      name: 'Lighter-RH (USDG)',
+      tags: ['arb', 'vol'],
+      ws: volVenues.lighter_rh ? volVenues.lighter_rh.stream_healthy : true,
+      eq: (volVenues.lighter_rh && volVenues.lighter_rh.equity_usd) || (arbDailyVenues['lighter-rh'] && arbDailyVenues['lighter-rh'].current) || 0,
+      delta: arbDailyVenues['lighter-rh'] ? arbDailyVenues['lighter-rh'].delta : null,
+      freeRatio: volVenues.lighter_rh ? volVenues.lighter_rh.free_margin_ratio : null,
+      pos: volVenues.lighter_rh ? volVenues.lighter_rh.open_positions_count : 0,
+    },
+    {
+      name: 'Lighter-Main',
+      tags: ['arb', 'vol'],
+      ws: volVenues.lighter ? volVenues.lighter.stream_healthy : true,
+      eq: (volVenues.lighter && volVenues.lighter.equity_usd) || (arbDailyVenues['lighter-main'] && arbDailyVenues['lighter-main'].current) || 0,
+      delta: arbDailyVenues['lighter-main'] ? arbDailyVenues['lighter-main'].delta : null,
+      freeRatio: volVenues.lighter ? volVenues.lighter.free_margin_ratio : null,
+      pos: volVenues.lighter ? volVenues.lighter.open_positions_count : 0,
+    },
+    {
+      name: 'Hyperliquid (Grid 独立)',
+      tags: ['grid'],
+      ws: !!(gridVenues.hyperliquid && gridVenues.hyperliquid.stream_healthy),
+      eq: (gridVenues.hyperliquid && gridVenues.hyperliquid.account && gridVenues.hyperliquid.account.equity_usd) || 0,
+      delta: null,
+      freeRatio: gridVenues.hyperliquid && gridVenues.hyperliquid.account && gridVenues.hyperliquid.account.equity_usd > 0
+        ? gridVenues.hyperliquid.account.free_margin_usd / gridVenues.hyperliquid.account.equity_usd : null,
+      pos: Object.keys((gridVenues.hyperliquid && gridVenues.hyperliquid.account && gridVenues.hyperliquid.account.positions) || {}).length,
+    },
+  ];
+  const ovMev = (mev && mev.chains_overview) || {};
+  if (ovMev.hyperevm) {
+    const c = ovMev.hyperevm;
+    pools.push({
+      name: `HyperEVM 清算 (${(c.wallet_native||0).toFixed(2)} HYPE)`,
+      tags: ['mev'],
+      ws: !!c.active,
+      eq: (c.wallet_usd || 0) + (c.claimable_usd || 0),
+      delta: null,
+      freeRatio: null,
+      pos: c.hot_count || 0,
+    });
+  }
+  if (ovMev.base) {
+    const c = ovMev.base;
+    pools.push({
+      name: `Base 清算 (${(c.wallet_native||0).toFixed(4)} ETH)`,
+      tags: ['mev'],
+      ws: !!c.active,
+      eq: (c.wallet_usd || 0) + (c.claimable_usd || 0),
+      delta: null,
+      freeRatio: null,
+      pos: c.hot_count || 0,
+    });
+  }
+
+  const totalEq = pools.reduce((s, p) => s + (p.eq || 0), 0);
+  const freeRatios = pools.map(p => p.freeRatio).filter(r => r !== null && r !== undefined);
+  const avgFree = freeRatios.length ? freeRatios.reduce((a,b)=>a+b,0) / freeRatios.length : 0;
+  document.getElementById('kpiTotalEq').textContent = fmtUsd(totalEq, 2);
+  if (ledger && ledger.today && ledger.month) {
+    const td = ledger.today.portfolio ? ledger.today.portfolio.pnl_usd : 0;
+    const mo = ledger.month.portfolio ? ledger.month.portfolio.pnl_usd : 0;
+    document.getElementById('kpiEqSub').innerHTML =
+      `<span>今日 <b class="${td>=0?'pos':'neg'}">${fmtSignUsd(td, 2)}</b> · 本月 <b class="${mo>=0?'pos':'neg'}">${fmtSignUsd(mo, 2)}</b></span>` +
+      `<span>可用均值 <b>${(avgFree*100).toFixed(1)}%</b></span>`;
+  } else {
+    document.getElementById('kpiEqSub').innerHTML = `<span>可用保证金均值 <b>${(avgFree*100).toFixed(1)}%</b></span><span>已去重共享资金池</span>`;
+  }
+
+  document.getElementById('capitalBody').innerHTML = pools.map(p => `
+    <tr>
+      <td><b>${p.name}</b></td>
+      <td>${p.tags.map(t => `<span class="tag ${t}">${t==='arb'?'套利':(t==='grid'?'网格':(t==='mev'?'清算':'刷量'))}</span>`).join('')}</td>
+      <td><span class="pill ${p.ws?'on':'bad'}"><span class="dot"></span>${p.ws?'UP':'DOWN'}</span></td>
+      <td class="num"><b>${fmtUsd(p.eq, 2)}</b></td>
+      <td class="num ${p.delta===null?'muted':(p.delta>=0?'pos':'neg')}">${p.delta===null?'--':fmtSignUsd(p.delta, 2)}</td>
+      <td class="num ${p.freeRatio!==null && p.freeRatio<0.30?'neg':'pos'}">${p.freeRatio===null?'--':(p.freeRatio*100).toFixed(1)+'%'}</td>
+      <td class="num">${p.pos}</td>
+    </tr>
+  `).join('');
+}
+
+function renderDashboard({arb, gridSt, gridLs, vol, mev, mm, ledger}, updated) {
+  // Header status pills
+  const setPill = (id, label, ok, extra) => {
+    const el = document.getElementById(id);
+    el.className = 'pill ' + (ok ? 'on' : 'bad');
+    el.innerHTML = `<span class="dot"></span>${label} ${ok ? (extra || '运行中') : '离线'}`;
+  };
+  if (updated === 'arb') setPill('pArb', '套利', !!(arb && arb.service && arb.service.active));
+  if (updated === 'gridSt') setPill('pGrid', '网格', !!(gridSt && gridSt.live_trading !== undefined));
+  if (updated === 'vol') setPill('pVol', '刷量', !!vol, vol && vol.dry_run ? 'DRY-RUN' : '在线');
+  const mevChains = (mev && mev.chains_overview) ? Object.values(mev.chains_overview) : [];
+  const mevAnyActive = mevChains.length ? mevChains.some(c => c.active) : !!(mev && mev.service && mev.service.active);
+  const mevLiveCnt = mevChains.length ? mevChains.filter(c => c.live_armed).length : (mev && mev.live_armed ? 1 : 0);
+  const mevActCnt = mevChains.length ? mevChains.filter(c => c.active).length : (mevAnyActive ? 1 : 0);
+  if (updated === 'mev') setPill(
+    'pMev',
+    '清算',
+    mevAnyActive,
+    mevLiveCnt > 0 ? `${mevLiveCnt}/${mevActCnt} LIVE` : `${mevActCnt}链 SHADOW`
+  );
+  const mmActive = !!(mm && mm.service && mm.service.active);
+  const mmMode = (mm && mm.state && mm.state.mode === 'live') ? 'LIVE' : 'SHADOW';
+  if (updated === 'mm') setPill('pMm', '做市', mmActive, mmMode);
+  if (ledger && ledger.month && ledger.month.portfolio) {
+    const mp = ledger.month.portfolio.pnl_usd || 0;
+    const pl = document.getElementById('pLedger');
+    pl.className = 'pill ' + (mp >= 0 ? 'on' : 'warn');
+    pl.innerHTML = `<span class="dot"></span>总账本 本月 ${fmtSignUsd(mp, 2)}`;
+  } else if (updated === 'ledger') {
+    setPill('pLedger', '总账本', false);
+  }
+
+  const sess = (vol && vol.us_equity_session) || (arb && arb.us_equity_session) || '--';
+  const ps = document.getElementById('pSession');
+  ps.className = 'pill ' + (sess === 'REGULAR' ? 'on' : 'info');
+  ps.innerHTML = `<span class="dot"></span>美股 ${sess}`;
+
+  // Build deduplicated 7-pool capital matrix
+  const arbDailyVenues = (arb && arb.daily && arb.daily.venues) || {};
+  const volVenues = {};
+  ((vol && vol.venues) || []).forEach(v => { volVenues[v.venue] = v; });
+  const gridVenues = {};
+  ((gridSt && gridSt.venues) || []).forEach(v => { gridVenues[v.venue] = v; });
+
+  if (arb && vol && gridSt && mev && updated !== 'mm' && updated !== 'gridLs') {
+    renderCapital(arb, arbDailyVenues, volVenues, gridVenues, mev, ledger);
+  }
+
+  // Render Arb card & KPI
+  if (updated === 'arb' && arb) {
+    const daily = arb.daily || {};
+    const carry = arb.carry || {};
+    const srv = arb.service || {};
+    const apnl = daily.pnl_usd || 0;
+    const apEl = document.getElementById('kpiArbPnl');
+    apEl.textContent = fmtSignUsd(apnl, 2);
+    apEl.className = 'big ' + (apnl >= 0 ? 'pos' : 'neg');
+    const cPos = carry.active_positions || [];
+    document.getElementById('kpiArbCarryCnt').textContent = `Carry ${cPos.length}/${carry.max_active_positions || 5}`;
+    document.getElementById('kpiArbSub').innerHTML = `<span>实时APR <b>${(carry.weighted_live_apr_pct||0).toFixed(1)}%</b></span><span>日估息 <b>${fmtSignUsd(carry.est_daily_usd||0,2)}</b></span>`;
+
+    const ab = document.getElementById('arbBadge');
+    ab.className = 'pill ' + (srv.active ? 'on' : 'bad');
+    ab.innerHTML = `<span class="dot"></span>${srv.active ? '双模式运行' : '异常'}`;
+    document.getElementById('arbCarryNtl').textContent = fmtUsd(carry.portfolio_notional_usd || 0, 0);
+    document.getElementById('arbApr').innerHTML = `<span class="${(carry.weighted_live_apr_pct||0)>=0?'pos':'neg'}">${(carry.weighted_live_apr_pct||0).toFixed(1)}%</span> <span class="muted">/ ${(carry.weighted_hist_apr_pct||0).toFixed(0)}%</span>`;
+    document.getElementById('arbTrades').textContent = `${daily.trades_total || 0} 笔 · ${((arb.health && arb.health.toxic_defenses)||0).toLocaleString()}`;
+    document.getElementById('arbSys').textContent = `${(srv.memory_mb||0).toFixed(1)}M · ${fmtDur(srv.uptime_sec)}`;
+
+    document.getElementById('arbList').innerHTML = cPos.slice(0, 8).map(p => `
+      <div class="eng-item">
+        <span class="left"><b class="mono">${p.symbol}</b><span class="muted mono" style="font-size:11px;">多${p.long_venue} / 空${p.short_venue}</span></span>
+        <span class="mono ${(p.last_live_apr_pct||0)>=0?'pos':'neg'}">${(p.last_live_apr_pct||0).toFixed(1)}% APR</span>
+      </div>
+    `).join('') || '<span class="muted">当前无 Carry 持仓</span>';
+  }
+
+  // Render Grid card & KPI
+  if ((updated === 'gridSt' || updated === 'gridLs') && gridSt && gridLs) {
+    const grids = gridLs.grids || [];
+    const totNet = grids.reduce((s, g) => s + (g.net_pnl_usd || 0), 0);
+    const totReal = grids.reduce((s, g) => s + ((g.record && g.record.realized_pnl_usd) || 0), 0);
+    const totUnreal = grids.reduce((s, g) => s + (g.unrealized_pnl_usd || 0), 0);
+    const gpEl = document.getElementById('kpiGridPnl');
+    gpEl.textContent = fmtSignUsd(totNet, 2);
+    gpEl.className = 'big ' + (totNet >= 0 ? 'pos' : 'neg');
+    document.getElementById('kpiGridCnt').textContent = `${grids.length} 个网格`;
+    document.getElementById('kpiGridSub').innerHTML = `<span>已实现 <b>${fmtSignUsd(totReal,2)}</b></span><span>未实现 <b>${fmtSignUsd(totUnreal,2)}</b></span>`;
+
+    const gc = gridSt.grid_counts || {};
+    const gb = document.getElementById('gridBadge');
+    gb.className = 'pill ' + (gridSt.live_trading ? 'on' : 'warn');
+    gb.innerHTML = `<span class="dot"></span>${gridSt.live_trading ? '实盘运行' : 'Dry-Run'}`;
+    document.getElementById('gridStates').textContent = `${gc.RUNNING || 0} 运行 / ${gc.HOLDING_ONLY || 0} 持仓`;
+    document.getElementById('gridNet').innerHTML = `<span class="${totNet>=0?'pos':'neg'}">${fmtSignUsd(totNet, 2)}</span>`;
+    const gBulkEq = (gridVenues.bulk && gridVenues.bulk.account && gridVenues.bulk.account.equity_usd) || 0;
+    const gHlEq = (gridVenues.hyperliquid && gridVenues.hyperliquid.account && gridVenues.hyperliquid.account.equity_usd) || 0;
+    document.getElementById('gridPools').textContent = fmtUsd(gBulkEq + gHlEq, 0);
+    document.getElementById('gridSys').textContent = `${fmtDur(gridSt.uptime_secs)} · ${gridSt.live_trading ? 'LIVE' : 'SIM'}`;
+
+    document.getElementById('gridList').innerHTML = grids.map(g => {
+      const st = (g.record && g.record.status) || '--';
+      const cfg = (g.record && g.record.config) || {};
+      const cls = st === 'RUNNING' ? 'on' : 'warn';
+      return `<div class="eng-item">
+        <span class="left"><span class="pill ${cls}" style="padding:1px 6px;font-size:10px;">${st}</span><b class="mono">${cfg.symbol}</b><span class="muted mono" style="font-size:11px;">[${cfg.lower_price}~${cfg.upper_price}]</span></span>
+        <span class="mono ${(g.net_pnl_usd||0)>=0?'pos':'neg'}">${fmtSignUsd(g.net_pnl_usd||0, 2)}</span>
+      </div>`;
+    }).join('') || '<span class="muted">暂无网格</span>';
+  }
+
+  // Render Vol card, KPI & Live Spread Radar
+  if (updated === 'vol' && vol) {
+    const ts = vol.today_summary || {};
+    const totOi = (vol.active_bulk_oi_usd || 0) + (vol.active_arcus_oi_usd || 0);
+    const vTasks = vol.tasks || [];
+    const runCnt = vTasks.filter(t => t.status === 'RUNNING').length;
+    document.getElementById('kpiVolToday').textContent = fmtUsd(ts.target_volume_usd || 0, 0);
+    document.getElementById('kpiVolOi').textContent = `OI ${fmtUsd(totOi, 0)}`;
+    document.getElementById('kpiVolSub').innerHTML = `<span>磨损 <b>${(ts.wear_bps||0).toFixed(2)} bp</b></span><span>净损益 <b>${fmtSignUsd(ts.net_pnl_usd||0, 3)}</b></span>`;
+
+    const vb = document.getElementById('volBadge');
+    vb.className = 'pill ' + (runCnt > 0 ? 'on' : 'info');
+    vb.innerHTML = `<span class="dot"></span>${runCnt > 0 ? runCnt + ' 轨运行中' : '就绪待启'}`;
+    document.getElementById('volSplit').textContent = (ts.popdex_volume_usd > 0)
+      ? `${fmtUsd(ts.bulk_volume_usd||0,0)} / ${fmtUsd(ts.arcus_volume_usd||0,0)} / PD ${fmtUsd(ts.popdex_volume_usd||0,0)}`
+      : `${fmtUsd(ts.bulk_volume_usd||0,0)} / ${fmtUsd(ts.arcus_volume_usd||0,0)}`;
+    document.getElementById('volOiCpm').textContent = `${fmtUsd(totOi,0)} · $${Math.round(ts.cpm_usd_per_m||0)}/1M`;
+    document.getElementById('volFx').textContent = `${(vol.usdg_fx_bps>=0?'+':'')}${(vol.usdg_fx_bps||0).toFixed(2)} bp`;
+    document.getElementById('volGuard').textContent = `${(ts.chase_maker_rate_pct||0).toFixed(0)}% · 避让 ${(vol.conflicts||[]).length} 项`;
+
+    document.getElementById('volList').innerHTML = vTasks.map(t => {
+      const cls = t.status === 'RUNNING' ? 'on' : (t.status.startsWith('HALT') ? 'bad' : 'warn');
+      return `<div class="eng-item">
+        <span class="left"><span class="pill ${cls}" style="padding:1px 6px;font-size:10px;">${t.status}</span><b>${t.config.primary_venue}↔${t.config.hedge_venue}</b><span class="muted mono" style="font-size:11px;">${t.config.asset_class==='us_equity'?'RWA 0bp':'Crypto'}</span></span>
+        <span class="mono">${fmtUsd(t.today_target_vol_usd,0)} · ${t.rolling_wear_bps.toFixed(1)}bp</span>
+      </div>`;
+    }).join('');
+
+    // Top 8 eligible spreads radar
+    const topScores = (vol.symbol_scores || []).filter(s => s.eligible).slice(0, 8);
+    document.getElementById('radarBody').innerHTML = topScores.map(s => `
+      <tr>
+        <td><b>${s.symbol}</b> <span class="muted mono" style="font-size:11px;">${s.primary_venue}→${s.hedge_venue}</span></td>
+        <td class="num">${s.primary_spread_bps.toFixed(2)}bp</td>
+        <td class="num">${s.hedge_spread_bps.toFixed(2)}bp</td>
+        <td class="num">${(s.basis_bps>=0?'+':'')}${s.basis_bps.toFixed(2)}bp</td>
+        <td class="num"><span class="pill on">${s.score.toFixed(1)}</span></td>
+      </tr>
+    `).join('') || '<tr><td colspan="5" class="muted">等待盘口数据...</td></tr>';
+  }
+
+  // Render Multi-Chain MEV Liquidation card (HyperEVM + Base)
+  if (updated === 'mev' && mev) {
+    const ov = mev.chains_overview || {};
+    const he = ov.hyperevm || null;
+    const bs = ov.base || null;
+    const listOv = [he, bs].filter(Boolean);
+    const anyAct = listOv.length ? listOv.some(c => c.active) : !!(mev.service && mev.service.active);
+    const liveCnt = listOv.length ? listOv.filter(c => c.live_armed).length : (mev.live_armed ? 1 : 0);
+
+    const mb = document.getElementById('mevBadge');
+    if (!anyAct) {
+      mb.className = 'pill bad';
+      mb.innerHTML = '<span class="dot"></span>离线';
+    } else if (liveCnt >= 2) {
+      mb.className = 'pill on';
+      mb.innerHTML = '<span class="dot"></span>双链 LIVE';
+    } else if (liveCnt === 1) {
+      mb.className = 'pill on';
+      mb.innerHTML = '<span class="dot"></span>1 LIVE · 1 雷达';
+    } else {
+      mb.className = 'pill info';
+      mb.innerHTML = '<span class="dot"></span>双链 SHADOW';
+    }
+
+    const totalClaim = listOv.length
+      ? listOv.reduce((s, c) => s + (c.claimable_usd || 0), 0)
+      : ((mev.onchain && mev.onchain.total_claimable_usd) || 0);
+    const totalLiqs = listOv.length
+      ? listOv.reduce((s, c) => s + (c.liquidations_count || 0), 0)
+      : ((mev.onchain && mev.onchain.liquidations_count) || 0);
+    const totalDebtCnt = listOv.length
+      ? listOv.reduce((s, c) => s + (c.active_debt_borrowers || 0), 0)
+      : ((mev.scanner && mev.scanner.lending && mev.scanner.lending.active_debt_borrowers) || 0);
+    const totalHotCnt = listOv.length
+      ? listOv.reduce((s, c) => s + (c.hot_count || 0), 0)
+      : ((mev.scanner && mev.scanner.lending && mev.scanner.lending.hot_count) || 0);
+
+    document.getElementById('mevProfit').innerHTML =
+      `<span class="${totalClaim > 0 ? 'pos' : ''}">${fmtUsd(totalClaim, 2)}</span> <span class="muted">· ${totalLiqs}笔</span>`;
+    const kpiMevClaimEl = document.getElementById('kpiMevClaim');
+    kpiMevClaimEl.textContent = fmtUsd(totalClaim, 2);
+    kpiMevClaimEl.className = 'big ' + (totalClaim > 0 ? 'pos' : '');
+    document.getElementById('kpiMevMode').textContent = liveCnt >= 2 ? '双链 LIVE →' : (liveCnt === 1 ? '1 LIVE →' : '双链雷达 →');
+    const heGas = he ? `${(he.wallet_native || 0).toFixed(3)} HYPE` : `${((mev.onchain && mev.onchain.wallet_hype) || 0).toFixed(3)} HYPE`;
+    const bsGas = bs ? `${(bs.wallet_native || 0).toFixed(4)} ETH` : '-- ETH';
+    document.getElementById('mevGas').textContent = `${heGas} · ${bsGas}`;
+    document.getElementById('mevWatch').innerHTML =
+      `${totalDebtCnt.toLocaleString()} 仓 <span class="muted">/</span> <span class="warn-c">${totalHotCnt} 高危</span>`;
+
+    const hfs = listOv.filter(c => c.min_hf !== null && c.min_hf !== undefined).sort((a, b) => a.min_hf - b.min_hf);
+    const best = hfs[0];
+    document.getElementById('kpiMevSub').innerHTML =
+      `<span>高危 <b class="warn-c">${totalHotCnt}</b> · ${totalLiqs}笔</span>` +
+      `<span>最低HF <b class="${best && best.min_hf < 1.03 ? 'neg' : ''}">${best ? best.min_hf.toFixed(4) : '--'}</b></span>`;
+    const p50 = (he && he.rpc_p50_ms) || ((mev.scanner && mev.scanner.rpc_p50_ms) || 0);
+    document.getElementById('mevSys').innerHTML = best
+      ? `<span class="${best.min_hf < 1.03 ? 'neg' : 'warn-c'}">${best.min_hf.toFixed(4)}</span> <span class="muted">(${best.label}) · ${p50}ms</span>`
+      : `-- · ${p50}ms`;
+
+    const chainRows = listOv.map(c => {
+      const cls = !c.active ? 'bad' : (c.live_armed ? 'on' : (c.enabled ? 'warn' : 'info'));
+      const lbl = !c.active ? '离线' : (c.live_armed ? 'LIVE' : (c.enabled ? 'DRY' : 'SHADOW'));
+      const hfTxt = c.min_hf ? `MinHF ${c.min_hf.toFixed(4)}` : '扫描中';
+      return `<a href="/mev/?chain=${c.key}" class="eng-item" style="text-decoration:none;">
+        <span class="left"><span class="pill ${cls}" style="padding:1px 6px;font-size:10px;">${lbl}</span><b class="mono">${c.label}</b><span class="muted mono" style="font-size:11px;">${(c.active_debt_borrowers||0).toLocaleString()}仓 · ${c.hot_count||0}高危 · ${hfTxt}</span></span>
+        <span class="mono ${c.claimable_usd>0?'pos':'muted'}">${fmtUsd(c.claimable_usd||0, 2)} →</span>
+      </a>`;
+    });
+    const wlRows = (mev.watchlist || []).slice(0, 4).map(w => {
+      const cls = w.is_ready ? 'bad' : (w.is_hot ? 'warn' : 'info');
+      const lbl = w.is_ready ? 'READY' : (w.is_hot ? '1s高危' : '观察');
+      return `<div class="eng-item">
+        <span class="left"><span class="pill ${cls}" style="padding:1px 6px;font-size:10px;">${lbl}</span><b class="mono">${w.protocol}</b><span class="muted mono" style="font-size:11px;">HF ${w.health_factor.toFixed(4)} · ${fmtUsd(w.debt_usd, 0)}</span></span>
+        <span class="mono pos">~${fmtUsd(w.est_net_profit_usd, 0)}</span>
+      </div>`;
+    });
+    document.getElementById('mevList').innerHTML = [...chainRows, ...wlRows].join('') || '<span class="muted">当前无高危目标</span>';
+  }
+
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshAll(); });
+refreshAll();
+setInterval(refreshAll, 5000);
+</script>
+</body>
+</html>

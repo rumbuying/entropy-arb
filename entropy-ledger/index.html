@@ -1439,11 +1439,13 @@ function renderDailyReport(rep) {
   }
 }
 
+let reportRequest = 0, periodsRequest = 0, dashboardRequest = 0;
 async function loadDailyReport(dateParam) {
+  const id = ++reportRequest;
   if (dateParam) STATE.dailyDate = dateParam;
   const q = encodeURIComponent(STATE.dailyDate || 'today');
   const rep = await fetchJson(`./api/daily-report?date=${q}`);
-  renderDailyReport(rep);
+  if (id === reportRequest) renderDailyReport(rep);
 }
 
 function selectDailyDate(dateParam) {
@@ -1467,30 +1469,32 @@ function jumpToDaily(dateStr) {
 }
 
 async function loadPeriods() {
+  const id = ++periodsRequest;
   const start = document.getElementById('startDate').value;
   const end = document.getElementById('endDate').value;
   const qs = new URLSearchParams({ granularity: STATE.granularity });
   if (start) qs.set('start', start);
   if (end) qs.set('end', end);
   const data = await fetchJson('./api/periods?' + qs.toString());
+  if (id !== periodsRequest) return;
   STATE.periods = data;
   renderCharts(data);
   renderTable(data);
 }
 
 async function loadAll() {
-  try {
-    const [sum, cf, rep] = await Promise.all([
-      fetchJson('./api/summary'),
-      fetchJson('./api/cashflows?limit=100'),
-      fetchJson(`./api/daily-report?date=${encodeURIComponent(STATE.dailyDate || 'today')}`),
-    ]);
-    renderSummary(sum);
-    renderCashFlows(cf.cash_flows || []);
-    renderDailyReport(rep);
-    await loadPeriods();
-  } catch (e) {
-    document.getElementById('footStatus').textContent = '加载失败: ' + e.message;
+  const id = ++dashboardRequest;
+  const panels = await Promise.allSettled([
+    fetchJson('./api/summary').then(s => { if (id === dashboardRequest) renderSummary(s); }),
+    fetchJson('./api/cashflows?limit=100').then(cf => {
+      if (id === dashboardRequest) renderCashFlows(cf.cash_flows || []);
+    }),
+    loadPeriods(),
+    loadDailyReport(),
+  ]);
+  const failed = panels.find(p => p.status === 'rejected');
+  if (id === dashboardRequest && failed) {
+    document.getElementById('footStatus').textContent = '部分数据未更新 · ' + failed.reason.message;
   }
 }
 
