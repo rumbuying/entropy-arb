@@ -130,6 +130,16 @@ pub struct ReplaySummary {
     pub open_m60_bps: f64,
     pub hold_p50_sec: f64,
     pub exit_target_vs_resting_bps: f64,
+    pub io_fills: u64,
+    pub io_exec_net_usd: f64,
+    pub alt_fills: u64,
+    pub alt_exec_net_usd: f64,
+    pub xyz_fills: u64,
+    pub xyz_exec_net_usd: f64,
+    pub arcus_fills: u64,
+    pub arcus_exec_net_usd: f64,
+    pub bulk_fills: u64,
+    pub bulk_exec_net_usd: f64,
 }
 
 fn parse_venue(s: &str) -> Option<VenueId> {
@@ -138,6 +148,8 @@ fn parse_venue(s: &str) -> Option<VenueId> {
         "hl-main" => Some(VenueId::HlMain),
         "hl-xyz" => Some(VenueId::HlXyz),
         "binance-f" => Some(VenueId::BinanceF),
+        "arcus" => Some(VenueId::Arcus),
+        "bulk" => Some(VenueId::Bulk),
         _ => None,
     }
 }
@@ -153,6 +165,8 @@ fn synthetic_spec(venue: VenueId, sym: &str, sample_px: f64, decimals: Option<u3
     let min_base = 10f64.powi(-(sz_dec as i32));
     let (maker_fee, taker_fee) = match venue {
         VenueId::EntropyIo | VenueId::HlXyz => (0.30, 0.90),
+        VenueId::Bulk => (0.0, 3.50),
+        VenueId::Arcus => (1.50, 4.50),
         _ => (1.50, 4.50),
     };
     InstrumentSpec {
@@ -169,7 +183,7 @@ fn synthetic_spec(venue: VenueId, sym: &str, sample_px: f64, decimals: Option<u3
         maker_fee_bps: maker_fee,
         taker_fee_bps: taker_fee,
         max_leverage: 10.0,
-        use_hl_sigfig: true,
+        use_hl_sigfig: matches!(venue, VenueId::EntropyIo | VenueId::HlMain | VenueId::HlXyz),
         tick_tiers: Vec::new(),
     }
 }
@@ -234,6 +248,40 @@ pub fn replay_tape_variant(
             orders.insert(k, ShadowOrders::default());
         }
     }
+    if cfg.track_xyz.enabled {
+        for s in &cfg.track_xyz.symbols {
+            let su = s.to_uppercase();
+            let k = format!("{}:{}", VenueId::HlXyz, su);
+            sym_meta.insert(k.clone(), (su.clone(), TrackKind::XyzSpike, VenueId::HlXyz, None));
+            ledgers.insert(k.clone(), SymbolLedger::new(su, TrackKind::XyzSpike, "hl-xyz", "self-ema", 0.30));
+            signals.insert(k.clone(), SymbolSignalState::default());
+            orders.insert(k, ShadowOrders::default());
+        }
+    }
+    if cfg.track_arcus.enabled {
+        for s in &cfg.track_arcus.symbols {
+            let su = s.to_uppercase();
+            let lsym = cfg.track_arcus.leader_overrides.get(&su).map(|x| x.to_uppercase()).unwrap_or_else(|| su.clone());
+            let k = format!("{}:{}", VenueId::Arcus, su);
+            sym_meta.insert(k.clone(), (su.clone(), TrackKind::ArcusSpike, VenueId::Arcus, Some((VenueId::BinanceF, lsym.clone()))));
+            leader_map.entry((VenueId::BinanceF, lsym)).or_default().push(k.clone());
+            ledgers.insert(k.clone(), SymbolLedger::new(su, TrackKind::ArcusSpike, "arcus", "binance-f", 1.50));
+            signals.insert(k.clone(), SymbolSignalState::default());
+            orders.insert(k, ShadowOrders::default());
+        }
+    }
+    if cfg.track_bulk.enabled {
+        for s in &cfg.track_bulk.symbols {
+            let su = s.to_uppercase();
+            let lsym = cfg.track_bulk.leader_overrides.get(&su).map(|x| x.to_uppercase()).unwrap_or_else(|| su.clone());
+            let k = format!("{}:{}", VenueId::Bulk, su);
+            sym_meta.insert(k.clone(), (su.clone(), TrackKind::BulkMaker, VenueId::Bulk, Some((VenueId::BinanceF, lsym.clone()))));
+            leader_map.entry((VenueId::BinanceF, lsym)).or_default().push(k.clone());
+            ledgers.insert(k.clone(), SymbolLedger::new(su, TrackKind::BulkMaker, "bulk", "binance-f", 0.0));
+            signals.insert(k.clone(), SymbolSignalState::default());
+            orders.insert(k, ShadowOrders::default());
+        }
+    }
 
     let mut exit_gap_sum_bps = 0.0f64;
     let mut exit_gap_cnt = 0u64;
@@ -266,6 +314,8 @@ pub fn replay_tape_variant(
             TrackKind::IoMaker => &cfg.track_io,
             TrackKind::AltSpike => &cfg.track_alt,
             TrackKind::XyzSpike => &cfg.track_xyz,
+            TrackKind::ArcusSpike => &cfg.track_arcus,
+            TrackKind::BulkMaker => &cfg.track_bulk,
         };
         if let Some(so) = orders.get_mut(k) {
             let rejs = so.poll_lifecycle(mb, now, cfg.shadow.order_latency_ms, cfg.shadow.simulate_alo_reject);
@@ -298,13 +348,17 @@ pub fn replay_tape_variant(
             l.last_maker_ask = mb.ask_px;
             l.last_maker_mid = mb.mid;
         }
-        let has_open_inv = pos.qty.abs() >= spec.min_base;
-        let eff_min_ms = if has_open_inv {
+        // Use fast exit cadence ONLY when actually quoting an active reducing exit leg!
+        // Sub-min_notional dust (< $5) is treated as flat by quoter and emits opening quotes;
+        // using 350ms/0.6bp on dust caused massive request-quota burn (e.g. MON dust_wait 5+ req/$v).
+        let is_active_exit = dec.bid.is_some_and(|b| b.reduce_only)
+            || dec.ask.is_some_and(|a| a.reduce_only);
+        let eff_min_ms = if is_active_exit {
             tcfg.exit_min_requote_ms.max(100)
         } else {
             tcfg.min_requote_ms
         };
-        let eff_deadband = if has_open_inv {
+        let eff_deadband = if is_active_exit {
             tcfg.exit_deadband_bps.max(0.1)
         } else {
             tcfg.requote_deadband_bps
@@ -322,7 +376,13 @@ pub fn replay_tape_variant(
             }
             if let Some(sig) = signals.get_mut(k) {
                 sig.record_fill_cooldown(side, now, tcfg.post_fill_cooldown_ms);
-                sig.record_hard_stop(now, cfg.risk.hard_stop_cooldown_sec);
+                sig.disarm();
+                if dec.status_note == "hard_stop_flatten" {
+                    sig.record_hard_stop(now, cfg.risk.hard_stop_cooldown_sec);
+                } else if dec.status_note == "max_hold_flatten" {
+                    sig.record_fill_cooldown(Side::Buy, now, 5_000);
+                    sig.record_fill_cooldown(Side::Sell, now, 5_000);
+                }
             }
             return;
         }
@@ -336,7 +396,7 @@ pub fn replay_tape_variant(
             }
         }
         // Track divergence between ideal exit target price and actual resting exit quote
-        if has_open_inv {
+        if is_active_exit {
             if pos.qty > 0.0 {
                 if let (Some(t), Some(r)) = (dec.ask, &so.ask) {
                     *exit_gap_sum_bps += ((r.price - t.price).abs() / t.price.max(1e-9)) * 1e4;
@@ -377,6 +437,8 @@ pub fn replay_tape_variant(
                                 TrackKind::IoMaker => &cfg.track_io,
                                 TrackKind::AltSpike => &cfg.track_alt,
                                 TrackKind::XyzSpike => &cfg.track_xyz,
+                                TrackKind::ArcusSpike => &cfg.track_arcus,
+                                TrackKind::BulkMaker => &cfg.track_bulk,
                             };
                             if let Some(sig) = signals.get_mut(&k) {
                                 sig.on_leader_tick(bbo.microprice, *ts, tcfg);
@@ -391,11 +453,24 @@ pub fn replay_tape_variant(
                         TrackKind::IoMaker => &cfg.track_io,
                         TrackKind::AltSpike => &cfg.track_alt,
                         TrackKind::XyzSpike => &cfg.track_xyz,
+                        TrackKind::ArcusSpike => &cfg.track_arcus,
+                        TrackKind::BulkMaker => &cfg.track_bulk,
                     };
-                    if let Some((lv, ls)) = leader {
-                        if let Some(lb) = books.get(&(lv, ls)) {
+                    match leader {
+                        Some((lv, ls)) => {
+                            if let Some(lb) = books.get(&(lv, ls)) {
+                                if let Some(sig) = signals.get_mut(&mk) {
+                                    let pre_fair = if sig.ratio_init { lb.microprice * sig.effective_ratio() } else { bbo.mid };
+                                    sig.on_maker_tick(bbo.mid, pre_fair, *ts, true, tcfg);
+                                    sig.update_ratio(bbo.mid, lb.microprice, *ts, tcfg);
+                                }
+                            }
+                        }
+                        None => {
                             if let Some(sig) = signals.get_mut(&mk) {
-                                sig.update_ratio(bbo.mid, lb.microprice, *ts, tcfg);
+                                let pre_fair = sig.self_fair_px();
+                                sig.on_maker_tick(bbo.mid, pre_fair, *ts, false, tcfg);
+                                sig.on_self_mid_tick(bbo.mid, *ts, tcfg);
                             }
                         }
                     }
@@ -426,6 +501,8 @@ pub fn replay_tape_variant(
                         TrackKind::IoMaker => &cfg.track_io,
                         TrackKind::AltSpike => &cfg.track_alt,
                         TrackKind::XyzSpike => &cfg.track_xyz,
+                        TrackKind::ArcusSpike => &cfg.track_arcus,
+                        TrackKind::BulkMaker => &cfg.track_bulk,
                     };
                     if let Some(sig) = signals.get_mut(&mk) {
                         sig.record_fill_cooldown(sf.side, *ts, tcfg.post_fill_cooldown_ms);
@@ -472,6 +549,28 @@ pub fn replay_tape_variant(
         sum.fast_15s_cycles += l.fast_15s_cycles;
         sum.completed_net_pnl_usd += l.completed_cycles_net_pnl_usd;
         sum.exec_total_net_pnl_usd += l.exec_net_pnl_usd();
+        match l.track {
+            TrackKind::IoMaker => {
+                sum.io_fills += l.fill_count;
+                sum.io_exec_net_usd += l.exec_net_pnl_usd();
+            }
+            TrackKind::AltSpike => {
+                sum.alt_fills += l.fill_count;
+                sum.alt_exec_net_usd += l.exec_net_pnl_usd();
+            }
+            TrackKind::XyzSpike => {
+                sum.xyz_fills += l.fill_count;
+                sum.xyz_exec_net_usd += l.exec_net_pnl_usd();
+            }
+            TrackKind::ArcusSpike => {
+                sum.arcus_fills += l.fill_count;
+                sum.arcus_exec_net_usd += l.exec_net_pnl_usd();
+            }
+            TrackKind::BulkMaker => {
+                sum.bulk_fills += l.fill_count;
+                sum.bulk_exec_net_usd += l.exec_net_pnl_usd();
+            }
+        }
         best_cycle = best_cycle.max(l.max_single_cycle_profit_usd);
         opened_tot += l.cycle_opened_notional_total_usd;
         closed15_tot += l.cycle_closed_15s_notional_total_usd;
@@ -544,7 +643,7 @@ pub fn run_ab_replay_cli(cfg: &MmConfig, tape_path: &Path) -> Result<()> {
             r.exit_target_vs_resting_bps,
         );
         println!(
-            "    taker={} q={} thr={} race={} alo_rej={} | req={} req/$v={:.2} | openM5={:+.2} M15={:+.2} M60={:+.2}",
+            "    taker={} q={} thr={} race={} alo_rej={} | req={} req/$v={:.2} | openM5={:+.2} M15={:+.2} M60={:+.2} | io:{}(${:+.3}) alt:{}(${:+.3}) xyz:{}(${:+.3}) arc:{}(${:+.3}) blk:{}(${:+.3})",
             r.taker_fills,
             r.queue_fills,
             r.through_fills,
@@ -555,6 +654,16 @@ pub fn run_ab_replay_cli(cfg: &MmConfig, tape_path: &Path) -> Result<()> {
             r.open_m5_bps,
             r.open_m15_bps,
             r.open_m60_bps,
+            r.io_fills,
+            r.io_exec_net_usd,
+            r.alt_fills,
+            r.alt_exec_net_usd,
+            r.xyz_fills,
+            r.xyz_exec_net_usd,
+            r.arcus_fills,
+            r.arcus_exec_net_usd,
+            r.bulk_fills,
+            r.bulk_exec_net_usd,
         );
     }
     Ok(())
@@ -586,6 +695,10 @@ mod tests {
 
         let mut alt_v23 = cfg.track_alt.clone();
         alt_v23.symbols = vec!["MON".into()];
+        alt_v23.spike_arm_bps = 0.0;
+        alt_v23.soft_time_stop_sec = 0.0;
+        alt_v23.max_hold_sec = 0.0;
+        alt_v23.spike_entry_offset_bps = 7.0;
         alt_v23.exit_target_edge_bps = -0.50;
         alt_v23.exit_urgency_extra_bps = 1.0;
         alt_v23.step_inside_spread_bps = 0.60;
@@ -594,7 +707,7 @@ mod tests {
         sh.cancel_latency_ms = 18;
         sh.simulate_alo_reject = true;
 
-        let res = replay_tape_variant("v2.3_mon_spike", &events, &cfg, None, Some(alt_v23), Some(sh));
+        let res = replay_tape_variant("v2.3_mon_spike", &events, &cfg, None, Some(alt_v23.clone()), Some(sh));
         assert!(res.fills >= 2, "expected open+close fills on spike-revert tape, got {}", res.fills);
         assert_eq!(res.completed_cycles, 1);
         assert_eq!(res.win_cycles, 1);
@@ -604,7 +717,7 @@ mod tests {
         let mut falling = events[..11].to_vec();
         falling.push(TapeEvent::Bbo { ts: 5_000, v: "hl-main".into(), s: "MON".into(),
             bid: 101.3, bsz: 2.0, ask: 101.4, asz: 2.0 });
-        let stopped = replay_tape_variant("stop", &falling, &cfg, None, None, None);
+        let stopped = replay_tape_variant("stop", &falling, &cfg, None, Some(alt_v23), None);
         assert_eq!(stopped.taker_fills, 1);
         assert!(stopped.exec_total_net_pnl_usd < -1.0);
     }
@@ -649,6 +762,43 @@ mod tests {
         assert_eq!(last.qty, 3.0);
         assert!(so.ask.is_none());
     }
+
+    #[test]
+    fn sub_half_min_notional_dust_preserves_resting_exit_and_never_uses_fast_opening_cadence() {
+        use crate::quoter::QuoteSideTarget;
+        use crate::sim::ShadowOrder;
+        let cfg: MmConfig = toml::from_str(include_str!("../../../config/mm.toml")).unwrap();
+        let spec = synthetic_spec(VenueId::HlMain, "MON", 0.00885, Some(0));
+        let bbo = BboSnapshot {
+            bid_px: 0.008853, bid_sz: 20_000.0, ask_px: 0.008856, ask_sz: 20_000.0,
+            microprice: 0.0088545, mid: 0.0088545, spread_bps: 3.39, ofi: 0.0, last_update_us: 1_000_000,
+        };
+        // Dust position: 536 MON (~$4.75 < $5.00 = min_notional * 0.5) -> quoter treats as flat & proposes opening Ask!
+        let mut alt_open = cfg.track_alt.clone();
+        alt_open.spike_arm_bps = 0.0;
+        let pos = crate::quoter::PositionView { qty: 536.0, avg_entry_px: 0.008678, open_ts_ms: 100 };
+        let dec = compute_quote(
+            2_000, &bbo, None, &spec, &SymbolSignalState::default(),
+            pos, 4.75, false, false, &alt_open, &cfg.risk,
+        );
+        // Verify neither leg is reduce_only -> engine MUST keep idle 4500ms/6.0bp cadence, NOT 350ms/0.6bp!
+        assert!(!dec.bid.is_some_and(|b| b.reduce_only) && !dec.ask.is_some_and(|a| a.reduce_only));
+        assert!(dec.ask.is_some() && !dec.ask.unwrap().reduce_only);
+
+        // If a resting reduce_only exit remainder (536 MON) is still on book, sync_quotes MUST preserve it
+        // instead of overwriting it with an opening Ask!
+        let mut so = ShadowOrders::default();
+        so.ask = Some(ShadowOrder {
+            side: Side::Sell, price: 0.008662, qty: 536.0, reduce_only: true, placed_ts_ms: 100,
+            queue_ahead_qty: 0.0, alo_validated: true, cancel_effective_at_ms: None,
+        });
+        so.sync_quotes(&dec, &bbo, &spec, pos.qty, 2_000, cfg.track_alt.min_requote_ms, cfg.track_alt.requote_deadband_bps, &cfg.shadow);
+        let ask = so.ask.as_ref().expect("resting reduce_only dust remainder must survive");
+        assert!(ask.reduce_only);
+        assert_eq!(ask.qty, 536.0);
+        assert_eq!(ask.placed_ts_ms, 100);
+        let _ = QuoteSideTarget { price: 0.0, qty: 0.0, reduce_only: false };
+    }
 }
 
 #[cfg(test)]
@@ -658,8 +808,10 @@ mod flow_tests {
 
     #[test]
     fn thin_alt_market_pauses_entries_but_never_blocks_reductions() {
-        let cfg: MmConfig = toml::from_str(include_str!("../../../config/mm.toml")).unwrap();
-        let tuned = cfg.for_shadow().unwrap();
+        let mut cfg: MmConfig = toml::from_str(include_str!("../../../config/mm.toml")).unwrap();
+        cfg.shadow.profile.as_mut().unwrap().alt_flow_window_sec = 60;
+        let mut tuned = cfg.for_shadow().unwrap();
+        tuned.track_alt.spike_arm_bps = 0.0;
         assert_eq!(cfg.shadow.alt_flow, None);
         assert_eq!(tuned.shadow.alt_flow, Some((60_000, 75.0)));
         let spec = synthetic_spec(VenueId::HlMain, "MON", 1.0, Some(0));

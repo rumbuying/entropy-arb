@@ -88,6 +88,8 @@
   .tag.io { background:var(--purple-soft); color:var(--purple); }
   .tag.alt { background:var(--blue-soft); color:var(--blue); }
   .tag.xyz { background:var(--accent-soft); color:var(--accent); }
+  .tag.arcus { background:var(--yellow-soft); color:var(--yellow); }
+  .tag.bulk { background:var(--green-soft); color:var(--green); }
   .tag.buy { background:var(--green-soft); color:var(--green); }
   .tag.sell { background:var(--red-soft); color:var(--red); }
   .banner {
@@ -116,7 +118,7 @@
 
 <main>
   <div id="modeBanner" class="banner">
-    <span><b>双轨 Maker 做市</b> · io 跟踪 xyz 报价，HL 主网跟踪 Binance 报价。</span>
+    <span><b>多所纯 Maker / 脉冲做市</b> · HL (io / main / xyz) + Arcus 脉冲 + Bulk 0费做市（Shadow 只读录盘）。</span>
     <span id="liveHint" class="mono muted">等待引擎状态</span>
   </div>
 
@@ -160,11 +162,14 @@
 
   <div class="card">
     <div class="card-title">
-      <span>双轨实时盘口、报价与微结构监控矩阵</span>
+      <span>多所实时盘口、报价与微结构监控矩阵</span>
       <div class="tabs">
         <button class="tab active" onclick="setFilter('all', this)">全部</button>
-        <button class="tab" onclick="setFilter('io-maker', this)">Track 1 · io↔xyz (0.3bp)</button>
-        <button class="tab" onclick="setFilter('alt-spike', this)">Track 2 · HL接针 (1.5bp)</button>
+        <button class="tab" onclick="setFilter('io-maker', this)">io (0.3bp)</button>
+        <button class="tab" onclick="setFilter('alt-spike', this)">HL接针 (1.5bp)</button>
+        <button class="tab" onclick="setFilter('xyz-spike', this)">xyz接针 (0.3bp)</button>
+        <button class="tab" onclick="setFilter('arcus-spike', this)">Arcus接针 (1.5bp)</button>
+        <button class="tab" onclick="setFilter('bulk-maker', this)">Bulk (0bp)</button>
       </div>
     </div>
     <div class="scroll">
@@ -284,13 +289,23 @@ function renderChart(curve) {
   document.getElementById('curveMeta').textContent = `${curve.length} 点 · 区间 [${fmtSign(Math.min(...vals),2)}, ${fmtSign(Math.max(...vals),2)}]`;
 }
 
+function trackTagInfo(track) {
+  switch (track) {
+    case 'io-maker': return ['io', 'io↔xyz', 'Track 1 · io:* 纯 Maker (0.30bp)'];
+    case 'alt-spike': return ['alt', 'HL接针', 'Track 2 · HL Main 外盘接针 (1.50bp)'];
+    case 'xyz-spike': return ['xyz', 'xyz接针', 'Track 3 · xyz:* 脉冲接针 (0.30bp)'];
+    case 'arcus-spike': return ['arcus', 'Arcus接针', 'Track 4 · Arcus 脉冲接针 (1.50bp · Shadow)'];
+    case 'bulk-maker': return ['bulk', 'Bulk 0bp', 'Track 5 · Bulk 0费 Maker (0.00bp · Shadow)'];
+    default: return ['alt', track, track];
+  }
+}
+
 function renderSymbols(syms) {
   const rows = syms.filter(s => curFilter === 'all' || s.track === curFilter);
   rows.sort((a, b) => (b.fill_count - a.fill_count) || (b.trades_seen - a.trades_seen) || (b.spread_bps - a.spread_bps));
   document.getElementById('symBody').innerHTML = rows.map(s => {
-    const tcls = s.track === 'io-maker' ? 'io' : (s.track === 'xyz-spike' ? 'xyz' : 'alt');
-    const tlbl = s.track === 'io-maker' ? 'io↔xyz' : (s.track === 'xyz-spike' ? 'xyz接针' : 'HL接针');
-    const stCls = (s.status === 'quoting' || s.status === 'spike_net' || s.status === 'unloading_inv') ? 'on' : (s.status.includes('toxic') || s.status.includes('cd') ? 'warn' : '');
+    const [tcls, tlbl] = trackTagInfo(s.track);
+    const stCls = (s.status === 'quoting' || s.status === 'spike_net' || s.status === 'spike_armed' || s.status === 'unloading_inv') ? 'on' : (s.status.includes('toxic') || s.status.includes('cd') ? 'warn' : '');
     const dust = s.status === 'dust_resting' || s.status === 'dust_wait';
     const statusText = s.status === 'thin_market' ? '双向成交不足' : s.status === 'dust_resting' ? '小额余单挂单中' : (s.status === 'dust_wait' ? '小额仓位待减仓' : s.status);
     const digits = Math.abs(s.notional_usd) < 1 ? 4 : (Math.abs(s.notional_usd) < 10 ? 2 : 0);
@@ -376,11 +391,7 @@ async function refresh() {
 
     // Track cards (active tracks only)
     document.getElementById('trackCards').innerHTML = (st.tracks || []).filter(t => t.symbols_loaded > 0).map(t => {
-      const title = t.track === 'io-maker'
-        ? 'Track 1 · io:* 纯 Maker (0.30bp)'
-        : (t.track === 'xyz-spike'
-          ? 'Track 3 · xyz:* 薄盘接针 (0.30bp)'
-          : 'Track 2 · HL Main 外盘接针 (1.50bp)');
+      const [,, title] = trackTagInfo(t.track);
       return `<div class="card">
         <div class="card-title">
           <span>${title}</span>
@@ -400,10 +411,12 @@ async function refresh() {
 
     const fills = d.fills || [];
     document.getElementById('fillCntNote').textContent = `最近 ${fills.length} 笔`;
-    document.getElementById('fillBody').innerHTML = fills.map(f => `
+    document.getElementById('fillBody').innerHTML = fills.map(f => {
+      const [ftcls, ftlbl] = trackTagInfo(f.track);
+      return `
       <tr>
         <td class="mono">${fmtTime(f.ts_ms)}</td>
-        <td><span class="tag ${f.track==='io-maker'?'io':(f.track==='xyz-spike'?'xyz':'alt')}">${f.track==='io-maker'?'io↔xyz':(f.track==='xyz-spike'?'xyz接针':'HL接针')}</span></td>
+        <td><span class="tag ${ftcls}">${ftlbl}</span></td>
         <td class="mono"><b>${f.symbol}</b></td>
         <td><span class="tag ${f.side==='BUY'?'buy':'sell'}">${f.side}</span></td>
         <td class="num">${fmtPx(f.price)}</td>
@@ -413,7 +426,7 @@ async function refresh() {
         <td class="num">${f.hold_sec != null ? f.hold_sec.toFixed(1)+'s' : '--'}</td>
         <td class="num ${f.rpnl_usd>=0?'pos':'neg'}">${f.rpnl_usd ? fmtSign(f.rpnl_usd, 3) : '--'}</td>
       </tr>
-    `).join('') || '<tr><td colspan="10" class="muted">等待真实逐笔成交触发仿真成交...</td></tr>';
+    `; }).join('') || '<tr><td colspan="10" class="muted">等待真实逐笔成交触发仿真成交...</td></tr>';
   } catch (e) {}
 }
 refresh();

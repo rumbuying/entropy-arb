@@ -19,7 +19,6 @@ pub struct LiveRestingOrder {
     pub orig_qty: f64,
     pub rem_qty: f64,
     pub filled_qty: f64,
-    #[allow(dead_code)]
     pub reduce_only: bool,
     pub status: LiveSlotStatus,
     pub cancel_sent_ms: i64,
@@ -95,23 +94,37 @@ impl LiveOrders {
     }
 
     /// Mark an open order as `Canceling` WITHOUT deleting the local record before exchange confirmation.
-    /// Returns `Some(cloid)` if a cancel request should be dispatched.
-    pub fn begin_cancel(&mut self, side: Side, now_ms: i64, retry_after_ms: i64) -> Option<String> {
+    /// Returns `Some((order_id, cloid))` if a cancel request should be dispatched.
+    pub fn begin_cancel(
+        &mut self,
+        side: Side,
+        now_ms: i64,
+        retry_after_ms: i64,
+    ) -> Option<(String, String)> {
         let ord = self.slot_mut(side).as_mut()?;
         if ord.status == LiveSlotStatus::Canceling && now_ms - ord.cancel_sent_ms < retry_after_ms {
             return None;
         }
         ord.status = LiveSlotStatus::Canceling;
         ord.cancel_sent_ms = now_ms;
-        Some(ord.cloid.clone())
+        Some((ord.order_id.clone(), ord.cloid.clone()))
     }
 
     /// Process exchange cancel outcome:
     /// - `Ok(())`: exchange confirmed canceled (or already absent) -> remove slot cleanly.
     /// - `Err(_)`: keep slot in `Canceling` and set `needs_reconcile = true` so watchdog verifies truth!
-    pub fn on_cancel_ack(&mut self, side: Side, cloid: &str, result: Result<(), &str>) {
+    pub fn on_cancel_ack(
+        &mut self,
+        side: Side,
+        order_id: &str,
+        cloid: &str,
+        result: Result<(), &str>,
+    ) {
         let slot = self.slot_mut(side);
-        let matches = slot.as_ref().map(|o| o.cloid == cloid).unwrap_or(false);
+        let matches = slot
+            .as_ref()
+            .map(|o| o.matches_id(order_id, cloid))
+            .unwrap_or(false);
         if !matches {
             return;
         }
@@ -189,6 +202,14 @@ pub struct VenueHealth {
     pub reconciled: bool,
     pub pending_cancel_all: bool,
     pub freeze_reason: Option<String>,
+    /// Local timestamp (ms) of the last watchdog reconcile attempt (prevents 250ms HTTP storms).
+    pub last_reconcile_attempt_ms: i64,
+    /// Local timestamp (ms) of the last watchdog emergency cancel-all attempt.
+    pub last_cancel_all_attempt_ms: i64,
+    /// Local clock (us) right BEFORE the last authoritative position snapshot request was sent.
+    /// Any WS fill with `recv_ts_us <= last_pos_reconcile_start_us` was already buffered before
+    /// the position snapshot and must not be double-applied to `ledger.qty`.
+    pub last_pos_reconcile_start_us: i64,
 }
 
 impl Default for VenueHealth {
@@ -199,6 +220,9 @@ impl Default for VenueHealth {
             reconciled: false,
             pending_cancel_all: false,
             freeze_reason: Some("boot_reconciling".into()),
+            last_reconcile_attempt_ms: 0,
+            last_cancel_all_attempt_ms: 0,
+            last_pos_reconcile_start_us: 0,
         }
     }
 }
@@ -253,8 +277,59 @@ impl LiveOmsGuard {
                 } else {
                     Some("boot_reconciling".into())
                 },
+                last_reconcile_attempt_ms: 0,
+                last_cancel_all_attempt_ms: 0,
+                last_pos_reconcile_start_us: 0,
             },
         );
+    }
+
+    pub fn can_attempt_reconcile(&self, venue: VenueId, now_ms: i64, cooldown_ms: i64) -> bool {
+        self.venues
+            .get(&venue)
+            .map(|vh| {
+                vh.last_reconcile_attempt_ms == 0
+                    || now_ms - vh.last_reconcile_attempt_ms >= cooldown_ms
+            })
+            .unwrap_or(true)
+    }
+
+    pub fn mark_reconcile_attempt(&mut self, venue: VenueId, now_ms: i64) {
+        self.venues.entry(venue).or_default().last_reconcile_attempt_ms = now_ms;
+    }
+
+    pub fn can_attempt_cancel_all(&self, venue: VenueId, now_ms: i64, cooldown_ms: i64) -> bool {
+        self.venues
+            .get(&venue)
+            .map(|vh| {
+                vh.last_cancel_all_attempt_ms == 0
+                    || now_ms - vh.last_cancel_all_attempt_ms >= cooldown_ms
+            })
+            .unwrap_or(true)
+    }
+
+    pub fn mark_cancel_all_attempt(&mut self, venue: VenueId, now_ms: i64) {
+        self.venues.entry(venue).or_default().last_cancel_all_attempt_ms = now_ms;
+    }
+
+    pub fn record_pos_reconcile_start(&mut self, venue: VenueId, snap_start_us: i64) {
+        let vh = self.venues.entry(venue).or_default();
+        if snap_start_us > vh.last_pos_reconcile_start_us {
+            vh.last_pos_reconcile_start_us = snap_start_us;
+        }
+    }
+
+    /// Returns `false` if this WS fill was already received locally BEFORE the last authoritative
+    /// position snapshot request was sent (meaning `restore_exchange_position` already applied it).
+    pub fn should_apply_fill_to_ledger(&self, venue: VenueId, recv_ts_us: i64) -> bool {
+        let Some(vh) = self.venues.get(&venue) else {
+            return true;
+        };
+        if recv_ts_us > 0 && vh.last_pos_reconcile_start_us > 0 {
+            recv_ts_us > vh.last_pos_reconcile_start_us
+        } else {
+            true
+        }
     }
 
     pub fn on_market_stream_down(&mut self, venue: VenueId) {
@@ -309,39 +384,17 @@ impl LiveOmsGuard {
         Ok(())
     }
 
-    /// Reconcile local `live_orders` and open positions against authoritative exchange snapshots.
-    /// - Restores exact open orders for configured symbols on `venue`.
-    /// - Flags any duplicate-side or unmanaged open orders for immediate cancellation.
-    /// - Marks venue reconciled ONLY once `orphan_orders_to_cancel` is empty (or after caller cancels them).
-    pub fn apply_exchange_reconcile(
+    /// Lightweight order-only reconcile: rebuilds `live_orders` from authoritative `frontendOpenOrders`
+    /// WITHOUT touching `ledger.qty` (eliminating WS fill vs REST position double-count races on
+    /// routine ALO `WouldCross` / cancel-retry order checks!).
+    pub fn apply_open_orders_reconcile(
         &mut self,
         venue: VenueId,
         managed_symbols: &HashSet<String>,
-        snap: &AccountSnapshot,
         open_orders: &[HlOpenOrder],
         live_orders: &mut HashMap<String, LiveOrders>,
-        mut apply_position: impl FnMut(&str, f64, f64),
     ) -> ReconcileReport {
         let mut rep = ReconcileReport::default();
-
-        // 1. Sync authoritative positions for all managed symbols on this venue (0 if absent from snap)
-        let mut pos_map: HashMap<String, (f64, f64)> = HashMap::new();
-        for p in &snap.positions {
-            let su = p.symbol.to_uppercase();
-            if managed_symbols.contains(&su) && p.size.abs() > 1e-12 {
-                pos_map.insert(su, (p.size, p.entry_px.unwrap_or(0.0)));
-            }
-        }
-        for sym in managed_symbols {
-            if let Some(&(sz, epx)) = pos_map.get(sym) {
-                apply_position(sym, sz, epx);
-                rep.positions_restored += 1;
-            } else {
-                apply_position(sym, 0.0, 0.0);
-            }
-        }
-
-        // 2. Rebuild live_orders cleanly for this venue from authoritative exchange open orders
         for sym in managed_symbols {
             let k = format!("{}:{}", venue, sym);
             let lo = live_orders.entry(k).or_default();
@@ -352,14 +405,12 @@ impl LiveOmsGuard {
         for oo in open_orders {
             let su = oo.symbol.to_uppercase();
             if !managed_symbols.contains(&su) {
-                // Never touch orders for symbols managed by other strategies (e.g. perp-arb-rs)!
                 continue;
             }
             let k = format!("{}:{}", venue, su);
             let lo = live_orders.entry(k).or_default();
             let slot = lo.slot_mut(oo.side);
             if slot.is_some() {
-                // More than 1 resting order on same side -> schedule duplicate for cancel
                 rep.orphan_orders_to_cancel.push((
                     su,
                     oo.order_id.clone(),
@@ -378,6 +429,45 @@ impl LiveOmsGuard {
                 rec.filled_qty = (rec.orig_qty - rec.rem_qty).max(0.0);
                 *slot = Some(rec);
                 rep.orders_restored += 1;
+            }
+        }
+        rep
+    }
+
+    /// Reconcile local `live_orders` and open positions against authoritative exchange snapshots.
+    /// - Restores exact open orders for configured symbols on `venue`.
+    /// - Flags any duplicate-side or unmanaged open orders for immediate cancellation.
+    /// - Marks venue reconciled ONLY once `orphan_orders_to_cancel` is empty (or after caller cancels them).
+    pub fn apply_exchange_reconcile(
+        &mut self,
+        venue: VenueId,
+        managed_symbols: &HashSet<String>,
+        snap: &AccountSnapshot,
+        open_orders: &[HlOpenOrder],
+        live_orders: &mut HashMap<String, LiveOrders>,
+        mut apply_position: impl FnMut(&str, f64, f64),
+    ) -> ReconcileReport {
+        let mut rep = self.apply_open_orders_reconcile(
+            venue,
+            managed_symbols,
+            open_orders,
+            live_orders,
+        );
+
+        // Sync authoritative positions for all managed symbols on this venue (0 if absent from snap)
+        let mut pos_map: HashMap<String, (f64, f64)> = HashMap::new();
+        for p in &snap.positions {
+            let su = p.symbol.to_uppercase();
+            if managed_symbols.contains(&su) && p.size.abs() > 1e-12 {
+                pos_map.insert(su, (p.size, p.entry_px.unwrap_or(0.0)));
+            }
+        }
+        for sym in managed_symbols {
+            if let Some(&(sz, epx)) = pos_map.get(sym) {
+                apply_position(sym, sz, epx);
+                rep.positions_restored += 1;
+            } else {
+                apply_position(sym, 0.0, 0.0);
             }
         }
 
@@ -463,12 +553,13 @@ mod tests {
         ));
 
         // 1. Begin cancel -> slot stays present in Canceling state
-        let cloid = lo.begin_cancel(Side::Sell, 5000, 1000).unwrap();
+        let (oid, cloid) = lo.begin_cancel(Side::Sell, 5000, 1000).unwrap();
+        assert_eq!(oid, "202");
         assert_eq!(cloid, "0xdef");
         assert_eq!(lo.ask.as_ref().unwrap().status, LiveSlotStatus::Canceling);
 
         // 2. Cancel HTTP call FAILS -> slot MUST NOT be deleted; needs_reconcile flagged!
-        lo.on_cancel_ack(Side::Sell, "0xdef", Err("timeout"));
+        lo.on_cancel_ack(Side::Sell, "202", "0xdef", Err("timeout"));
         assert!(lo.ask.is_some());
         assert!(lo.needs_reconcile);
 
@@ -478,10 +569,44 @@ mod tests {
         assert!((lo.ask.as_ref().unwrap().rem_qty - 1.5).abs() < 1e-9);
 
         // 4. Retry cancel succeeds -> slot cleared cleanly!
-        let cloid2 = lo.begin_cancel(Side::Sell, 6500, 1000).unwrap();
+        let (oid2, cloid2) = lo.begin_cancel(Side::Sell, 6500, 1000).unwrap();
+        assert_eq!(oid2, "202");
         assert_eq!(cloid2, "0xdef");
-        lo.on_cancel_ack(Side::Sell, "0xdef", Ok(()));
+        lo.on_cancel_ack(Side::Sell, "202", "0xdef", Ok(()));
         assert!(lo.ask.is_none());
+    }
+
+    #[test]
+    fn test_cancel_ack_works_for_restored_order_with_empty_cloid_and_fill_reconcile_fence() {
+        let mut lo = LiveOrders::default();
+        lo.bid = Some(LiveRestingOrder::new_open(
+            "77701".into(),
+            String::new(),
+            Side::Buy,
+            100.0,
+            1.0,
+            false,
+        ));
+        let (oid, cloid) = lo.begin_cancel(Side::Buy, 1_000, 1_000).unwrap();
+        assert_eq!(oid, "77701");
+        assert!(cloid.is_empty());
+        lo.on_cancel_ack(Side::Buy, &oid, &cloid, Ok(()));
+        assert!(lo.bid.is_none());
+
+        let mut guard = LiveOmsGuard::default();
+        guard.register_venue(VenueId::EntropyIo, true);
+        guard.record_pos_reconcile_start(VenueId::EntropyIo, 5_000_000);
+        // Buffered WS fill received before snapshot request MUST NOT be double-applied
+        assert!(!guard.should_apply_fill_to_ledger(VenueId::EntropyIo, 4_999_500));
+        assert!(!guard.should_apply_fill_to_ledger(VenueId::EntropyIo, 5_000_000));
+        // Fresh WS fill received after snapshot request MUST be applied
+        assert!(guard.should_apply_fill_to_ledger(VenueId::EntropyIo, 5_000_001));
+
+        // Cooldown prevents 250ms reconcile/cancel storms
+        assert!(guard.can_attempt_reconcile(VenueId::EntropyIo, 10_000, 2_000));
+        guard.mark_reconcile_attempt(VenueId::EntropyIo, 10_000);
+        assert!(!guard.can_attempt_reconcile(VenueId::EntropyIo, 10_250, 2_000));
+        assert!(guard.can_attempt_reconcile(VenueId::EntropyIo, 12_000, 2_000));
     }
 
     #[test]

@@ -197,6 +197,8 @@ pub struct ArcusAdapter {
     order_pacer: Mutex<ArcusPacer>,
     /// Whether native `/v1/modifyOrder` works; auto-falls back to cancel+place if 404/405
     modify_supported: Arc<AtomicBool>,
+    /// Opt-in public `trades` WS subscription (used by `hl-mm` shadow fill simulator).
+    subscribe_trades: bool,
 }
 
 impl ArcusAdapter {
@@ -227,7 +229,13 @@ impl ArcusAdapter {
             last_ts_ns: AtomicI64::new(0),
             order_pacer: Mutex::new(ArcusPacer::new()),
             modify_supported: Arc::new(AtomicBool::new(true)),
+            subscribe_trades: false,
         }
+    }
+
+    pub fn with_public_trades(mut self, enabled: bool) -> Self {
+        self.subscribe_trades = enabled;
+        self
     }
 
     fn record_rate_limit_at(&self, now: Instant, val: &Value) {
@@ -473,7 +481,9 @@ impl ArcusAdapter {
         shutdown: watch::Receiver<bool>,
     ) {
         self.spawn_public_ws(market_tx.clone(), shutdown.clone());
-        self.spawn_funding_poller(market_tx, funding_poll_sec, shutdown.clone());
+        if funding_poll_sec > 0 {
+            self.spawn_funding_poller(market_tx, funding_poll_sec, shutdown.clone());
+        }
         if let (Some(_), Some(ptx)) = (&self.signer, private_tx) {
             self.spawn_private_ws(ptx, shutdown.clone());
             self.spawn_dms(shutdown);
@@ -517,6 +527,16 @@ impl ArcusAdapter {
                             });
                             if sink.send(Message::Text(sub.to_string())).await.is_err() {
                                 break;
+                            }
+                            if this.subscribe_trades {
+                                let tsub = json!({
+                                    "type": "subscribe",
+                                    "channel": "trades",
+                                    "id": m
+                                });
+                                if sink.send(Message::Text(tsub.to_string())).await.is_err() {
+                                    break;
+                                }
                             }
                         }
                         this.public_ready.store(true, Ordering::SeqCst);
@@ -601,6 +621,49 @@ impl ArcusAdapter {
     ) -> Option<String> {
         let t = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let ch = msg.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+        if ch == "trades" && t == "channel_data" {
+            let mname = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let sym = self.market_to_sym.read().get(mname).cloned()?;
+            let recv_ts = now_us();
+            if let Some(arr) = msg.get("contents").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let side = match item.get("side").and_then(|v| v.as_str()).unwrap_or("") {
+                        "BUY" | "buy" | "B" => Side::Buy,
+                        "SELL" | "sell" | "A" | "S" => Side::Sell,
+                        _ => continue,
+                    };
+                    let price = item
+                        .get("price")
+                        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .unwrap_or(0.0);
+                    let qty = item
+                        .get("size")
+                        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .unwrap_or(0.0);
+                    let raw_ts = item
+                        .get("timestamp")
+                        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .unwrap_or(recv_ts);
+                    let ts_ms = if raw_ts >= 10_000_000_000_000 {
+                        raw_ts / 1000
+                    } else {
+                        raw_ts
+                    };
+                    if price > 0.0 && qty > 0.0 {
+                        let _ = market_tx.send(MarketEvent::Trade {
+                            venue: VenueId::Arcus,
+                            symbol: sym.clone(),
+                            side,
+                            price,
+                            qty,
+                            ts_ms,
+                            recv_ts_us: recv_ts,
+                        });
+                    }
+                }
+            }
+            return None;
+        }
         if ch != "l2OrderbookUpdates" {
             return None;
         }
@@ -2275,5 +2338,39 @@ mod tests {
         assert!(!adp.acquire_order_slot_at(t1 + Duration::from_secs(10), true));
         // Next single slot succeeds cleanly after 10.5s drip spacing
         assert!(adp.acquire_order_slot_at(t1 + Duration::from_millis(10_600), false));
+    }
+
+    #[test]
+    fn test_arcus_public_trade_frame_parsing() {
+        let books = Arc::new(RwLock::new(HashMap::new()));
+        let specs = Arc::new(RwLock::new(HashMap::new()));
+        let adp = ArcusAdapter::new(None, books, specs).with_public_trades(true);
+        adp.market_to_sym.write().insert("ENA-USD".into(), "ENA".into());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut seq_map = HashMap::new();
+        let frame = json!({
+            "type": "channel_data",
+            "channel": "trades",
+            "id": "ENA-USD",
+            "contents": [{
+                "marketDisplayName": "ENA-USD",
+                "side": "SELL",
+                "price": "0.1277",
+                "size": "39.93735",
+                "timestamp": 1798354691532673i64
+            }]
+        });
+        assert!(adp.handle_public_msg(&frame, &mut seq_map, &tx).is_none());
+        match rx.try_recv().expect("expected MarketEvent::Trade") {
+            MarketEvent::Trade { venue, symbol, side, price, qty, ts_ms, .. } => {
+                assert_eq!(venue, VenueId::Arcus);
+                assert_eq!(symbol, "ENA");
+                assert_eq!(side, Side::Sell);
+                assert!((price - 0.1277).abs() < 1e-9);
+                assert!((qty - 39.93735).abs() < 1e-9);
+                assert_eq!(ts_ms, 1798354691532);
+            }
+            other => panic!("unexpected event {:?}", other),
+        }
     }
 }

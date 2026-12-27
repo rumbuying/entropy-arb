@@ -549,6 +549,8 @@ pub struct EquityLogRecord<'a> {
     pub io_pnl_usd: f64,
     pub alt_pnl_usd: f64,
     pub xyz_pnl_usd: f64,
+    pub arcus_pnl_usd: f64,
+    pub bulk_pnl_usd: f64,
 }
 
 pub fn cst_day_key(ts_ms: i64) -> String {

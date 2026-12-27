@@ -13,6 +13,11 @@ pub struct MmConfig {
     pub track_alt: TrackConfig,
     #[serde(default = "default_disabled_track")]
     pub track_xyz: TrackConfig,
+    /// Optional Shadow-only multi-venue tracks (Arcus event-driven spike + Bulk 0.00bp Maker)
+    #[serde(default = "default_disabled_track")]
+    pub track_arcus: TrackConfig,
+    #[serde(default = "default_disabled_track")]
+    pub track_bulk: TrackConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -127,6 +132,23 @@ pub struct TrackConfig {
     pub min_half_spread_bps: f64,
     #[serde(default = "default_spike_offset")]
     pub spike_entry_offset_bps: f64,
+    /// Event-driven spike arming threshold (bps) matching `0x7ec66f20`:
+    /// `0.0` = legacy 24/7 resting outer net; `> 0.0` = 0 resting orders in quiet time (`spike_standby`),
+    /// arms ONLY the fade side when a sudden `>= spike_arm_bps` dislocation/burst occurs!
+    #[serde(default)]
+    pub spike_arm_bps: f64,
+    /// Duration (ms) a fade side remains armed after a spike trigger fires.
+    #[serde(default = "default_spike_arm_ttl_ms")]
+    pub spike_arm_ttl_ms: i64,
+    /// Per-track Tier-1 profit-lock Taker exit timer (seconds, e.g. `15.0` on spike tracks):
+    /// if `hold_sec >= soft_time_stop_sec && upnl_bps >= taker_fee_bps`, lock profit immediately.
+    /// `<= 0.0` disables.
+    #[serde(default)]
+    pub soft_time_stop_sec: f64,
+    /// Per-track hard Taker time-stop (seconds, e.g. `30.0` on spike tracks matching `0x7ec66f20`;
+    /// `0.0` falls back to `risk.max_hold_sec`, keeping `io-maker` 100% pure Maker).
+    #[serde(default)]
+    pub max_hold_sec: f64,
     #[serde(default = "default_exit_edge")]
     pub exit_target_edge_bps: f64,
     /// Additional monotonic exit aggressiveness (in bps) applied as `exit_urgency: 0 -> 1`
@@ -184,6 +206,7 @@ fn default_queue_frac() -> f64 { 1.0 }
 fn default_trade_through_cap() -> f64 { 1.0 }
 fn default_tape_max_mb() -> u64 { 64 }
 fn default_spike_offset() -> f64 { 9.0 }
+fn default_spike_arm_ttl_ms() -> i64 { 8_000 }
 fn default_exit_edge() -> f64 { 0.40 }
 fn default_exit_urgency_extra() -> f64 { 1.0 }
 fn default_exit_min_requote_ms() -> i64 { 400 }
@@ -200,6 +223,10 @@ fn default_disabled_track() -> TrackConfig {
         min_entry_spread_bps: 0.0,
         min_half_spread_bps: 0.80,
         spike_entry_offset_bps: 7.5,
+        spike_arm_bps: 0.0,
+        spike_arm_ttl_ms: 8_000,
+        soft_time_stop_sec: 0.0,
+        max_hold_sec: 0.0,
         exit_target_edge_bps: 0.40,
         exit_urgency_extra_bps: 1.0,
         exit_min_requote_ms: 400,

@@ -94,6 +94,8 @@ pub struct BulkAdapter {
     /// Tracks ONLY orders created by `perp-arb-rs` (`order_id -> (canonical_symbol, client_order_id)`).
     /// Ensures `cancel_all` NEVER disturbs co-located `perp-grid-rs` / `perp-vol-rs` orders on the shared Bulk account!
     owned_orders: Arc<Mutex<HashMap<String, (String, String)>>>,
+    /// Opt-in public `trades` WS subscription (used by `hl-mm` shadow fill simulator).
+    subscribe_trades: bool,
 }
 
 impl BulkAdapter {
@@ -123,7 +125,13 @@ impl BulkAdapter {
             ws_ready: Arc::new(AtomicBool::new(false)),
             deduper: Arc::new(Mutex::new(FillDeduper::new(4096))),
             owned_orders: Arc::new(Mutex::new(HashMap::new())),
+            subscribe_trades: false,
         })
+    }
+
+    pub fn with_public_trades(mut self, enabled: bool) -> Self {
+        self.subscribe_trades = enabled;
+        self
     }
 
     fn native_sym(&self, canonical: &str) -> String {
@@ -240,6 +248,9 @@ impl BulkAdapter {
                             let native = this.native_sym(sym);
                             subs.push(json!({"type": "l2Snapshot", "symbol": native, "nlevels": 5}));
                             subs.push(json!({"type": "ticker", "symbol": native}));
+                            if this.subscribe_trades {
+                                subs.push(json!({"type": "trades", "symbol": native}));
+                            }
                         }
                         if !subs.is_empty() {
                             let sub_msg = json!({"method": "subscribe", "subscription": subs});
@@ -370,6 +381,57 @@ impl BulkAdapter {
                     mark_px: if mark > 0.0 { Some(mark) } else { None },
                     recv_ts_us: now,
                 }));
+            }
+        }
+
+        // 2b. Public trade prints (opt-in via `with_public_trades(true)` for shadow simulation)
+        if val.get("type").and_then(|v| v.as_str()) == Some("trades") {
+            let topic_sym = val
+                .get("topic")
+                .and_then(|v| v.as_str())
+                .and_then(|t| t.strip_prefix("trades."));
+            if let Some(trades) = data.get("trades").and_then(|v| v.as_array()) {
+                for tr in trades {
+                    let raw_sym = tr
+                        .get("s")
+                        .or_else(|| tr.get("symbol"))
+                        .and_then(|v| v.as_str())
+                        .or(topic_sym)
+                        .unwrap_or("");
+                    if raw_sym.is_empty() {
+                        continue;
+                    }
+                    let px = j_f64(tr.get("px").or_else(|| tr.get("price")));
+                    let qty = j_f64(tr.get("sz").or_else(|| tr.get("size")));
+                    let side = match tr.get("side") {
+                        Some(Value::Bool(b)) => {
+                            if *b { Side::Buy } else { Side::Sell }
+                        }
+                        Some(Value::String(s)) => {
+                            if s.eq_ignore_ascii_case("B") || s.eq_ignore_ascii_case("BUY") {
+                                Side::Buy
+                            } else {
+                                Side::Sell
+                            }
+                        }
+                        _ => continue,
+                    };
+                    let ts_ms = tr
+                        .get("time")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(now / 1000);
+                    if px > 0.0 && qty > 0.0 {
+                        let _ = self.market_tx.send(MarketEvent::Trade {
+                            venue: VenueId::Bulk,
+                            symbol: bulk_canonical_symbol(raw_sym),
+                            side,
+                            price: px,
+                            qty,
+                            ts_ms,
+                            recv_ts_us: now,
+                        });
+                    }
+                }
             }
         }
 
@@ -1026,5 +1088,47 @@ fn j_f64(v: Option<&Value>) -> f64 {
         Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
         Some(Value::String(s)) => s.trim().parse::<f64>().unwrap_or(0.0),
         _ => 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parking_lot::RwLock;
+
+    #[test]
+    fn test_bulk_public_trade_frame_parsing() {
+        let books = Arc::new(RwLock::new(HashMap::new()));
+        let specs = Arc::new(RwLock::new(HashMap::new()));
+        let (mtx, mut mrx) = mpsc::unbounded_channel();
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let adp = BulkAdapter::new(None, None, books, specs, mtx, ptx)
+            .unwrap()
+            .with_public_trades(true);
+        let frame = json!({
+            "type": "trades",
+            "topic": "trades.BTC-USD",
+            "data": {
+                "trades": [{
+                    "s": "BTC-USD",
+                    "px": 49262.89,
+                    "sz": 0.0449,
+                    "time": 1798354689304i64,
+                    "side": true
+                }]
+            }
+        });
+        adp.handle_ws_frame(&frame);
+        match mrx.try_recv().expect("expected Bulk MarketEvent::Trade") {
+            MarketEvent::Trade { venue, symbol, side, price, qty, ts_ms, .. } => {
+                assert_eq!(venue, VenueId::Bulk);
+                assert_eq!(symbol, "BTC");
+                assert_eq!(side, Side::Buy);
+                assert!((price - 49262.89).abs() < 1e-9);
+                assert!((qty - 0.0449).abs() < 1e-9);
+                assert_eq!(ts_ms, 1798354689304);
+            }
+            other => panic!("unexpected event {:?}", other),
+        }
     }
 }

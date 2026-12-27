@@ -35,8 +35,8 @@ hard_reserve_requests = 300
 throttle_multiplier = 3.0
 
 [shadow]
-# Venue metadata for the two December 26 historical tape segments.
-replay_size_decimals = { ANTH = 3, DRAM = 2, NVDA = 3, SNDK = 4, MON = 0, MORPHO = 1, SUPER = 0, VIRTUAL = 1 }
+# Venue metadata for historical tape segments.
+replay_size_decimals = { ANTH = 3, DRAM = 2, NVDA = 3, SNDK = 4, ANT = 2, MON = 0, MORPHO = 1, SUPER = 0, VIRTUAL = 1, ZEC = 2, STRK = 1, PUMP = 0, LIT = 1, FOGO = 0, MOVE = 0, KBONK = 2, KPEPE = 2, ENA = 1, WLFI = 0, W = 1, PENGU = 0, BTC = 4, SOL = 2 }
 # Simulated Tokyo order placement latency (ms)
 order_latency_ms = 18
 # Realistic cancel in-flight latency (ms): orders remain exposed to adverse fills during cancel flight!
@@ -51,38 +51,42 @@ simulate_alo_reject = true
 allow_strict_book_cross = false
 # Record live tick+trade tape for apples-to-apples offline A/B exit replay (`hl-mm --replay`)
 record_tape_path = "logs/mm/tape.jsonl"
-record_tape_max_mb = 48
+record_tape_max_mb = 64
 
 # ------------------------------------------------------------------------------
-# Track 1: io-maker (0x215df04b replica — 0.30bp Growth Mode pure Maker on top io:*)
-# Anchored to Trade.xyz (`xyz:*`, ratio-normalized so io:ANTH <-> xyz:ANT works cleanly!)
+# Track 1: io-maker (aligned to 0x215df04b — 0.30bp Growth Mode pure Maker on io:*)
+# Forensic alignment:
+#   - Quote AT BBO when fair agrees (edge=0.25bp + 0.30bp fee = 0.55bp; 0x215df04b sits 0.00bp vs BBO)
+#   - 3x clip inventory headroom ($450 max vs $150 clip, matching 0x215df04b's $261/$497 p50/p75 peak pos)
+#   - Patient 100% pure-Maker unwind (30s..180s, max_hold_sec=0) preserving exit half-spread (+0.71bp)
 # ------------------------------------------------------------------------------
 [track_io]
 enabled = true
 spike_catcher = false
 clip_notional_usd = 150.0
-max_sym_notional_usd = 240.0
+max_sym_notional_usd = 450.0
 min_entry_spread_bps = 0.65
-min_half_spread_bps = 0.70
-edge_bps = 0.40
-vol_mult = 0.70
-step_inside_spread_bps = 3.2
-inv_skew_bps = 3.0
-exit_tighten_start_sec = 20.0
-exit_tighten_full_sec = 120.0
+min_half_spread_bps = 0.35
+edge_bps = 0.25
+vol_mult = 0.60
+step_inside_spread_bps = 2.5
+inv_skew_bps = 2.5
+exit_tighten_start_sec = 30.0
+exit_tighten_full_sec = 180.0
 exit_urgency_extra_bps = 1.0
-# Faster cadence on reducing exits; calmer cadence on idle entries to keep req/$v < 0.30!
-exit_min_requote_ms = 350
+soft_time_stop_sec = 0.0
+max_hold_sec = 0.0
+# Faster cadence on reducing exits; calmer cadence on idle entries to keep new-wallet req/$v < 0.35
+exit_min_requote_ms = 400
 exit_deadband_bps = 0.60
 toxic_pull_bps = 0.90
 toxic_cooldown_ms = 2200
-post_fill_cooldown_ms = 2500
+post_fill_cooldown_ms = 1500
 max_dislocation_bps = 25.0
 min_requote_ms = 1100
-requote_deadband_bps = 1.15
+requote_deadband_bps = 1.00
 basis_fast_halflife_sec = 25.0
 basis_slow_halflife_sec = 240.0
-# Focused on high-turnover io:* pairs where xyz:* is the deeper Leader (dropped slow 2.7 req/$v SOXL)
 symbols = [
     "NVDA",
     "ANTH",
@@ -93,9 +97,12 @@ symbols = [
 ANTH = "ANT"
 
 # ------------------------------------------------------------------------------
-# Track 2: alt-spike (0x7ec66f20 HL Main Spike-Catching Mean-Reversion Maker, 1.50bp)
-# Rests outside Binance Futures fair value to catch thin-book sweeps, then monotonically
-# unwinds via front-of-queue PostOnly (-0.50bp -> -1.50bp as hold time rises).
+# Track 2: alt-spike (aligned to 0x7ec66f20 HL Main Event-Driven Burst Fade Maker)
+# Forensic alignment:
+#   - ZERO resting orders in quiet time (`spike_arm_bps = 12.0` -> `spike_standby`, 0 quota burn!)
+#   - Arms ONLY the fade side on >=12bp HL-vs-Binance sweep dislocation (joins spiked BBO >= fair + 8bp)
+#   - 300ms post-fill cooldown lets multi-tick sweeps layer 2-3 fade clips up to $450
+#   - Exact 2-tier time stops: 15s profit-lock (`upnl >= taker_fee`) + 30s hard Taker cut (`100% <= 31s`)
 # ------------------------------------------------------------------------------
 [track_alt]
 enabled = true
@@ -104,71 +111,187 @@ clip_notional_usd = 150.0
 max_sym_notional_usd = 450.0
 min_entry_spread_bps = 0.0
 min_half_spread_bps = 2.0
-spike_entry_offset_bps = 7.0
-# Monotonically tightens from -0.50bp -> -1.50bp (NEVER back toward 0!) with fast 350ms/0.6bp exit tracking
+spike_entry_offset_bps = 8.0
+spike_arm_bps = 12.0
+spike_arm_ttl_ms = 8000
+soft_time_stop_sec = 15.0
+max_hold_sec = 30.0
 exit_target_edge_bps = -0.50
-exit_urgency_extra_bps = 1.0
+exit_urgency_extra_bps = 1.50
 exit_min_requote_ms = 350
 exit_deadband_bps = 0.60
 edge_bps = 0.50
-vol_mult = 1.10
-step_inside_spread_bps = 0.60
+vol_mult = 0.80
+step_inside_spread_bps = 0.50
 inv_skew_bps = 4.0
-exit_tighten_start_sec = 10.0
-exit_tighten_full_sec = 60.0
+exit_tighten_start_sec = 3.0
+exit_tighten_full_sec = 14.0
 toxic_pull_bps = 6.5
 toxic_cooldown_ms = 2500
-post_fill_cooldown_ms = 4000
-# Ultra-calm idle outer-net requote (cuts quota burn ~50% while exit leg stays 350ms/0.6bp!)
-min_requote_ms = 4500
-requote_deadband_bps = 6.0
+post_fill_cooldown_ms = 300
+max_dislocation_bps = 120.0
+min_requote_ms = 400
+requote_deadband_bps = 1.5
 basis_fast_halflife_sec = 25.0
 basis_slow_halflife_sec = 240.0
-# Dropped zero-fill quota burners (RESOLV / WIF); kept proven positive-Markout active pairs only
+# Active high-volatility HL Main + Binance Futures pairs from 0x7ec66f20's live universe (0 idle quota burn!)
 symbols = [
+    "ZEC",
+    "PUMP",
+    "LIT",
+    "STRK",
+    "FOGO",
     "MON",
     "SUPER",
     "MORPHO",
     "VIRTUAL",
+    "MOVE",
 ]
 
 # ------------------------------------------------------------------------------
-# Track 3: xyz-spike — DISABLED (unanchored self-EMA had negative Markout)
+# Track 3: xyz-spike (aligned to 0x7ec66f20 HL xyz:* Growth Mode — 0.30bp Maker / 0.90bp Taker!)
+# 0x7ec66f20 earns 66% of total net profit on xyz:* Growth Mode (4.4x lower fee drag than HL Main!).
+# Self-anchored event-driven arming requires BOTH >=14bp dislocation vs clamped EMA AND >=8.4bp fast
+# <=3s jump in the same direction (blocks slow trends), with strict 15s lock + 30s hard time-stop!
 # ------------------------------------------------------------------------------
 [track_xyz]
-enabled = false
+enabled = true
 spike_catcher = true
 clip_notional_usd = 150.0
 max_sym_notional_usd = 450.0
 min_entry_spread_bps = 0.0
-min_half_spread_bps = 0.80
-spike_entry_offset_bps = 7.5
-exit_target_edge_bps = 0.40
-exit_urgency_extra_bps = 1.0
-exit_min_requote_ms = 400
+min_half_spread_bps = 1.0
+spike_entry_offset_bps = 8.0
+spike_arm_bps = 14.0
+spike_arm_ttl_ms = 8000
+soft_time_stop_sec = 15.0
+max_hold_sec = 30.0
+exit_target_edge_bps = -0.30
+exit_urgency_extra_bps = 1.50
+exit_min_requote_ms = 350
 exit_deadband_bps = 0.60
 edge_bps = 0.40
-vol_mult = 1.00
-step_inside_spread_bps = 2.2
+vol_mult = 0.80
+step_inside_spread_bps = 0.50
 inv_skew_bps = 3.0
-exit_tighten_start_sec = 12.0
-exit_tighten_full_sec = 75.0
-toxic_pull_bps = 3.5
+exit_tighten_start_sec = 3.0
+exit_tighten_full_sec = 14.0
+toxic_pull_bps = 4.0
 toxic_cooldown_ms = 2000
-post_fill_cooldown_ms = 4000
-min_requote_ms = 1200
-requote_deadband_bps = 2.5
+post_fill_cooldown_ms = 300
+max_dislocation_bps = 120.0
+min_requote_ms = 400
+requote_deadband_bps = 1.5
 basis_fast_halflife_sec = 15.0
 basis_slow_halflife_sec = 90.0
-symbols = []
+# Verified live `growthMode = enabled` (0.30bp maker / 0.90bp taker) active xyz:* assets
+symbols = [
+    "COIN",
+    "ANT",
+    "NVDA",
+    "SOXL",
+    "CRCL",
+    "MU",
+    "SNDK",
+    "HOOD",
+    "TSLA",
+    "USAR",
+    "SNXX",
+    "MINIMAX",
+]
 
-# Shadow only. Live always consumes the unmodified track tables above.
+# ------------------------------------------------------------------------------
+# Track 4: arcus-spike (Shadow-only read-only — Arcus 1.50bp Event-Driven Burst Fade)
+# Anchored to Binance Futures; 0 resting orders in quiet time (`spike_standby`, 0 rate-limit burn!)
+# ------------------------------------------------------------------------------
+[track_arcus]
+enabled = true
+spike_catcher = true
+clip_notional_usd = 100.0
+max_sym_notional_usd = 300.0
+min_entry_spread_bps = 0.0
+min_half_spread_bps = 2.0
+spike_entry_offset_bps = 8.0
+spike_arm_bps = 12.0
+spike_arm_ttl_ms = 8000
+soft_time_stop_sec = 15.0
+max_hold_sec = 30.0
+exit_target_edge_bps = -0.50
+exit_urgency_extra_bps = 1.50
+exit_min_requote_ms = 400
+exit_deadband_bps = 0.60
+edge_bps = 0.50
+vol_mult = 0.80
+step_inside_spread_bps = 0.50
+inv_skew_bps = 4.0
+exit_tighten_start_sec = 3.0
+exit_tighten_full_sec = 14.0
+toxic_pull_bps = 6.5
+toxic_cooldown_ms = 2500
+post_fill_cooldown_ms = 300
+max_dislocation_bps = 120.0
+min_requote_ms = 500
+requote_deadband_bps = 1.5
+basis_fast_halflife_sec = 25.0
+basis_slow_halflife_sec = 240.0
+symbols = [
+    "PUMP",
+    "KBONK",
+    "KPEPE",
+    "STRK",
+    "ENA",
+    "WLFI",
+    "W",
+    "PENGU",
+]
+
+# ------------------------------------------------------------------------------
+# Track 5: bulk-maker (Shadow-only read-only — Bulk 0.00bp Event-Driven Burst Fade)
+# Bulk BBO is 0.00~0.17bp wide with toxic cross-venue takers during quiet flow, so run
+# strictly as event-driven spike_catcher (0 idle orders; arm only on >=8bp sweep fade).
+# ------------------------------------------------------------------------------
+[track_bulk]
+enabled = true
+spike_catcher = true
+clip_notional_usd = 150.0
+max_sym_notional_usd = 450.0
+min_entry_spread_bps = 0.0
+min_half_spread_bps = 1.5
+spike_entry_offset_bps = 5.0
+spike_arm_bps = 8.0
+spike_arm_ttl_ms = 8000
+soft_time_stop_sec = 15.0
+max_hold_sec = 30.0
+exit_target_edge_bps = -0.30
+exit_urgency_extra_bps = 1.50
+exit_min_requote_ms = 350
+exit_deadband_bps = 0.60
+edge_bps = 0.30
+vol_mult = 0.80
+step_inside_spread_bps = 0.50
+inv_skew_bps = 3.0
+exit_tighten_start_sec = 3.0
+exit_tighten_full_sec = 14.0
+toxic_pull_bps = 3.0
+toxic_cooldown_ms = 2000
+post_fill_cooldown_ms = 300
+max_dislocation_bps = 120.0
+min_requote_ms = 500
+requote_deadband_bps = 1.20
+basis_fast_halflife_sec = 25.0
+basis_slow_halflife_sec = 240.0
+symbols = [
+    "BTC",
+    "SOL",
+]
+
+# Shadow-only A/B profile (conservative 0.5x alt sizing; aligned dislocation ceiling so 12bp spikes arm!)
 [shadow.profile]
-io_edge_bps = 0.70
-io_step_inside_spread_bps = 1.80
-io_exit_start_sec = 3.0
-io_exit_full_sec = 20.0
+io_edge_bps = 0.25
+io_step_inside_spread_bps = 2.50
+io_exit_start_sec = 30.0
+io_exit_full_sec = 180.0
 alt_size_fraction = 0.50
-# Require at least one clip of recent public prints on each side before new alt entries.
-alt_flow_window_sec = 60
-alt_max_dislocation_bps = 10.0
+# Event-driven spike arming replaces static flow gating across both Shadow and Live (`0` = disabled).
+alt_flow_window_sec = 0
+alt_max_dislocation_bps = 120.0

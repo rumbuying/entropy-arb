@@ -1099,6 +1099,27 @@ impl HyperliquidAdapter {
         if reqs.is_empty() {
             return Vec::new();
         }
+        // Enforce safe <=2x isolated leverage before any opening order on `onlyIsolated` HIP-3 symbols
+        let mut checked_iso: HashSet<&str> = HashSet::new();
+        for req in &reqs {
+            if !req.reduce_only && checked_iso.insert(req.symbol.as_str()) {
+                if let Err(err) = self.ensure_safe_iso_leverage(&req.symbol, false).await {
+                    return reqs
+                        .iter()
+                        .map(|r| SubmitOutcome {
+                            status: OrderStatus::Rejected,
+                            order_id: None,
+                            client_order_id: r.client_order_id.clone(),
+                            filled_qty: 0.0,
+                            avg_px: None,
+                            rate_limited: Self::is_rate_limit_text(&err),
+                            err: Some(err.clone()),
+                            rtt_us: 0,
+                        })
+                        .collect();
+                }
+            }
+        }
         let mut wires = Vec::with_capacity(reqs.len());
         let mut cloids = Vec::with_capacity(reqs.len());
         let mut metas: Vec<(String, u32)> = Vec::with_capacity(reqs.len());
@@ -1525,16 +1546,17 @@ impl HyperliquidAdapter {
     /// Lazy fallback guard: if an `onlyIsolated` HIP-3 symbol was not yet confirmed at <=2x isolated
     /// leverage on boot (e.g., transient error or quota pause at boot), set 2x isolated right before
     /// placing an opening order so it can never open at 3x+ (~29.8% liq dist) and trip `liq_distance_guard`.
-    async fn ensure_safe_iso_leverage(&self, sym: &str, reduce_only: bool) {
+    /// Fails closed (`Err`) if leverage confirmation fails so we never open at unsafe default leverage.
+    async fn ensure_safe_iso_leverage(&self, sym: &str, reduce_only: bool) -> Result<(), String> {
         if reduce_only || !self.only_iso_syms.read().contains(sym) {
-            return;
+            return Ok(());
         }
         if self.iso_lev_confirmed.lock().contains(sym) {
-            return;
+            return Ok(());
         }
         let spec_opt = self.specs.read().get(&(self.venue, sym.to_string())).cloned();
         let Some(spec) = spec_opt else {
-            return;
+            return Err(format!("spec missing for onlyIsolated symbol {}", sym));
         };
         let target_lev: u32 = if spec.max_leverage <= 4.0 { 1 } else { 2 };
         let act = HlUpdateLeverageAction {
@@ -1550,18 +1572,23 @@ impl HyperliquidAdapter {
                     "[{}] lazy-set safe leverage {} -> {}x (isolated) before open",
                     self.venue, spec.venue_symbol, target_lev
                 );
+                Ok(())
             }
             Ok((body, _)) => {
-                warn!(
-                    "[{}] lazy updateLeverage {} response: {}",
-                    self.venue, spec.venue_symbol, body
+                let msg = format!(
+                    "refusing open on onlyIsolated {}: updateLeverage rejected ({})",
+                    spec.venue_symbol, body
                 );
+                warn!("[{}] {}", self.venue, msg);
+                Err(msg)
             }
             Err(e) => {
-                warn!(
-                    "[{}] lazy updateLeverage {} error: {}",
-                    self.venue, spec.venue_symbol, e
+                let msg = format!(
+                    "refusing open on onlyIsolated {}: updateLeverage error ({})",
+                    spec.venue_symbol, e
                 );
+                warn!("[{}] {}", self.venue, msg);
+                Err(msg)
             }
         }
     }
@@ -1582,7 +1609,18 @@ impl ExchangeAdapter for HyperliquidAdapter {
     }
 
     async fn place_maker_alo(&self, req: MakerOrderReq) -> SubmitOutcome {
-        self.ensure_safe_iso_leverage(&req.symbol, req.reduce_only).await;
+        if let Err(err) = self.ensure_safe_iso_leverage(&req.symbol, req.reduce_only).await {
+            return SubmitOutcome {
+                status: OrderStatus::Rejected,
+                order_id: None,
+                client_order_id: req.client_order_id,
+                filled_qty: 0.0,
+                avg_px: None,
+                rate_limited: Self::is_rate_limit_text(&err),
+                err: Some(err),
+                rtt_us: 0,
+            };
+        }
         let spec = match self.specs.read().get(&(self.venue, req.symbol.clone())).cloned() {
             Some(s) => s,
             None => {
@@ -1818,8 +1856,22 @@ impl ExchangeAdapter for HyperliquidAdapter {
     }
 
     async fn send_taker_ioc(&self, req: TakerOrderReq) -> TakerOutcome {
-        self.ensure_safe_iso_leverage(&req.symbol, req.reduce_only).await;
         let send_ts = now_us();
+        if let Err(err) = self.ensure_safe_iso_leverage(&req.symbol, req.reduce_only).await {
+            return TakerOutcome {
+                status: OrderStatus::Rejected,
+                order_id: None,
+                filled_qty: 0.0,
+                avg_px: None,
+                rate_limited: Self::is_rate_limit_text(&err),
+                margin_rejected: false,
+                unresolved: false,
+                err: Some(err),
+                send_ts_us: send_ts,
+                ack_ts_us: now_us(),
+                fill_ts_us: now_us(),
+            };
+        }
         let spec = match self.specs.read().get(&(self.venue, req.symbol.clone())).cloned() {
             Some(s) => s,
             None => {
@@ -2054,5 +2106,38 @@ mod tests {
         assert!((io_eq + main_eq - 762.754113).abs() < 1e-6);
         assert!((io_free - (762.754113 - 36.43542)).abs() < 1e-6);
         assert!((main_free - io_free).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn test_batch_place_fails_closed_on_unconfirmed_only_isolated_open() {
+        let books: SharedBooks = Arc::new(RwLock::new(HashMap::new()));
+        let specs: SharedSpecs = Arc::new(RwLock::new(HashMap::new()));
+        let adp = HyperliquidAdapter::new(
+            VenueId::EntropyIo,
+            "io".to_string(),
+            None,
+            books,
+            specs,
+        );
+        adp.only_iso_syms.write().insert("PRL".to_string());
+        let outs = adp
+            .batch_place_maker_alo(vec![MakerOrderReq {
+                symbol: "PRL".to_string(),
+                side: Side::Buy,
+                price: 1.5,
+                qty: 10.0,
+                reduce_only: false,
+                client_order_id: "0x01".to_string(),
+            }])
+            .await;
+        assert_eq!(outs.len(), 1);
+        assert_eq!(outs[0].status, OrderStatus::Rejected);
+        assert!(
+            outs[0]
+                .err
+                .as_deref()
+                .unwrap_or("")
+                .contains("onlyIsolated")
+        );
     }
 }

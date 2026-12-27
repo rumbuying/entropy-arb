@@ -196,17 +196,25 @@ impl ShadowOrders {
             if slot.as_ref().is_some_and(|o| o.cancel_effective_at_ms.is_some()) {
                 continue;
             }
+            // A partial fill can leave less than the minimum for a NEW order (even < min_notional * 0.5
+            // where quoter treats position as flat and proposes a fresh opening order!).
+            // Preserve an existing resting reduce-only remainder unless urgently canceled.
+            let keep_dust_exit = reducing
+                && slot.as_ref().is_some_and(|order| {
+                    order.reduce_only
+                        && order.qty <= position.abs() + 1e-10
+                        && spec.floor_qty(position.abs()) * order.price < spec.min_notional
+                });
+            if keep_dust_exit && !urgent {
+                continue;
+            }
             // Withdraw only opening orders. Neither hard stops nor passive exits
             // require a two-sided market, even during a prolonged trading lull.
             let target = target.filter(|t| !self.thin_market || t.reduce_only);
             let Some(t) = target else {
                 let Some(order) = slot.as_ref() else { continue };
-                // A partial fill can leave less than the minimum for a NEW order.
-                // Retain an existing reducing remainder only, never invent a fill or upsize it.
-                let keep = reducing && order.reduce_only && order.qty <= position.abs() + 1e-10
-                    && spec.floor_qty(position.abs()) * order.price < spec.min_notional;
                 let withdraw_open = self.thin_market && !order.reduce_only;
-                if !urgent && !withdraw_open && (keep || now - self.last_action_ms < min_ms) {
+                if !urgent && !withdraw_open && now - self.last_action_ms < min_ms {
                     continue;
                 }
                 if self.request_cancel(side, now, cfg.cancel_latency_ms) {

@@ -7,6 +7,8 @@ pub enum TrackKind {
     IoMaker,
     AltSpike,
     XyzSpike,
+    ArcusSpike,
+    BulkMaker,
 }
 
 impl TrackKind {
@@ -15,6 +17,8 @@ impl TrackKind {
             TrackKind::IoMaker => "io-maker",
             TrackKind::AltSpike => "alt-spike",
             TrackKind::XyzSpike => "xyz-spike",
+            TrackKind::ArcusSpike => "arcus-spike",
+            TrackKind::BulkMaker => "bulk-maker",
         }
     }
 }
@@ -70,6 +74,11 @@ pub struct SymbolSignalState {
     pub vol_ewma_bps: f64,
 
     leader_hist: VecDeque<(i64, f64)>,
+    maker_hist: VecDeque<(i64, f64)>,
+    pub first_maker_ts_ms: i64,
+    /// Event-driven spike-fade arming deadlines (only used when `cfg.spike_arm_bps > 0.0`)
+    pub armed_bid_until_ms: i64,
+    pub armed_ask_until_ms: i64,
 
     pub bid_toxic_until_ms: i64,
     pub ask_toxic_until_ms: i64,
@@ -99,6 +108,10 @@ impl Default for SymbolSignalState {
             last_leader_ts_ms: 0,
             vol_ewma_bps: 0.0,
             leader_hist: VecDeque::with_capacity(64),
+            maker_hist: VecDeque::with_capacity(64),
+            first_maker_ts_ms: 0,
+            armed_bid_until_ms: 0,
+            armed_ask_until_ms: 0,
             bid_toxic_until_ms: 0,
             ask_toxic_until_ms: 0,
             bid_fill_cd_until_ms: 0,
@@ -204,6 +217,88 @@ impl SymbolSignalState {
         } else {
             self.last_leader_px
         }
+    }
+
+    fn signed_maker_jump_bps(&self, cur_px: f64, now_ms: i64, window_ms: i64) -> f64 {
+        let cutoff = now_ms - window_ms;
+        for &(t, px) in &self.maker_hist {
+            if t >= cutoff && px > 0.0 {
+                return (cur_px / px - 1.0) * 1e4;
+            }
+        }
+        0.0
+    }
+
+    /// Update rolling Maker mid history and evaluate event-driven spike-fade arming (`0x7ec66f20` mode).
+    /// Must be called BEFORE `update_ratio` / `on_self_mid_tick` so sudden sweeps are measured against
+    /// pre-spike fair value!
+    pub fn on_maker_tick(
+        &mut self,
+        maker_px: f64,
+        fair_px: f64,
+        now_ms: i64,
+        has_external_leader: bool,
+        cfg: &TrackConfig,
+    ) {
+        if maker_px <= 0.0 || !maker_px.is_finite() {
+            return;
+        }
+        if self.first_maker_ts_ms == 0 {
+            self.first_maker_ts_ms = now_ms;
+        }
+        let should_push = self
+            .maker_hist
+            .back()
+            .map(|&(t, _)| now_ms - t >= 50)
+            .unwrap_or(true);
+        if should_push {
+            self.maker_hist.push_back((now_ms, maker_px));
+        }
+        while let Some(&(t, _)) = self.maker_hist.front() {
+            if now_ms - t > 5_000 {
+                self.maker_hist.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        if !(cfg.spike_catcher && cfg.spike_arm_bps > 0.0) {
+            return;
+        }
+        // Require >=2s warmup & initialized fair estimator so boot ticks never false-arm
+        if now_ms - self.first_maker_ts_ms < 2_000 || fair_px <= 0.0 || !fair_px.is_finite() {
+            return;
+        }
+        if has_external_leader && !self.ratio_init {
+            return;
+        }
+        if !has_external_leader && !self.self_ema_init {
+            return;
+        }
+
+        let disloc_bps = (maker_px / fair_px - 1.0) * 1e4;
+        if cfg.max_dislocation_bps > 0.0 && disloc_bps.abs() > cfg.max_dislocation_bps {
+            return;
+        }
+        let ttl = cfg.spike_arm_ttl_ms.max(1_000);
+        // Require BOTH dislocation vs Fair Value AND a fast <=3s Maker jump in the same direction
+        // for BOTH external-leader (`alt-spike`) and self-anchored (`xyz-spike`) tracks:
+        // prevents persistent cross-exchange basis drift (e.g. MOVE/FOGO 12-25bp basis) from
+        // staying permanently armed and burning quota without a real sweep!
+        let j500 = self.signed_maker_jump_bps(maker_px, now_ms, 500);
+        let j3000 = self.signed_maker_jump_bps(maker_px, now_ms, 3_000);
+        let self_jump = if j500.abs() >= j3000.abs() { j500 } else { j3000 };
+        let jump_req = cfg.spike_arm_bps * 0.60;
+        if disloc_bps >= cfg.spike_arm_bps && self_jump >= jump_req {
+            self.armed_ask_until_ms = self.armed_ask_until_ms.max(now_ms + ttl);
+        } else if disloc_bps <= -cfg.spike_arm_bps && self_jump <= -jump_req {
+            self.armed_bid_until_ms = self.armed_bid_until_ms.max(now_ms + ttl);
+        }
+    }
+
+    pub fn disarm(&mut self) {
+        self.armed_bid_until_ms = 0;
+        self.armed_ask_until_ms = 0;
     }
 
     fn signed_jump_bps(&self, cur_px: f64, now_ms: i64, window_ms: i64) -> f64 {
@@ -363,16 +458,25 @@ pub fn compute_quote(
         0.0
     };
 
-    // 1. Extreme tail-risk hard stop-loss (or optional max_hold_sec ONLY if > 0)
+    // 1. Extreme tail-risk hard stop-loss & per-track 2-tier time stops (`0x7ec66f20`: 15s lock + 30s hard cut)
     if has_pos && pos.avg_entry_px > 0.0 {
         let upnl_bps = if pos.qty > 0.0 {
             (maker_bbo.bid_px / pos.avg_entry_px - 1.0) * 1e4
         } else {
             (1.0 - maker_bbo.ask_px / pos.avg_entry_px) * 1e4
         };
+        let eff_max_hold = if cfg.max_hold_sec > 0.0 {
+            cfg.max_hold_sec
+        } else {
+            risk.max_hold_sec
+        };
         let hit_hard_stop = risk.hard_stop_loss_bps > 0.0 && upnl_bps <= -risk.hard_stop_loss_bps;
-        let hit_max_hold = risk.max_hold_sec > 0.0 && hold_sec >= risk.max_hold_sec;
-        if hit_hard_stop || hit_max_hold {
+        // Require covering BOTH entry Maker fee AND exit Taker fee so 15s lock is strictly net-positive!
+        let hit_soft_time = cfg.soft_time_stop_sec > 0.0
+            && hold_sec >= cfg.soft_time_stop_sec
+            && upnl_bps >= spec.maker_fee_bps + spec.taker_fee_bps;
+        let hit_max_hold = eff_max_hold > 0.0 && hold_sec >= eff_max_hold;
+        if hit_hard_stop || hit_soft_time || hit_max_hold {
             let close_side = if pos.qty > 0.0 { Side::Sell } else { Side::Buy };
             let slip_px = match close_side {
                 Side::Sell => spec.round_price(maker_bbo.bid_px * 0.996, false),
@@ -395,8 +499,10 @@ pub fn compute_quote(
                 },
                 status_note: if hit_hard_stop {
                     "hard_stop_flatten"
-                } else {
+                } else if hit_max_hold {
                     "max_hold_flatten"
+                } else {
+                    "soft_time_lock"
                 },
             };
         }
@@ -409,14 +515,21 @@ pub fn compute_quote(
     let hard_stop_frozen = now_ms < sig.hard_stop_until_ms;
     let dislocated = cfg.max_dislocation_bps > 0.0 && basis_bps.abs() > cfg.max_dislocation_bps;
 
-    // Never add to an already-underwater inventory (prevents doubling down into freight trains!)
+    let spike_armed_mode = cfg.spike_catcher && cfg.spike_arm_bps > 0.0;
+    let bid_armed = !spike_armed_mode || now_ms < sig.armed_bid_until_ms;
+    let ask_armed = !spike_armed_mode || now_ms < sig.armed_ask_until_ms;
+
+    // Never add to an already-underwater inventory (prevents doubling down into freight trains!).
+    // On spike-catcher bursts (<3s old), tolerate up to -25bp so multi-tick fade layering can absorb
+    // a fast sweep like `0x7ec66f20`, then tighten to -4bp after 3s.
     let underwater_pos = has_pos && pos.avg_entry_px > 0.0 && {
         let upnl_bps = if pos.qty > 0.0 {
             (maker_bbo.bid_px / pos.avg_entry_px - 1.0) * 1e4
         } else {
             (1.0 - maker_bbo.ask_px / pos.avg_entry_px) * 1e4
         };
-        upnl_bps < -4.0
+        let limit = if cfg.spike_catcher && hold_sec < 3.0 { -25.0 } else { -4.0 };
+        upnl_bps < limit
     };
 
     // Adaptive adverse-selection widening only if realized 15s markout is persistently negative
@@ -461,6 +574,7 @@ pub fn compute_quote(
         !bid_toxic || exit_urgency >= 0.60
     } else {
         allow_open
+            && bid_armed
             && !bid_toxic
             && !bid_fill_cd
             && (abs_pos_notional + cfg.clip_notional_usd <= cfg.max_sym_notional_usd + 1e-6)
@@ -469,6 +583,7 @@ pub fn compute_quote(
         !ask_toxic || exit_urgency >= 0.60
     } else {
         allow_open
+            && ask_armed
             && !ask_toxic
             && !ask_fill_cd
             && (abs_pos_notional + cfg.clip_notional_usd <= cfg.max_sym_notional_usd + 1e-6)
@@ -561,7 +676,21 @@ pub fn compute_quote(
                 let urgent_floor = (cfg.exit_target_edge_bps - extra).min(-extra);
                 let exit_off = cfg.exit_target_edge_bps
                     + exit_urgency * (urgent_floor - cfg.exit_target_edge_bps);
-                fair_px * (1.0 - exit_off * 1e-4)
+                let fair_exit = fair_px * (1.0 - exit_off * 1e-4);
+                // When live BBO already covers round-trip Maker fees + margin, step to #1 front-of-queue
+                // (`bid + tick`) to capture reversion as Maker instead of sitting far behind BBO on a slow EMA!
+                let tp_bid = if pos.avg_entry_px > 0.0 && spike_armed_mode {
+                    let min_edge_bps = (2.0 * spec.maker_fee_bps + 1.0) * (1.0 - 0.85 * exit_urgency);
+                    let foq_bid = if tick > 0.0 && maker_bbo.bid_px + tick < maker_bbo.ask_px - 1e-12 {
+                        spec.round_price(maker_bbo.bid_px + tick, false)
+                    } else {
+                        maker_bbo.bid_px
+                    };
+                    (pos.avg_entry_px * (1.0 - min_edge_bps * 1e-4)).min(foq_bid)
+                } else {
+                    0.0
+                };
+                fair_exit.max(tp_bid)
             } else {
                 // Fair-anchored passive unwind (tightens smoothly toward reservation/fair without panic dump!)
                 let half = (entry_half_bps * (1.0 - 0.75 * exit_urgency)).max(0.25);
@@ -570,10 +699,15 @@ pub fn compute_quote(
         } else {
             let half = entry_half_bps + q.max(0.0) * cfg.inv_skew_bps * 0.5;
             if cfg.spike_catcher {
-                // Strictly behind BOTH Fair Value AND current BBO bid
                 let fair_bid = fair_px * (1.0 - half * 1e-4);
-                let book_bid = maker_bbo.bid_px * (1.0 - (cfg.spike_entry_offset_bps * 0.5) * 1e-4);
-                fair_bid.min(book_bid)
+                if spike_armed_mode {
+                    // Event-driven armed dump-fade: join dumped BBO (strictly <= fair - half)
+                    fair_bid.min(maker_bbo.bid_px)
+                } else {
+                    // Legacy 24/7 outer net: strictly behind BOTH Fair Value AND current BBO bid
+                    let book_bid = maker_bbo.bid_px * (1.0 - (cfg.spike_entry_offset_bps * 0.5) * 1e-4);
+                    fair_bid.min(book_bid)
+                }
             } else {
                 reservation_px * (1.0 - half * 1e-4)
             }
@@ -584,7 +718,9 @@ pub fn compute_quote(
             } else {
                 spec.floor_qty(cfg.clip_notional_usd / px)
             };
-            if target_qty >= spec.min_base && target_qty * px >= spec.min_notional {
+            // Hyperliquid exempts `reduce_only` orders from the $10 min_notional minimum;
+            // enforcing min_notional on exits caused $5-$10 positions (e.g. ANTH $5.5) to deadlock!
+            if target_qty >= spec.min_base && (is_exit || target_qty * px >= spec.min_notional) {
                 Some(QuoteSideTarget {
                     price: px,
                     qty: target_qty,
@@ -606,7 +742,19 @@ pub fn compute_quote(
                 let urgent_floor = (cfg.exit_target_edge_bps - extra).min(-extra);
                 let exit_off = cfg.exit_target_edge_bps
                     + exit_urgency * (urgent_floor - cfg.exit_target_edge_bps);
-                fair_px * (1.0 + exit_off * 1e-4)
+                let fair_exit = fair_px * (1.0 + exit_off * 1e-4);
+                let tp_ask = if pos.avg_entry_px > 0.0 && spike_armed_mode {
+                    let min_edge_bps = (2.0 * spec.maker_fee_bps + 1.0) * (1.0 - 0.85 * exit_urgency);
+                    let foq_ask = if tick > 0.0 && maker_bbo.ask_px - tick > maker_bbo.bid_px + 1e-12 {
+                        spec.round_price(maker_bbo.ask_px - tick, true)
+                    } else {
+                        maker_bbo.ask_px
+                    };
+                    (pos.avg_entry_px * (1.0 + min_edge_bps * 1e-4)).max(foq_ask)
+                } else {
+                    f64::INFINITY
+                };
+                fair_exit.min(tp_ask)
             } else {
                 let half = (entry_half_bps * (1.0 - 0.75 * exit_urgency)).max(0.25);
                 reservation_px * (1.0 + half * 1e-4)
@@ -615,8 +763,13 @@ pub fn compute_quote(
             let half = entry_half_bps + (-q).max(0.0) * cfg.inv_skew_bps * 0.5;
             if cfg.spike_catcher {
                 let fair_ask = fair_px * (1.0 + half * 1e-4);
-                let book_ask = maker_bbo.ask_px * (1.0 + (cfg.spike_entry_offset_bps * 0.5) * 1e-4);
-                fair_ask.max(book_ask)
+                if spike_armed_mode {
+                    // Event-driven armed pump-fade: join spiked BBO (strictly >= fair + half)
+                    fair_ask.max(maker_bbo.ask_px)
+                } else {
+                    let book_ask = maker_bbo.ask_px * (1.0 + (cfg.spike_entry_offset_bps * 0.5) * 1e-4);
+                    fair_ask.max(book_ask)
+                }
             } else {
                 reservation_px * (1.0 + half * 1e-4)
             }
@@ -627,7 +780,9 @@ pub fn compute_quote(
             } else {
                 spec.floor_qty(cfg.clip_notional_usd / px)
             };
-            if target_qty >= spec.min_base && target_qty * px >= spec.min_notional {
+            // Hyperliquid exempts `reduce_only` orders from the $10 min_notional minimum;
+            // enforcing min_notional on exits caused $5-$10 positions (e.g. ANTH $5.5) to deadlock!
+            if target_qty >= spec.min_base && (is_exit || target_qty * px >= spec.min_notional) {
                 Some(QuoteSideTarget {
                     price: px,
                     qty: target_qty,
@@ -661,6 +816,10 @@ pub fn compute_quote(
         "narrow_spread_skip"
     } else if quota_pause_entries {
         "quota_throttle"
+    } else if spike_armed_mode && !bid_armed && !ask_armed {
+        "spike_standby"
+    } else if spike_armed_mode {
+        "spike_armed"
     } else if cfg.spike_catcher {
         "spike_net"
     } else {
@@ -755,6 +914,10 @@ mod tests {
             min_entry_spread_bps: 1.0,
             min_half_spread_bps: 0.90,
             spike_entry_offset_bps: 9.0,
+            spike_arm_bps: 0.0,
+            spike_arm_ttl_ms: 8_000,
+            soft_time_stop_sec: 0.0,
+            max_hold_sec: 0.0,
             exit_target_edge_bps: 0.40,
             exit_urgency_extra_bps: 1.0,
             exit_min_requote_ms: 400,
@@ -787,6 +950,10 @@ mod tests {
             min_entry_spread_bps: 0.0,
             min_half_spread_bps: 2.0,
             spike_entry_offset_bps: 10.0,
+            spike_arm_bps: 0.0,
+            spike_arm_ttl_ms: 8_000,
+            soft_time_stop_sec: 0.0,
+            max_hold_sec: 0.0,
             exit_target_edge_bps: 0.40,
             exit_urgency_extra_bps: 1.0,
             exit_min_requote_ms: 400,
@@ -977,5 +1144,114 @@ mod tests {
         assert!(b_early <= b_mid && b_mid <= b_late && b_late > b_early,
             "Short exit bid must rise monotonically with hold time: early={} mid={} late={}", b_early, b_mid, b_late);
         assert!(b_late < maker.ask_px, "must stay strictly PostOnly < ask");
+    }
+
+    #[test]
+    fn test_event_driven_spike_arming_and_15s_30s_time_stops() {
+        let spec = sample_spec(VenueId::HlXyz, "USAR", 0.30);
+        let mut cfg = spike_cfg();
+        cfg.spike_arm_bps = 14.0;
+        cfg.spike_arm_ttl_ms = 8_000;
+        cfg.spike_entry_offset_bps = 8.0;
+        cfg.soft_time_stop_sec = 15.0;
+        cfg.max_hold_sec = 30.0;
+        let risk = v2_risk(); // risk.max_hold_sec = 0.0 (track overrides!)
+
+        let mut sig = SymbolSignalState::default();
+        // 1. Warmup 3s at 100.00 -> MUST stay completely flat/standby (0 resting orders!)
+        for t in [1_000, 2_000, 3_000, 4_000] {
+            let pf = sig.self_fair_px();
+            sig.on_maker_tick(100.0, pf, t, false, &cfg);
+            sig.on_self_mid_tick(100.0, t, &cfg);
+        }
+        let quiet = sample_bbo(99.99, 100.01);
+        let d_quiet = compute_quote(4_000, &quiet, None, &spec, &sig, PositionView::default(), 0.0, false, false, &cfg, &risk);
+        assert!(d_quiet.bid.is_none() && d_quiet.ask.is_none());
+        assert_eq!(d_quiet.status_note, "spike_standby");
+
+        // 2. Sudden +18bp pump to 100.18 in 500ms -> arms ASK ONLY to fade the pump!
+        let pf = sig.self_fair_px();
+        sig.on_maker_tick(100.18, pf, 4_500, false, &cfg);
+        sig.on_self_mid_tick(100.18, 4_500, &cfg);
+        let spiked = sample_bbo(100.16, 100.20);
+        let d_armed = compute_quote(4_500, &spiked, None, &spec, &sig, PositionView::default(), 0.0, false, false, &cfg, &risk);
+        assert!(d_armed.bid.is_none(), "pump spike must NOT arm Bid");
+        let ask = d_armed.ask.expect("pump spike must arm Ask fade");
+        assert!(!ask.reduce_only && ask.price >= 100.18, "armed ask {} should join spiked BBO", ask.price);
+        assert_eq!(d_armed.status_note, "spike_armed");
+
+        // 3. Tier-1 soft time-stop at 15s: green short (+12bp >= 0.90bp taker fee) locks profit via Taker!
+        let short_pos = PositionView { qty: -1.5, avg_entry_px: 100.20, open_ts_ms: 4_500 };
+        let reverted = sample_bbo(100.05, 100.08);
+        let d_15s_green = compute_quote(20_000, &reverted, None, &spec, &sig, short_pos, 150.0, false, false, &cfg, &risk);
+        assert_eq!(d_15s_green.status_note, "soft_time_lock");
+        assert!(d_15s_green.emergency_flatten.is_some());
+
+        // 3b. Barely-green short (+1.0bp < 0.30bp maker + 0.90bp taker = 1.20bp) MUST NOT lock a net-fee loss!
+        let tiny_green = sample_bbo(100.18, 100.19);
+        let d_15s_tiny = compute_quote(20_000, &tiny_green, None, &spec, &sig, short_pos, 150.0, false, false, &cfg, &risk);
+        assert!(d_15s_tiny.emergency_flatten.is_none(), "soft_time_lock must cover both maker+taker fees");
+
+        // 4. Underwater short at 15s (-10bp) does NOT trigger soft lock -> waits for passive reversion up to 30s!
+        let adverse = sample_bbo(100.28, 100.30);
+        let d_15s_red = compute_quote(20_000, &adverse, None, &spec, &sig, short_pos, 150.0, false, false, &cfg, &risk);
+        assert!(d_15s_red.emergency_flatten.is_none());
+        assert!(d_15s_red.bid.expect("must keep passive exit bid").reduce_only);
+
+        // 5. At 30s, unconditional hard time-stop flattens!
+        let d_30s = compute_quote(35_000, &adverse, None, &spec, &sig, short_pos, 150.0, false, false, &cfg, &risk);
+        assert_eq!(d_30s.status_note, "max_hold_flatten");
+        assert!(d_30s.emergency_flatten.is_some());
+
+        // 6. External-leader (`alt-spike`) persistent slow basis drift (+15bp steady, 0bp 3s jump) MUST NOT arm!
+        let mut alt_cfg = cfg.clone();
+        alt_cfg.spike_arm_bps = 12.0;
+        let mut alt_sig = SymbolSignalState::default();
+        alt_sig.update_ratio(100.0, 100.0, 1_000, &alt_cfg);
+        for t in [1_000, 2_000, 3_000, 4_000, 7_000, 10_000] {
+            alt_sig.on_maker_tick(100.15, 100.0, t, true, &alt_cfg);
+        }
+        assert!(10_000 >= alt_sig.armed_ask_until_ms, "persistent basis drift with 0bp 3s jump must NOT arm");
+    }
+
+    #[test]
+    fn test_sub_min_notional_reduce_only_exits_and_spike_foq_maker_profit_take() {
+        // 1. $5.50 ANTH position (in [$5, $10) dead zone) MUST emit a reduce_only Ask instead of deadlocking!
+        let mut anth_spec = sample_spec(VenueId::EntropyIo, "ANTH", 0.30);
+        anth_spec.size_decimals = 3;
+        anth_spec.step_size = 0.001;
+        anth_spec.min_base = 0.001;
+        let io = io_cfg();
+        let risk = v2_risk();
+        let bbo = sample_bbo(2750.0, 2751.0);
+        let pos = PositionView { qty: 0.002, avg_entry_px: 2758.0, open_ts_ms: 1_000 }; // $5.50 underwater -29bp
+        let dec = compute_quote(5_000, &bbo, Some(&bbo), &anth_spec, &SymbolSignalState::default(), pos, 5.5, false, false, &io, &risk);
+        let exit_ask = dec.ask.expect("$5.50 reduce_only exit must NEVER be blocked by $10 min_notional!");
+        assert!(exit_ask.reduce_only);
+        assert!((exit_ask.qty - 0.002).abs() < 1e-9);
+
+        // 2. Armed spike Short @ 48.18 when slow fair=48.10 and live BBO reverts partway to 48.155/48.165:
+        //    passive exit Bid MUST step to #1 front-of-queue (~48.156) instead of sitting 11bp behind BBO at 48.10!
+        let crcl_spec = sample_spec(VenueId::HlXyz, "CRCL", 0.30);
+        let mut xyz = spike_cfg();
+        xyz.spike_arm_bps = 14.0;
+        xyz.step_inside_spread_bps = 0.50;
+        xyz.exit_target_edge_bps = -0.30;
+        xyz.exit_tighten_start_sec = 3.0;
+        xyz.exit_tighten_full_sec = 14.0;
+        let mut sig = SymbolSignalState::default();
+        sig.self_ema_init = true;
+        sig.self_ema_fast = 48.10;
+        sig.self_ema_slow = 48.10;
+        let reverted_bbo = sample_bbo(48.155, 48.165);
+        let short_pos = PositionView { qty: -3.0, avg_entry_px: 48.180, open_ts_ms: 1_000 };
+        let dec2 = compute_quote(5_000, &reverted_bbo, None, &crcl_spec, &sig, short_pos, 144.0, false, false, &xyz, &risk);
+        let exit_bid = dec2.bid.expect("spike exit bid must exist");
+        assert!(exit_bid.reduce_only);
+        assert!(
+            exit_bid.price > reverted_bbo.bid_px && exit_bid.price < reverted_bbo.ask_px,
+            "spike exit bid {} should step to #1 front-of-queue inside {}/{} instead of lagging at 48.10",
+            exit_bid.price, reverted_bbo.bid_px, reverted_bbo.ask_px
+        );
     }
 }
