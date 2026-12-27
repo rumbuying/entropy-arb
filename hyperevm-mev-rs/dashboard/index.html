@@ -406,7 +406,7 @@
     <div class="subline"><span>近 24 小时 · 已核对区块</span><b id="edgeVolume"></b></div>
     <div class="subline"><span>实时模拟净额 ≥ $2 · 同金额同方向</span><b id="edgeCandidates"></b></div>
     <div class="subline" id="edgeLast" style="display:none"><span>最近实时模拟候选</span><b id="edgePath"></b></div>
-    <div class="subline"><span>订阅与报价延迟</span><b id="edgeTiming"></b></div>
+    <div class="subline"><span>区块时间差与报价耗时</span><b id="edgeTiming"></b></div>
     <div class="subline"><span>补录单列 · 模拟结果不计入收益</span><span id="edgeAudit"></span></div>
   </section>
 
@@ -887,10 +887,10 @@ function renderEdge(chain, edge) {
     const route = e.last_buy_aero ? 'Aerodrome → Uniswap' : 'Uniswap → Aerodrome';
     el('edgePath').textContent = `#${e.last_candidate} · ${route} · ${e.last_usdc} USDC · 模拟净额 ${fmtUsd(e.last_net_cents/100)}`;
   }
-  el('edgeVolume').textContent = `清算 ${e.liquidations} · 大额换币 ${e.swaps} · 实时报价 ${e.live} · 补录 ${e.backfill}`;
+  el('edgeVolume').textContent = `清算 ${e.liquidations} · 换币 ≥ 1,000 USDC ${e.swaps} 块 · 实时报价 ${e.live} · 补录 ${e.backfill}`;
   el('edgeCandidates').textContent = `候选 ${e.candidates}（清算 ${e.liquidation_candidates}） · 下一块达标 ${e.b1} · 第五块达标 ${e.b5} · 待复核 ${e.pending}`;
   el('edgeTiming').textContent = e.live
-    ? `到达中位数 ${e.arrival_p50 ?? '—'} ms · 报价 P50/P95 ${e.p50}/${e.p95} ms · 报完已跨块 ${e.advanced}/${e.live}`
+    ? `接收时间减区块时间（中位数） ${e.arrival_p50 ?? '—'} ms · 报价 P50/P95 ${e.p50}/${e.p95} ms · 报完已跨块 ${e.advanced}/${e.live}`
     : '暂无已核对的实时报价';
   el('edgeAudit').textContent = `补录候选 ${e.replay_candidates} · 本次启动以来跳过或失败 ${e.misses} · 重连 ${e.reconnects} · 核对异常 ${e.audit_errors}`;
 }
