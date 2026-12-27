@@ -112,6 +112,7 @@
   <span id="pUptime" class="pill">--</span>
   <span class="spacer"></span>
   <a class="btn" href="/arb/ops">⚙️ 运维管理</a>
+  <span id="readError" role="status" class="neg"></span>
   <button class="btn" onclick="refresh()">刷新</button>
   <button class="btn" id="themeBtn" onclick="toggleTheme()">切换深色</button>
 </header>
@@ -225,8 +226,15 @@
 let curFilter = 'all';
 let lastData = null;
 
-const fmtUsd = (v, d=2) => (v < 0 ? '-$' : '$') + Math.abs(v || 0).toLocaleString('en-US', {minimumFractionDigits:d, maximumFractionDigits:d});
-const fmtSign = (v, d=3) => (v >= 0 ? '+$' : '-$') + Math.abs(v || 0).toLocaleString('en-US', {minimumFractionDigits:d, maximumFractionDigits:d});
+const usdFormats = new Map();
+function formatAmount(v, d) {
+  if (!usdFormats.has(d)) {
+    usdFormats.set(d, new Intl.NumberFormat('en-US', { minimumFractionDigits: d, maximumFractionDigits: d }));
+  }
+  return usdFormats.get(d).format(Math.abs(v || 0));
+}
+const fmtUsd = (v, d=2) => (v < 0 ? '-$' : '$') + formatAmount(v, d);
+const fmtSign = (v, d=3) => (v >= 0 ? '+$' : '-$') + formatAmount(v, d);
 const fmtBp = (v) => (v >= 0 ? '+' : '') + (v || 0).toFixed(2) + 'bp';
 const fmtPx = (v) => {
   if (!v) return '--';
@@ -263,7 +271,11 @@ function setFilter(f, btn) {
   if (lastData) renderSymbols(lastData.state.symbols || []);
 }
 
+let chartKey;
 function renderChart(curve) {
+  const key = JSON.stringify(curve);
+  if (key === chartKey) return;
+  chartKey = key;
   const svg = document.getElementById('pnlChart');
   if (!curve || curve.length < 2) {
     svg.innerHTML = '<text x="450" y="75" text-anchor="middle" fill="var(--muted)" font-size="12">等待 2 分钟以上净值采样点生成曲线...</text>';
@@ -328,11 +340,17 @@ function renderSymbols(syms) {
   }).join('') || '<tr><td colspan="11" class="muted">等待盘口连接...</td></tr>';
 }
 
+let stateRead;
 async function refresh() {
+  if (stateRead) stateRead.abort();
+  const request = new AbortController();
+  stateRead = request;
+  const timer = setTimeout(() => request.abort(), 12000);
   try {
-    const r = await fetch('api/state', { cache: 'no-store' });
-    if (!r.ok) return;
+    const r = await fetch('api/state', { signal: request.signal, cache: 'no-store' });
+    if (!r.ok) throw new Error("HTTP " + r.status);
     const d = await r.json();
+    if (stateRead !== request) return;
     lastData = d;
     const svc = d.service || {};
     const st = d.state || {};
@@ -427,10 +445,21 @@ async function refresh() {
         <td class="num ${f.rpnl_usd>=0?'pos':'neg'}">${f.rpnl_usd ? fmtSign(f.rpnl_usd, 3) : '--'}</td>
       </tr>
     `; }).join('') || '<tr><td colspan="10" class="muted">等待真实逐笔成交触发仿真成交...</td></tr>';
-  } catch (e) {}
+    document.getElementById("readError").textContent = "";
+  } catch (e) {
+    if (stateRead !== request) return;
+    document.getElementById("readError").textContent = "刷新失败，数据可能已过期";
+  } finally {
+    clearTimeout(timer);
+    if (stateRead === request) stateRead = null;
+  }
 }
-refresh();
-setInterval(refresh, 3000);
+function pollVisible() {
+  if (!document.hidden && !stateRead) refresh();
+}
+document.addEventListener("visibilitychange", pollVisible);
+pollVisible();
+setInterval(pollVisible, 3000);
 </script>
 </body>
 </html>

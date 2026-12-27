@@ -853,18 +853,33 @@ def us_equity_session() -> str:
     return "closed"
 
 
-def read_unit_status(unit: str) -> dict:
-    props = [
-        "ActiveState",
-        "SubState",
-        "MainPID",
-        "MemoryCurrent",
-        "CPUUsageNSec",
-        "ActiveEnterTimestampRealtime",
-        "ExecStart",
-        "Result",
-        "NRestarts",
-    ]
+_STATUS_PROPS = [
+    "Id",
+    "ActiveState",
+    "SubState",
+    "MainPID",
+    "MemoryCurrent",
+    "CPUUsageNSec",
+    "ActiveEnterTimestampRealtime",
+    "ExecStart",
+    "Result",
+    "NRestarts",
+]
+
+
+def _unit_reports(units: list[str]) -> dict[str, str]:
+    """Read all managed units in one call. Never associate records by position."""
+    cmd = ["systemctl", "show", "--property=" + ",".join(_STATUS_PROPS), *units]
+    raw = subprocess.check_output(cmd, text=True, timeout=2.5)
+    reports = {}
+    for block in re.split(r"\n\s*\n", raw):
+        match = re.search(r"^Id=(.+)$", block, re.M)
+        if match:
+            reports[match.group(1)] = block
+    return reports
+
+
+def read_unit_status(unit: str, raw: str | None = None) -> dict:
     out = {
         "unit": unit,
         "active": False,
@@ -880,10 +895,10 @@ def read_unit_status(unit: str) -> dict:
         "target_duration_sec": 86400,
     }
     try:
-        cmd = ["systemctl", "show", unit]
-        for p in props:
-            cmd.extend(["-p", p])
-        raw = subprocess.check_output(cmd, text=True, timeout=2.5)
+        if raw is None:
+            raw = subprocess.check_output(
+                ["systemctl", "show", unit, "--property=" + ",".join(_STATUS_PROPS)],
+                text=True, timeout=2.5)
         kv = {}
         for ln in raw.splitlines():
             if "=" in ln:
@@ -2073,8 +2088,12 @@ def build_ops_state() -> dict:
     breaker_events, latest_halt = parse_arb_breaker_events(40)
     services_out = []
     arb_svc = None
+    try:
+        reports = _unit_reports([meta["unit"] for meta in MANAGED_SERVICES])
+    except (OSError, subprocess.SubprocessError):
+        reports = {}  # Keep individual probes working on older systemd versions.
     for meta in MANAGED_SERVICES:
-        st = read_unit_status(meta["unit"])
+        st = read_unit_status(meta["unit"], reports.get(meta["unit"]))
         item = {**meta, **st}
         if meta["unit"] == SERVICE_NAME:
             arb_svc = item

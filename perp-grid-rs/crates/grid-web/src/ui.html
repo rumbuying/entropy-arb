@@ -643,7 +643,7 @@
   <div class="card section">
     <div class="card-title">
       <span>全局引擎事件流（状态切换 · 成交 · 自愈 · 告警）</span>
-      <span class="card-meta" id="last-refresh">每 3 秒自动刷新</span>
+      <span class="warn-c" id="readError" role="status"></span> <span class="card-meta" id="last-refresh">每 3 秒自动刷新</span>
     </div>
     <div class="logs" id="events-box">加载中…</div>
   </div>
@@ -1045,7 +1045,10 @@ async function api(path, opts = {}) {
     cache: "no-store",
     ...opts,
   });
-  const data = await res.json().catch(() => ({}));
+  const data = await res.json().catch(err => {
+    if (!opts.method) throw err;
+    return {};
+  });
   if (!res.ok) throw new Error(data.error || (data.errors && data.errors.join("; ")) || `HTTP ${res.status}`);
   return data;
 }
@@ -1081,40 +1084,73 @@ function statusBadge(st) {
   return `<span class="badge ${cls}">${txt}</span>`;
 }
 
-async function refreshAll() {
+// Each panel owns its GET. Slow history must not delay the next status poll.
+const pendingReads = new Map();
+const failedReads = new Set();
+async function refreshPanel(name, manual, read, render) {
+  const previous = pendingReads.get(name);
+  if (previous && !manual) return;
+  if (previous) previous.abort();
+  const request = new AbortController();
+  pendingReads.set(name, request);
+  const timeout = setTimeout(() => request.abort(), 12000);
   try {
-    const [st, gl, eq, ev, sc] = await Promise.all([
-      api("status"),
-      api("grids"),
-      api("equity?limit=400"),
-      api("events?limit=60"),
-      api("scanner").catch(() => ({ updated_ts: 0, candidates: [] })),
-    ]);
-    state.status = st;
-    state.grids = gl.grids || [];
-    state.equity = eq.equity || [];
-    state.events = ev.events || [];
-    state.scanner = sc.candidates || [];
-    state.scannerUpdatedTs = sc.updated_ts || 0;
-
-    // Auto-select first active grid so the visual ladder is immediately visible on load
-    if (!state.selectedId && state.grids.length > 0) {
-      const firstActive = state.grids.find((g) => g.record.status !== "STOPPED") || state.grids[0];
-      state.selectedId = firstActive.record.config.id;
+    const data = await read(request.signal);
+    if (pendingReads.get(name) !== request) return;
+    render(data);
+    failedReads.delete(name);
+  } catch (err) {
+    if (pendingReads.get(name) === request) failedReads.add(name);
+  } finally {
+    clearTimeout(timeout);
+    if (pendingReads.get(name) === request) {
+      pendingReads.delete(name);
+      document.getElementById("readError").textContent = failedReads.size
+        ? Array.from(failedReads).join("、") + "刷新失败" : "";
     }
-
-    renderHeader();
-    renderKpis();
-    renderEquityChart();
-    renderExchangePositions();
-    renderGrids();
-    renderWorkbench();
-    renderScanner();
-    renderGlobalEvents();
-    $("last-refresh").textContent = `已更新 ${fmtCst(Date.now())} · 每 3s 自动刷新`;
-  } catch (e) {
-    $("last-refresh").textContent = `刷新失败: ${e.message}`;
   }
+}
+
+// History is sampled once a minute. Live venue balances still redraw every poll.
+let equityUpdated = -Infinity;
+function refreshAll(manual = true) {
+  return Promise.all([
+    refreshPanel("状态", manual, signal => Promise.all([
+      api("status", { signal }), api("grids", { signal }),
+    ]), ([st, gl]) => {
+      state.status = st;
+      state.grids = gl.grids || [];
+      // Auto-select first active grid so the visual ladder is immediately visible on load
+      if (!state.selectedId && state.grids.length > 0) {
+        const firstActive = state.grids.find((g) => g.record.status !== "STOPPED") || state.grids[0];
+        state.selectedId = firstActive.record.config.id;
+      }
+
+      renderHeader();
+      renderKpis();
+      if (state.equity.length) renderEquityChart();
+      renderExchangePositions();
+      renderGrids();
+      renderWorkbench();
+      $("last-refresh").textContent = `已更新 ${fmtCst(Date.now())} · 每 3s 自动刷新`;
+    }),
+    (manual || performance.now() - equityUpdated >= 15000) && refreshPanel("权益", manual, signal => api("equity?limit=400", { signal }), eq => {
+      equityUpdated = performance.now();
+      state.equity = eq.equity || [];
+      $("eq-samples").textContent = `${state.equity.length} 次采样`;
+      renderEquityChart();
+    }),
+    refreshPanel("事件", manual, signal => api("events?limit=60", { signal }), ev => {
+      state.events = ev.events || [];
+      renderGlobalEvents();
+    }),
+    refreshPanel("雷达", manual, signal => api("scanner", { signal }), sc => {
+      if (sc.updated_ts && sc.updated_ts < state.scannerUpdatedTs) return;
+      state.scanner = sc.candidates || [];
+      state.scannerUpdatedTs = sc.updated_ts || 0;
+      renderScanner();
+    }),
+  ]);
 }
 
 function renderHeader() {
@@ -1286,9 +1322,13 @@ function buildEquitySeries(filter) {
   return series;
 }
 
+let equityChartKey;
 function renderEquityChart() {
   const box = $("chart-box");
   const series = buildEquitySeries(state.eqFilter);
+  const key = JSON.stringify([state.eqFilter, series]);
+  if (key === equityChartKey) return;
+  equityChartKey = key;
   if (series.length < 2) {
     $("chart-meta").textContent = "等待累计采样点…";
     box.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100%;color:var(--muted);font-size:12.5px">正在累计账户权益采样点（每 60 秒记录一次）…</div>';
@@ -1704,7 +1744,25 @@ async function switchTab(tab) {
   if (g) await loadTabContent(g);
 }
 
+let tabRead;
 async function loadTabContent(g) {
+  const key = [g.record.config.id, state.activeTab].join("/");
+  if (tabRead?.key === key) return;
+  if (tabRead) tabRead.request.abort();
+  const request = new AbortController();
+  tabRead = { key, request };
+  const timeout = setTimeout(() => request.abort(), 12000);
+  try {
+    await renderTabContent(g, request.signal);
+  } catch (err) {
+    if (tabRead?.request === request) $("tab-meta").textContent = "刷新失败";
+  } finally {
+    clearTimeout(timeout);
+    if (tabRead?.request === request) tabRead = null;
+  }
+}
+
+async function renderTabContent(g, signal) {
   const el = $("tab-content");
   const id = g.record.config.id;
   if (state.activeTab === "orders") {
@@ -1724,7 +1782,8 @@ async function loadTabContent(g) {
         <td class="muted">${esc((o.order_id || "").slice(0, 16))}…</td>
       </tr>`).join("")}</tbody></table>`;
   } else if (state.activeTab === "fills") {
-    const d = await api(`grids/${id}/fills?limit=80`);
+    const d = await api(`grids/${id}/fills?limit=80`, { signal });
+    if (signal.aborted || id !== state.selectedId) return;
     const rows = d.fills || [];
     $("tab-meta").textContent = `${rows.length} 笔成交`;
     el.innerHTML = rows.length
@@ -1738,7 +1797,8 @@ async function loadTabContent(g) {
         </tr>`).join("") + "</tbody></table>"
       : '<div class="muted" style="text-align:center;padding:30px 0">暂无成交记录，挂单队列运行中…</div>';
   } else if (state.activeTab === "funding") {
-    const d = await api(`grids/${id}/funding?limit=80`);
+    const d = await api(`grids/${id}/funding?limit=80`, { signal });
+    if (signal.aborted || id !== state.selectedId) return;
     const rows = d.funding || [];
     $("tab-meta").textContent = `${rows.length} 条资金费`;
     el.innerHTML = rows.length
@@ -1750,7 +1810,8 @@ async function loadTabContent(g) {
         </tr>`).join("") + "</tbody></table>"
       : '<div class="muted" style="text-align:center;padding:30px 0">暂无资金费结算记录</div>';
   } else {
-    const d = await api(`grids/${id}/events?limit=80`);
+    const d = await api(`grids/${id}/events?limit=80`, { signal });
+    if (signal.aborted || id !== state.selectedId) return;
     const rows = d.events || [];
     $("tab-meta").textContent = `${rows.length} 条事件`;
     el.innerHTML = rows.length
@@ -2167,8 +2228,12 @@ async function submitAdjust() {
   } catch (e) { toast("调参失败: " + e.message); }
 }
 
-refreshAll();
-setInterval(refreshAll, 3000);
+function pollVisible() {
+  if (!document.hidden) refreshAll(false);
+}
+document.addEventListener("visibilitychange", pollVisible);
+pollVisible();
+setInterval(pollVisible, 3000);
 </script>
 </body>
 </html>

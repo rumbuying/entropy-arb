@@ -447,7 +447,7 @@
     <div class="card">
       <div class="card-title">
         <span>各交易所实刷量 & 共享账号资源</span>
-        <span id="tsBadge" class="card-meta">--</span>
+        <span class="warn-c" role="status" id="readError"></span> <span id="tsBadge" class="card-meta">--</span>
       </div>
       <div class="scroll" style="max-height:300px;">
         <table>
@@ -579,8 +579,16 @@
 </div>
 
 <script>
-const fmtUsd = (v, d=2) => (v < 0 ? '-$' : '$') + Math.abs(v || 0).toLocaleString('en-US', {minimumFractionDigits: d, maximumFractionDigits: d});
-const fmtTime = (ms) => ms ? new Date(ms).toLocaleTimeString('zh-CN', {hour12:false}) : '--';
+const usdFormats = new Map();
+function formatAmount(v, d) {
+  if (!usdFormats.has(d)) {
+    usdFormats.set(d, new Intl.NumberFormat('en-US', { minimumFractionDigits: d, maximumFractionDigits: d }));
+  }
+  return usdFormats.get(d).format(Math.abs(v || 0));
+}
+const fmtUsd = (v, d=2) => (v < 0 ? '-$' : '$') + formatAmount(v, d);
+const timeFormat = new Intl.DateTimeFormat('zh-CN', {hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit'});
+const fmtTime = ms => ms ? timeFormat.format(new Date(ms)) : '--';
 let latestTasksMap = {};
 let editingTaskId = null;
 let activeTab = 'scores';
@@ -612,6 +620,7 @@ syncThemeLabel();
 
 function switchTab(name) {
   activeTab = name;
+  if (name === 'cycles' || name === 'events') refreshHistory(name, false);
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
   ['scores', 'conflicts', 'cycles', 'events'].forEach(k => {
     document.getElementById('pane-' + k).style.display = (k === name) ? 'block' : 'none';
@@ -813,15 +822,64 @@ function renderWearChart(series) {
     </svg>`;
 }
 
-async function refresh() {
+// Each panel owns its GET. Slow history must not delay the next status poll.
+const pendingReads = new Map();
+const failedReads = new Set();
+async function refreshPanel(name, manual, read, render) {
+  const previous = pendingReads.get(name);
+  if (previous && !manual) return;
+  if (previous) previous.abort();
+  const request = new AbortController();
+  pendingReads.set(name, request);
+  const timeout = setTimeout(() => request.abort(), 12000);
   try {
-    const [st, cyc, ev, ws] = await Promise.all([
-      fetch('./api/status').then(r=>r.json()),
-      fetch('./api/cycles?limit=60').then(r=>r.json()),
-      fetch('./api/events?limit=50').then(r=>r.json()),
-      fetch('./api/wear-series?limit=120').then(r=>r.json()),
-    ]);
+    const data = await read(request.signal);
+    if (pendingReads.get(name) !== request) return;
+    render(data);
+    failedReads.delete(name);
+  } catch (err) {
+    if (pendingReads.get(name) === request) failedReads.add(name);
+  } finally {
+    clearTimeout(timeout);
+    if (pendingReads.get(name) === request) {
+      pendingReads.delete(name);
+      document.getElementById("readError").textContent = failedReads.size
+        ? Array.from(failedReads).join("、") + "刷新失败" : "";
+    }
+  }
+}
 
+async function readPanel(path, signal) {
+  const response = await fetch('./api/' + path, { signal, cache: 'no-store' });
+  if (!response.ok) throw new Error('HTTP ' + response.status);
+  return response.json();
+}
+
+// Refresh hidden history counters less often. Opening a tab fetches current rows.
+const historyUpdated = { cycles: -Infinity, events: -Infinity };
+function refreshHistory(name, manual) {
+  if (!manual && activeTab !== name && performance.now() - historyUpdated[name] < 15000) return;
+  const cycles = name === 'cycles';
+  return refreshPanel(cycles ? "记录" : "事件", manual,
+    signal => readPanel(cycles ? "cycles?limit=60" : "events?limit=50", signal),
+    data => {
+      if (cycles) renderCycles(data);
+      else renderEvents(data);
+      historyUpdated[name] = performance.now();
+    });
+}
+
+function refresh(manual = true) {
+  return Promise.all([
+    refreshPanel("状态", manual, signal => readPanel("status", signal), renderStatus),
+    refreshPanel("磨损", manual, signal => readPanel("wear-series?limit=120", signal),
+      ws => renderWearChart(ws.series || [])),
+    refreshHistory("cycles", manual),
+    refreshHistory("events", manual),
+  ]);
+}
+
+function renderStatus(st) {
     const mp = document.getElementById('modePill');
     if (st.sim_mode) { mp.innerHTML = '<span class="dot"></span>SIM 离线'; mp.className = 'pill rwa'; }
     else if (st.dry_run) { mp.innerHTML = '<span class="dot"></span>DRY-RUN'; mp.className = 'pill warn'; }
@@ -888,7 +946,6 @@ async function refresh() {
         <div class="v ${v>=0?'pos':'neg'}">${fmtUsd(v, 4)}</div>
       </div>
     `).join('');
-    renderWearChart(ws.series || []);
 
     latestTasksMap = {};
     tasks.forEach(t => { latestTasksMap[t.config.id] = t; });
@@ -931,12 +988,8 @@ async function refresh() {
 
     const scores = st.symbol_scores || [];
     const conflicts = st.conflicts || [];
-    const cycles = cyc.cycles || [];
-    const events = ev.events || [];
     document.getElementById('cntScores').textContent = scores.length;
     document.getElementById('cntConflicts').textContent = conflicts.length;
-    document.getElementById('cntCycles').textContent = cycles.length;
-    document.getElementById('cntEvents').textContent = events.length;
 
     document.getElementById('scoresBody').innerHTML = scores.map(s => `
       <tr>
@@ -959,7 +1012,11 @@ async function refresh() {
         <td class="warn-c mono" style="font-size:11.5px;">${c.reason}</td>
       </tr>
     `).join('') || '<tr><td colspan="5" class="pos">当前无外部冲突占用</td></tr>';
+}
 
+function renderCycles(cyc) {
+    const cycles = cyc.cycles || [];
+    document.getElementById('cntCycles').textContent = cycles.length;
     document.getElementById('cyclesBody').innerHTML = cycles.map(c => `
       <tr>
         <td class="mono">${fmtTime(c.started_ts_ms)} <b>${c.symbol}</b></td>
@@ -973,7 +1030,11 @@ async function refresh() {
         <td>${c.entry_hedge_was_maker && c.exit_hedge_was_maker ? '<span class="pill on">双Maker</span>' : (c.chase_escape_count > 0 ? `<span class="pill warn">IOC逃生(${c.chase_escape_count})</span>` : '<span class="pill info">混合</span>')}</td>
       </tr>
     `).join('') || '<tr><td colspan="9" class="muted">暂无刷量记录</td></tr>';
+}
 
+function renderEvents(ev) {
+    const events = ev.events || [];
+    document.getElementById('cntEvents').textContent = events.length;
     document.getElementById('eventsBody').innerHTML = events.map(e => `
       <tr>
         <td class="mono muted">${fmtTime(e.ts_ms)}</td>
@@ -982,13 +1043,14 @@ async function refresh() {
         <td style="white-space:normal;">${e.message}</td>
       </tr>
     `).join('') || '<tr><td colspan="4" class="muted">暂无事件</td></tr>';
-  } catch (err) {
-    console.error(err);
-  }
 }
 
-refresh();
-setInterval(refresh, 2500);
+function pollVisible() {
+  if (!document.hidden) refresh(false);
+}
+document.addEventListener("visibilitychange", pollVisible);
+pollVisible();
+setInterval(pollVisible, 2500);
 </script>
 </body>
 </html>

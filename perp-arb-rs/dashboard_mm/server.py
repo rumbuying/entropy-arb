@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import time
+import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -110,6 +111,44 @@ def _build_api_state(*, portal=False) -> dict:
     }
 
 
+# Only precompute the full view while a dashboard is being watched. The portal
+# never wakes this worker or needs the fills/equity history.
+_snapshot_lock = threading.Lock()
+_rebuild_lock = threading.Lock()
+_snapshot = {}
+_last_view = float("-inf")
+
+
+def _state_payload(*, refresh=False) -> bytes:
+    global _last_view
+    with _snapshot_lock:
+        now = time.monotonic()
+        if not refresh:
+            _last_view = now
+            if now - _snapshot.get("ts", float("-inf")) < 4:
+                return _snapshot["payload"]
+    with _rebuild_lock:
+        with _snapshot_lock:
+            if _snapshot.get("ts", float("-inf")) >= now:
+                return _snapshot["payload"]
+        payload = json.dumps(_build_api_state(), ensure_ascii=False, separators=(",", ":")).encode()
+        with _snapshot_lock:
+            _snapshot.update(ts=time.monotonic(), payload=payload)
+        return payload
+
+
+def _snapshot_worker():
+    while True:
+        time.sleep(2)
+        with _snapshot_lock:
+            if time.monotonic() - _last_view > 12:
+                continue
+        try:
+            _state_payload(refresh=True)
+        except Exception as exc:
+            print(f"[hl-mm-web] snapshot failed: {type(exc).__name__}", flush=True)
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:
         return
@@ -135,7 +174,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/state":
             portal = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("view") == ["portal"]
-            payload = json.dumps(_build_api_state(portal=portal), ensure_ascii=False).encode("utf-8")
+            if portal:
+                payload = json.dumps(_build_api_state(portal=True), ensure_ascii=False).encode()
+            else:
+                payload = _state_payload()
             self._send(200, payload, "application/json; charset=utf-8")
             return
         if path == "/health":
@@ -148,6 +190,7 @@ def main() -> None:
     srv = ThreadingHTTPServer((BIND_HOST, BIND_PORT), Handler)
     srv.daemon_threads = True
     print(f"[hl-mm-web] listening on http://{BIND_HOST}:{BIND_PORT}", flush=True)
+    threading.Thread(target=_snapshot_worker, daemon=True).start()
     srv.serve_forever()
 
 

@@ -1345,9 +1345,31 @@ def build_chain_state(chain_key: str, force: bool = False, allow_blocking_rpc: b
             "logs_tail": logs_tail,
         }
 
+        encoded = _encode(state)
         with _STATE_LOCK:
-            _STATE_CACHE[ckey] = {"ts": time.monotonic(), "data": state}
+            _STATE_CACHE[ckey] = {"ts": time.monotonic(), "data": state, "encoded": encoded}
         return state
+
+
+def _encode(data: dict) -> bytes:
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _state_payload(chain: str, state: dict, overview: dict, portal: bool) -> bytes:
+    if portal:
+        return _encode({"chains_overview": overview, "watchlist": state["watchlist"][:4],
+                        "scanner": {"rpc_p50_ms": state["scanner"]["rpc_p50_ms"]}})
+    # Only the immutable snapshot is cached. Attach current cross-chain and edge data
+    # without re-encoding hundreds of borrowers or mixing snapshot generations.
+    extras = {"chains_overview": overview}
+    if chain == "base":
+        extras["base_edge"] = edge_summary()
+    with _STATE_LOCK:
+        cached = _STATE_CACHE.get(chain, {})
+        encoded = cached.get("encoded") if cached.get("data") is state else None
+    if not encoded or encoded == b"{}":
+        return _encode({**state, **extras})
+    return encoded[:-1] + b"," + _encode(extras)[1:]
 
 
 def build_overview(force: bool = False) -> dict:
@@ -1435,14 +1457,8 @@ class MevDashboardHandler(BaseHTTPRequestHandler):
             if chain not in CHAINS:
                 chain = "hyperevm"
             force = qs.get("force", ["0"])[0] in ("1", "true")
-            st = dict(build_chain_state(chain, force=force))
-            st["chains_overview"] = build_overview(force=False)
-            if qs.get("view") == ["portal"]:
-                st = {"chains_overview": st["chains_overview"], "watchlist": st["watchlist"][:4],
-                      "scanner": {"rpc_p50_ms": st["scanner"]["rpc_p50_ms"]}}
-            elif chain == "base":
-                st["base_edge"] = edge_summary()
-            payload = json.dumps(st, ensure_ascii=False).encode("utf-8")
+            state = build_chain_state(chain, force=force)
+            payload = _state_payload(chain, state, build_overview(), qs.get("view") == ["portal"])
             self._send(200, payload, "application/json; charset=utf-8")
             return
 

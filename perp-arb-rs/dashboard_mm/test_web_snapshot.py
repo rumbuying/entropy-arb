@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,3 +19,14 @@ class TailTest(unittest.TestCase):
         with patch.object(server, "_read_jsonl_tail") as read, patch.object(server, "_read_service_status", return_value={}):
             self.assertNotIn("fills", server._build_api_state(portal=True))
             read.assert_not_called()
+
+    def test_snapshot_reuse_refresh_and_expiry(self):
+        with patch.object(server, "_snapshot", {}) as cache, patch.object(
+                server, "_build_api_state", side_effect=[{"i": i} for i in range(3)]) as build:
+            self.assertEqual(json.loads(server._state_payload()), {"i": 0})
+            self.assertEqual(json.loads(server._state_payload()), {"i": 0})
+            server._state_payload(refresh=True)
+            self.assertEqual(json.loads(server._state_payload()), {"i": 1})
+            cache["ts"] -= 5
+            self.assertEqual(json.loads(server._state_payload()), {"i": 2})
+            self.assertEqual(build.call_count, 3)

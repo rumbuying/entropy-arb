@@ -302,6 +302,7 @@
   <span class="pill" id="modePill"><span class="dot"></span>连接中…</span>
   <span class="spacer"></span>
   <span class="clock" id="clock">--:--:--</span>
+  <span id="readError" role="status" class="neg"></span>
   <button class="btn" onclick="refreshState(true)">刷新</button>
   <button class="btn" id="themeBtn" onclick="toggleTheme()">切换深色</button>
 </header>
@@ -650,7 +651,13 @@ let curChain = (() => {
   return 'hyperevm';
 })();
 
-const fmtUsd = (v, d = 2) => (v < 0 ? '-$' : '$') + Math.abs(v || 0).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+const usdFormats = new Map();
+function fmtUsd(v, d = 2) {
+  if (!usdFormats.has(d)) {
+    usdFormats.set(d, new Intl.NumberFormat('en-US', { minimumFractionDigits: d, maximumFractionDigits: d }));
+  }
+  return (v < 0 ? '-$' : '$') + usdFormats.get(d).format(Math.abs(v || 0));
+}
 const fmtNative = (v, sym) => {
   const n = Number(v || 0);
   const d = (sym === 'ETH' && n < 0.2) ? 5 : (sym === 'POL' ? 2 : 4);
@@ -776,11 +783,16 @@ function setLogMode(m) {
   renderLogs();
 }
 
+let watchKey;
 function renderWatchlist() {
   if (!STATE) return;
   const list = STATE.watchlist || [];
   const explorer = (STATE.chain && STATE.chain.explorer) || 'https://hyperevmscan.io';
   const q = (document.getElementById('watchSearch').value || '').trim().toLowerCase();
+
+  const key = JSON.stringify([explorer, list, curFilter, q, STATE.config?.hot_watch_hf_threshold]);
+  if (watchKey === key) return;
+  watchKey = key;
 
   // Dynamically build protocol filter buttons for active chain
   const groupCounts = {};
@@ -1194,20 +1206,37 @@ function renderAll(st) {
     `${chain.label} · 同步时间 ${st.ts_cst || '--'} CST · RPC:${oc.rpc_ok ? 'OK' : 'WARN'} · PID:${svc.pid || '--'}`;
 }
 
+let stateRead;
 async function refreshState(force = false) {
   const targetChain = curChain;
+  if (stateRead) stateRead.abort();
+  const request = new AbortController();
+  stateRead = request;
+  const timer = setTimeout(() => request.abort(), 12000);
   try {
     const qs = `?chain=${encodeURIComponent(targetChain)}` + (force ? '&force=1' : '');
-    const r = await fetch('./api/state' + qs, { cache: 'no-store' });
-    if (!r.ok) return;
+    const r = await fetch('./api/state' + qs, { signal: request.signal, cache: 'no-store' });
+    if (!r.ok) throw new Error("HTTP " + r.status);
     const data = await r.json();
+    if (stateRead !== request) return;
     if (curChain !== targetChain) return; // ignore stale response after fast tab switch
     renderAll(data);
-  } catch (e) {}
+    document.getElementById("readError").textContent = "";
+  } catch (e) {
+    if (stateRead !== request) return;
+    document.getElementById("readError").textContent = "刷新失败，数据可能已过期";
+  } finally {
+    clearTimeout(timer);
+    if (stateRead === request) stateRead = null;
+  }
 }
 
-refreshState(false);
-setInterval(() => refreshState(false), 4000);
+function pollVisible() {
+  if (!document.hidden && !stateRead) refreshState();
+}
+document.addEventListener("visibilitychange", pollVisible);
+pollVisible();
+setInterval(pollVisible, 4000);
 </script>
 </body>
 </html>

@@ -763,27 +763,43 @@ function renderState(d) {
   }
 }
 
+let stateRead;
 async function refreshState() {
+  if (stateRead) stateRead.abort();
+  const request = new AbortController();
+  stateRead = request;
+  const timer = setTimeout(() => request.abort(), 12000);
   try {
-    const r = await fetch(`${API_BASE}/api/ops/state`, { cache: "no-store" });
+    const r = await fetch(`${API_BASE}/api/ops/state`, { signal: request.signal, cache: "no-store" });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const data = await r.json();
+    if (stateRead !== request) return;
     renderState(data);
   } catch (e) {
+    if (stateRead !== request) return;
     $("heroMeta").textContent = `状态拉取失败: ${e.message}`;
+  } finally {
+    clearTimeout(timer);
+    if (stateRead === request) stateRead = null;
   }
 }
 
+let logsRead;
 async function loadLogs() {
   const svc = $("logSvc").value;
   const level = $("logLevel").value;
   const q = $("logSearch").value.trim();
   const hideStatus = $("logHideStatus").checked ? "1" : "0";
   const qs = new URLSearchParams({ service: svc, lines: "160", level, q, hide_status: hideStatus });
+  if (logsRead) logsRead.abort();
+  const request = new AbortController();
+  logsRead = request;
+  const timer = setTimeout(() => request.abort(), 12000);
   try {
-    const r = await fetch(`${API_BASE}/api/ops/logs?${qs.toString()}`, { cache: "no-store" });
+    const r = await fetch(`${API_BASE}/api/ops/logs?${qs.toString()}`, { signal: request.signal, cache: "no-store" });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const data = await r.json();
+    if (logsRead !== request) return;
     $("logMeta").textContent = `${data.source || svc} · 匹配 ${data.total_matched || 0} 行，显示最新 ${(data.lines || []).length} 行`;
     const box = $("logBox");
     const lines = data.lines || [];
@@ -800,7 +816,11 @@ async function loadLogs() {
       box.scrollTop = box.scrollHeight;
     }
   } catch (e) {
+    if (logsRead !== request) return;
     $("logBox").textContent = `日志加载失败: ${e.message}`;
+  } finally {
+    clearTimeout(timer);
+    if (logsRead === request) logsRead = null;
   }
 }
 
@@ -811,8 +831,7 @@ function focusLogs(unit) {
 }
 
 async function refreshAll(withLogs = false) {
-  await refreshState();
-  if (withLogs) await loadLogs();
+  await Promise.all([refreshState(), withLogs && loadLogs()]);
 }
 
 function openConfirm(unit, action) {
@@ -874,13 +893,22 @@ async function submitAction() {
     busy = false;
     pendingAction = null;
     $("confirmMask").classList.remove("show");
-    await refreshState();
-    await loadLogs();
+    await refreshAll(true);
   }
 }
 
-refreshAll(true);
-setInterval(refreshState, 5000);
+function pollVisible() {
+  if (!document.hidden && !stateRead) refreshState();
+}
+function resumeOps() {
+  if (!document.hidden) {
+    pollVisible();
+    if (!logsRead) loadLogs();
+  }
+}
+document.addEventListener("visibilitychange", resumeOps);
+resumeOps();
+setInterval(pollVisible, 5000);
 </script>
 </body>
 </html>

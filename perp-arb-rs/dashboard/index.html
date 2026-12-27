@@ -707,7 +707,11 @@
     return String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
   }
 
+  let chartKey;
   function renderChart(series, startEq) {
+    const key = JSON.stringify([series, startEq, chartMode]);
+    if (key === chartKey) return;
+    chartKey = key;
     const box = $("chart-box");
     if (!series || series.length < 2) {
       box.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100%;color:var(--muted);font-size:12.5px">正在累计权益采样点（每 15 秒一次）…</div>';
@@ -819,11 +823,17 @@
   $("chart-tab-daily").onclick = () => setChartMode("daily");
   $("chart-tab-run").onclick = () => setChartMode("run");
 
+  let stateRead;
   async function refresh() {
+    if (stateRead) stateRead.abort();
+    const request = new AbortController();
+    stateRead = request;
+    const timer = setTimeout(() => request.abort(), 12000);
     try {
-      const resp = await fetch("api/state", { cache: "no-store" });
+      const resp = await fetch("api/state", { signal: request.signal, cache: "no-store" });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const d = await resp.json();
+      if (stateRead !== request) return;
       lastState = d;
 
       const svc = d.service || {};
@@ -1194,12 +1204,20 @@
       }).join("") || "暂无日志";
       $("last-refresh").textContent = `已更新 ${fmtCst(d.server_ts)} · 每 3s 自动刷新`;
     } catch (e) {
+      if (stateRead !== request) return;
       $("last-refresh").textContent = `刷新失败: ${e.message}`;
+    } finally {
+      clearTimeout(timer);
+      if (stateRead === request) stateRead = null;
     }
   }
 
-  refresh();
-  setInterval(refresh, 3000);
+  function pollVisible() {
+    if (!document.hidden && !stateRead) refresh();
+  }
+  document.addEventListener("visibilitychange", pollVisible);
+  pollVisible();
+  setInterval(pollVisible, 3000);
 })();
 </script>
 </body>

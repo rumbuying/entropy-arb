@@ -2,6 +2,7 @@
 
 location = /vol { return 308 /vol/; }
 
+# Optionally include nginx-vol-ui.inc here for UI updates without restarting the engine.
 location ^~ /vol/ {
     if ($entropy_grid_origin_allowed = 0) {
         return 403;

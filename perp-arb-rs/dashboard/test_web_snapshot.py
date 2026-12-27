@@ -42,3 +42,14 @@ class SnapshotTests(unittest.TestCase):
                 actual = server.parse_equity()
                 with patch.object(server, "_EQUITY_CACHE", {"sig": None}):
                     self.assertEqual(actual, server.parse_equity())
+
+    def test_ops_reads_units_by_id_and_retries_only_missing_units(self):
+        raw = "ActiveState=inactive\nId=b.service\n\nId=a.service\nActiveState=active\nMainPID=12345\n"
+        units = ["a.service", "b.service", "c.service"]
+        with patch.object(server.subprocess, "check_output", side_effect=[raw, "ActiveState=failed"]) as probe:
+            reports = server._unit_reports(units)
+            states = [server.read_unit_status(u, reports.get(u)) for u in units]
+        self.assertEqual([s["state"] for s in states], ["active", "inactive", "failed"])
+        self.assertEqual(states[0]["pid"], 12345)
+        self.assertEqual(probe.call_count, 2)
+        self.assertIn("c.service", probe.call_args.args[0])

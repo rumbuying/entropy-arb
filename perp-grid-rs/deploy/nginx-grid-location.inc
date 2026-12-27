@@ -16,6 +16,7 @@ location = /grid/ondo/ { return 308 /grid/; }
 location = /grid/arcus { return 308 /grid/; }
 location = /grid/arcus/ { return 308 /grid/; }
 
+# Optionally include nginx-grid-ui.inc here for UI updates without restarting the engine.
 location ^~ /grid/ {
     if ($entropy_grid_origin_allowed = 0) {
         return 403;
