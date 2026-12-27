@@ -1,9 +1,9 @@
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use mev_core::abi::{
-    decode_precompile_bbo, decode_precompile_px, decode_slot0, encode_precompile_index,
-    format_address, parse_address, read_address_word, read_u128_word, read_u64_word, Call3,
-    PRECOMPILE_BBO, PRECOMPILE_ORACLE_PX, SEL_GET_BASEFEE, SEL_GET_BLOCK_NUMBER, SEL_GLOBAL_STATE,
+    call_l2_block_number, decode_precompile_bbo, decode_precompile_px, decode_slot0,
+    encode_precompile_index, format_address, parse_address, read_address_word, read_u128_word,
+    read_u64_word, Call3, PRECOMPILE_BBO, PRECOMPILE_ORACLE_PX, SEL_GET_BASEFEE, SEL_GLOBAL_STATE,
     SEL_LIQUIDITY, SEL_SLOT0, SEL_TOKEN0,
 };
 use mev_core::arb::BboQuote;
@@ -82,12 +82,8 @@ pub async fn sync_block_snapshot(
     let mc3_addr = parse_address(&cfg.network.multicall3_address)?;
     let mut calls = Vec::with_capacity(2 + pools.len() * 2 + cfg.precompiles.len() * 2);
 
-    // 0: blockNumber, 1: basefee
-    calls.push(Call3 {
-        target: mc3_addr,
-        allow_failure: false,
-        call_data: SEL_GET_BLOCK_NUMBER.to_vec(),
-    });
+    // 0: canonical L2 blockNumber (ArbSys on Arbitrum, Multicall3 elsewhere), 1: basefee
+    calls.push(call_l2_block_number(cfg.network.chain_id, mc3_addr, false));
     calls.push(Call3 {
         target: mc3_addr,
         allow_failure: true,

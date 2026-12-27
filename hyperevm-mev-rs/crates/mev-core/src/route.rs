@@ -187,8 +187,45 @@ pub fn find_best_swap_routes(
             .partial_cmp(&a.est_out_human)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    results.truncate(max_routes);
-    results
+    if results.len() <= max_routes {
+        return results;
+    }
+
+    // Preserve route diversity when single-tick ranking favors a multi-hop path:
+    // always keep #1 overall AND reserve a slot for the best direct 1-hop pool (lower gas,
+    // no 3-hop tick-crossing IG reverts) plus the best 2-hop path when `max_routes >= 3`.
+    let mut picked_indices: Vec<usize> = Vec::with_capacity(max_routes);
+    picked_indices.push(0);
+
+    if max_routes >= 2 && results[0].steps.len() > 1 {
+        if let Some((idx, _)) = results
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, r)| r.steps.len() == 1)
+        {
+            picked_indices.push(idx);
+        }
+    }
+    if picked_indices.len() < max_routes && !picked_indices.iter().any(|&i| results[i].steps.len() == 2) {
+        if let Some((idx, _)) = results
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(i, r)| r.steps.len() == 2 && !picked_indices.contains(i))
+        {
+            picked_indices.push(idx);
+        }
+    }
+    for i in 1..results.len() {
+        if picked_indices.len() >= max_routes {
+            break;
+        }
+        if !picked_indices.contains(&i) {
+            picked_indices.push(i);
+        }
+    }
+    picked_indices.into_iter().map(|i| results[i].clone()).collect()
 }
 
 #[cfg(test)]
@@ -257,5 +294,70 @@ mod tests {
         assert!(routes[0].steps[1].zero_for_one); // WHYPE -> USDC
         // 100 kHYPE ~= 104.16 WHYPE ~= $7,291 USDC (minus ~6bp fees & small impact)
         assert!(routes[0].est_out_human > 7200.0 && routes[0].est_out_human < 7300.0);
+    }
+
+    #[test]
+    fn test_route_diversity_preserves_best_direct_one_hop_pool() {
+        let btc = tok("cbBTC", "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf", 8, false);
+        let weth = tok("WETH", "0x4200000000000000000000000000000000000006", 18, false);
+        let vvv = tok("VVV", "0xacfe6019ed1a7dc6f7b508c02d1b04ec88cc21bf", 18, false);
+        let usdc = tok("USDC", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", 6, true);
+
+        let make_pool = |id: usize, name: &str, ta: &TokenConfig, tb: &TokenConfig, fee_bps: f64| {
+            let (t0, t1) = if ta.address < tb.address {
+                (ta.clone(), tb.clone())
+            } else {
+                (tb.clone(), ta.clone())
+            };
+            ResolvedPool {
+                id,
+                name: name.into(),
+                dex: "Test".into(),
+                kind: "v3".into(),
+                address: [id as u8 + 1; 20],
+                address_hex: format!("0x{:040x}", id + 1),
+                token0: t0,
+                token1: t1,
+                fee_bps,
+            }
+        };
+
+        let p_direct = make_pool(0, "UNIV3-cbBTC-USDC-5bp", &usdc, &btc, 5.0);
+        let p_btc_weth = make_pool(1, "UNIV3-cbBTC-WETH-5bp", &weth, &btc, 5.0);
+        let p_weth_vvv_a = make_pool(2, "AERO-VVV-WETH-31bp", &weth, &vvv, 31.0);
+        let p_weth_vvv_b = make_pool(3, "UNIV3-VVV-WETH-100bp", &weth, &vvv, 100.0);
+        let p_vvv_usdc = make_pool(4, "UNIV3-VVV-USDC-30bp", &usdc, &vvv, 30.0);
+
+        let state_for = |p: &ResolvedPool, price_0_in_1: f64, liq_t1_human: f64| {
+            let dec_scale = 10.0_f64.powi(p.token0.decimals as i32 - p.token1.decimals as i32);
+            let s = (price_0_in_1 / dec_scale).sqrt();
+            let dec1 = 10.0_f64.powi(p.token1.decimals as i32);
+            let liq = ((liq_t1_human * dec1) / s) as u128;
+            PoolState::from_raw(p, 1, s * Q96, 0, liq, None).unwrap()
+        };
+
+        // Direct pool: 1 cbBTC = 50,000 USDC (token0=USDC, token1=cbBTC => price_0_in_1 = 1/50000)
+        // Stale 3-hop pools quote 1 cbBTC = 52,000 USDC via both VVV pools!
+        let mut states = HashMap::new();
+        states.insert(0, state_for(&p_direct, 1.0 / 50_000.0, 200.0));
+        states.insert(1, state_for(&p_btc_weth, 1.0 / 25.0, 200.0)); // 1 WETH = 1/25 cbBTC => 1 cbBTC = 25 WETH
+        states.insert(2, state_for(&p_weth_vvv_a, 105.0, 100_000.0)); // 1 WETH = 105 VVV
+        states.insert(3, state_for(&p_weth_vvv_b, 104.5, 100_000.0)); // 1 WETH = 104.5 VVV
+        states.insert(4, state_for(&p_vvv_usdc, 1.0 / 20.0, 100_000.0)); // 1 USDC = 1/20 VVV => 1 VVV = 20 USDC => 25*105*20 = 52,500
+
+        let pools = vec![p_direct, p_btc_weth, p_weth_vvv_a, p_weth_vvv_b, p_vvv_usdc];
+        let routes = find_best_swap_routes(
+            parse_address(&btc.address).unwrap(),
+            parse_address(&usdc.address).unwrap(),
+            0.2,
+            &pools,
+            &states,
+            3,
+            2,
+        );
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].steps.len(), 3, "best estimated 3-hop stays #1");
+        assert_eq!(routes[1].steps.len(), 1, "direct 1-hop pool MUST be preserved as #2 fallback");
+        assert_eq!(routes[1].route_desc, "UNIV3-cbBTC-USDC-5bp");
     }
 }

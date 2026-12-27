@@ -123,7 +123,7 @@ contract HyperLiquidator {
     }
 
     constructor(address _owner, address _morpho, address _hyperlend) {
-        require(_owner != address(0) && _morpho != address(0) && _hyperlend != address(0), "ZERO_ADDR");
+        require(_owner != address(0) && _hyperlend != address(0), "ZERO_ADDR");
         owner = _owner;
         morpho = _morpho;
         hyperlend = _hyperlend;
@@ -142,6 +142,7 @@ contract HyperLiquidator {
         SwapStep[] calldata steps,
         uint256 minProfit
     ) external onlyOwner returns (uint256 profit) {
+        if (morpho == address(0)) revert UnauthorizedCallback();
         if (seizedAssets == 0 && repaidShares == 0) revert ZeroAmount();
         uint256 balBefore = IERC20(mp.loanToken).balanceOf(address(this));
         uint256 collBefore = IERC20(mp.collateralToken).balanceOf(address(this));
@@ -192,6 +193,7 @@ contract HyperLiquidator {
 
         _lastProfit = 0;
         if (useMorphoFlashLoan) {
+            if (morpho == address(0)) revert UnauthorizedCallback();
             _activeCallback = CB_MORPHO_FL;
             IMorpho(morpho).flashLoan(debtAsset, debtToCover, payload);
         } else {
@@ -204,7 +206,7 @@ contract HyperLiquidator {
 
     /// @notice Morpho Blue liquidation callback (0% fee).
     function onMorphoLiquidate(uint256 repaidAssets, bytes calldata data) external {
-        if (msg.sender != morpho || _activeCallback != CB_MORPHO_LIQ) revert UnauthorizedCallback();
+        if (morpho == address(0) || msg.sender != morpho || _activeCallback != CB_MORPHO_LIQ) revert UnauthorizedCallback();
         CallbackCtx memory ctx = abi.decode(data, (CallbackCtx));
 
         uint256 seized = IERC20(ctx.collateralToken).balanceOf(address(this)) - ctx.collBefore;
@@ -225,7 +227,7 @@ contract HyperLiquidator {
 
     /// @notice Morpho Blue 0%-fee flashLoan callback used to liquidate HyperLend.
     function onMorphoFlashLoan(uint256 assets, bytes calldata data) external {
-        if (msg.sender != morpho || _activeCallback != CB_MORPHO_FL) revert UnauthorizedCallback();
+        if (morpho == address(0) || msg.sender != morpho || _activeCallback != CB_MORPHO_FL) revert UnauthorizedCallback();
         _finishAaveLiquidation(morpho, assets, 0, data);
     }
 

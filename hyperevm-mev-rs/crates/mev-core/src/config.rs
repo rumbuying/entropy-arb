@@ -27,6 +27,9 @@ pub struct ExecutionConfig {
     /// Deployed HyperLiquidator.sol contract address on HyperEVM Mainnet (Chain ID 999)
     #[serde(default)]
     pub liquidator_contract: String,
+    /// Optional Morpho Blue address for 0%-fee flashLoans on Aave-only chains (e.g. Arbitrum / Polygon)
+    #[serde(default)]
+    pub morpho_flashloan_address: String,
     /// Optional owner EOA address for dry-run eth_call `from` simulation before private key is set
     #[serde(default)]
     pub owner_address: String,
@@ -118,6 +121,7 @@ impl Default for ExecutionConfig {
             enabled: false,
             dry_run: true,
             liquidator_contract: String::new(),
+            morpho_flashloan_address: String::new(),
             owner_address: String::new(),
             min_net_profit_usd: default_min_net_profit_usd(),
             max_gas_cost_share_pct: default_max_gas_cost_share_pct(),
@@ -366,6 +370,10 @@ impl ShadowConfig {
             let _ = crate::abi::parse_address(&self.execution.liquidator_contract)
                 .context("invalid execution.liquidator_contract")?;
         }
+        if !self.execution.morpho_flashloan_address.trim().is_empty() {
+            let _ = crate::abi::parse_address(&self.execution.morpho_flashloan_address)
+                .context("invalid execution.morpho_flashloan_address")?;
+        }
         if !self.execution.owner_address.trim().is_empty() {
             let _ = crate::abi::parse_address(&self.execution.owner_address)
                 .context("invalid execution.owner_address")?;
@@ -443,5 +451,29 @@ mod tests {
             "expected >=2 Base lending protocols, got {}",
             cfg.lending.protocols.len()
         );
+    }
+
+    #[test]
+    fn test_real_arbitrum_toml_validates_and_resolves() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config/arbitrum.toml");
+        let cfg = ShadowConfig::load(&path).expect("config/arbitrum.toml should load cleanly");
+        assert_eq!(cfg.network.chain_id, 42161);
+        assert!(!cfg.execution.enabled, "Arbitrum shadow config must keep execution disabled");
+        assert!(cfg.execution.dry_run, "Arbitrum shadow config must keep dry_run=true");
+        let pools = cfg.resolve_pools().expect("all Arbitrum pools should resolve");
+        assert!(pools.len() >= 30, "expected >=30 Arbitrum pools, got {}", pools.len());
+    }
+
+    #[test]
+    fn test_real_polygon_toml_validates_and_resolves() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config/polygon.toml");
+        let cfg = ShadowConfig::load(&path).expect("config/polygon.toml should load cleanly");
+        assert_eq!(cfg.network.chain_id, 137);
+        assert!(!cfg.execution.enabled, "Polygon shadow config must keep execution disabled");
+        assert!(cfg.execution.dry_run, "Polygon shadow config must keep dry_run=true");
+        let pools = cfg.resolve_pools().expect("all Polygon pools should resolve");
+        assert!(pools.len() >= 30, "expected >=30 Polygon pools, got {}", pools.len());
     }
 }

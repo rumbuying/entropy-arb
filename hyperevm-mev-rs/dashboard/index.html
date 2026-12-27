@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>entropy · 多链闪电清算控制台 (HyperEVM / Base)</title>
+<title>entropy · 多链闪电清算控制台 (HyperEVM / Base / Arbitrum / Polygon)</title>
 <script>
 (function () {
   try {
@@ -147,10 +147,11 @@
   }
 
   .chain-bar {
-    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px;
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px;
     margin-bottom: 16px;
   }
-  @media (max-width: 720px) { .chain-bar { grid-template-columns: 1fr; } }
+  @media (max-width: 1100px) { .chain-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 640px) { .chain-bar { grid-template-columns: 1fr; } }
   .chain-tab {
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
     padding: 12px 16px; border-radius: var(--radius);
@@ -306,13 +307,13 @@
 </header>
 
 <main>
-  <!-- Chain Switcher Bar: HyperEVM (999) | Base (8453) -->
+  <!-- Chain Switcher Bar: HyperEVM (999) | Base (8453) | Arbitrum (42161) | Polygon (137) -->
   <section class="chain-bar" id="chainBar">
     <button type="button" class="chain-tab selected" id="tab-hyperevm" onclick="selectChain('hyperevm')">
       <div class="chain-tab-l">
         <div class="chain-tab-head">
           <span class="chain-tab-name">HyperEVM</span>
-          <span class="card-meta">Chain 999</span>
+          <span class="card-meta">999</span>
           <span class="pill" id="tabBadge-hyperevm"><span class="dot"></span>--</span>
         </div>
         <div class="chain-tab-sub" id="tabSub-hyperevm">加载中…</div>
@@ -323,12 +324,34 @@
       <div class="chain-tab-l">
         <div class="chain-tab-head">
           <span class="chain-tab-name">Base</span>
-          <span class="card-meta">Chain 8453</span>
+          <span class="card-meta">8453</span>
           <span class="pill" id="tabBadge-base"><span class="dot"></span>--</span>
         </div>
         <div class="chain-tab-sub" id="tabSub-base">加载中…</div>
       </div>
       <div class="chain-tab-r" id="tabRight-base">--</div>
+    </button>
+    <button type="button" class="chain-tab" id="tab-arbitrum" onclick="selectChain('arbitrum')">
+      <div class="chain-tab-l">
+        <div class="chain-tab-head">
+          <span class="chain-tab-name">Arbitrum</span>
+          <span class="card-meta">42161</span>
+          <span class="pill" id="tabBadge-arbitrum"><span class="dot"></span>--</span>
+        </div>
+        <div class="chain-tab-sub" id="tabSub-arbitrum">加载中…</div>
+      </div>
+      <div class="chain-tab-r" id="tabRight-arbitrum">--</div>
+    </button>
+    <button type="button" class="chain-tab" id="tab-polygon" onclick="selectChain('polygon')">
+      <div class="chain-tab-l">
+        <div class="chain-tab-head">
+          <span class="chain-tab-name">Polygon</span>
+          <span class="card-meta">137</span>
+          <span class="pill" id="tabBadge-polygon"><span class="dot"></span>--</span>
+        </div>
+        <div class="chain-tab-sub" id="tabSub-polygon">加载中…</div>
+      </div>
+      <div class="chain-tab-r" id="tabRight-polygon">--</div>
     </button>
   </section>
 
@@ -508,6 +531,51 @@
     </div>
   </section>
 
+  <!-- Row 4.3: Phase 1 Validation Scorecard (plan.md acceptance KPIs) -->
+  <section class="card">
+    <div class="card-title">
+      <span>阶段一并行观测 · 验证计分卡（plan.md 验收口径）</span>
+      <span id="valProgressMeta" class="card-meta">0 / 30 有效机会</span>
+    </div>
+    <div class="grid-4" style="margin-bottom:12px;">
+      <div class="kv-box">
+        <div class="kv-k"><span>观测进度（去重事前已索引机会）</span><span id="valPctLbl">0%</span></div>
+        <div class="kv-v" id="valProgressBig">0 / 30</div>
+        <div class="kv-k" style="margin-top:4px;" id="valPeriodSplit">高峰 0 · 平稳 0</div>
+      </div>
+      <div class="kv-box">
+        <div class="kv-k"><span>识别率（对手成交前识别 / 可执行）</span><span id="valUnidxBadge" class="warn-c">未入索引 0</span></div>
+        <div class="kv-v" id="valRecogBig">暂无样本</div>
+        <div class="kv-k" style="margin-top:4px;" id="valRecogSub">高峰 -- · 平稳 --</div>
+      </div>
+      <div class="kv-box">
+        <div class="kv-k"><span>成交率（成功上链 / 独立广播意图）</span><span id="valIntentSub">0 意图</span></div>
+        <div class="kv-v" id="valFillBig">暂无样本</div>
+        <div class="kv-k" style="margin-top:4px;" id="valFillSub">成功 0 · 回滚 0 · 超时 0</div>
+      </div>
+      <div class="kv-box">
+        <div class="kv-k"><span>实盘净收益（扣成功/失败/L1 费）</span><span class="muted">不含固定节点费</span></div>
+        <div class="kv-v" id="valNetPnlBig">$0.00</div>
+        <div class="kv-k" style="margin-top:4px;" id="valPnlSub">毛利 $0.00 · Gas $0.00 · L1 $0.00</div>
+      </div>
+    </div>
+    <div class="scroll" style="max-height:190px;">
+      <table>
+        <thead>
+          <tr>
+            <th>触发路径</th>
+            <th class="num">试算次数</th>
+            <th class="num">广播 / 预检通过</th>
+            <th class="num">回滚 / 扣费跳过 / 无路由</th>
+            <th class="num">发现→试算 P50 / P95</th>
+            <th class="num">发现→广播 P50 / P95</th>
+          </tr>
+        </thead>
+        <tbody id="valTriggerBody"></tbody>
+      </table>
+    </div>
+  </section>
+
   <!-- Row 4.5: External On-chain Liquidation Reconciliation ($0 Alchemy CU) -->
   <section class="card">
     <div class="card-title">
@@ -553,15 +621,16 @@
 </main>
 
 <script>
+const ALL_CHAINS = ['hyperevm', 'base', 'arbitrum', 'polygon'];
 let STATE = null;
 let curFilter = 'all';
 let logMode = 'key';
 let curChain = (() => {
   try {
     const q = new URLSearchParams(location.search).get('chain');
-    if (q === 'base' || q === 'hyperevm') return q;
+    if (ALL_CHAINS.includes(q)) return q;
     const saved = localStorage.getItem('entropy-mev-chain');
-    if (saved === 'base' || saved === 'hyperevm') return saved;
+    if (ALL_CHAINS.includes(saved)) return saved;
   } catch (e) {}
   return 'hyperevm';
 })();
@@ -569,7 +638,7 @@ let curChain = (() => {
 const fmtUsd = (v, d = 2) => (v < 0 ? '-$' : '$') + Math.abs(v || 0).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
 const fmtNative = (v, sym) => {
   const n = Number(v || 0);
-  const d = (sym === 'ETH' && n < 0.2) ? 5 : 4;
+  const d = (sym === 'ETH' && n < 0.2) ? 5 : (sym === 'POL' ? 2 : 4);
   return `${n.toFixed(d)} ${sym}`;
 };
 const shortAddr = (a) => a && a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : (a || '--');
@@ -592,7 +661,7 @@ const protoTagCls = (g) => {
 };
 
 function selectChain(chain) {
-  if (chain !== 'hyperevm' && chain !== 'base') return;
+  if (!ALL_CHAINS.includes(chain)) return;
   curChain = chain;
   curFilter = 'all';
   try {
@@ -606,7 +675,7 @@ function selectChain(chain) {
 }
 
 function updateChainTabsSelection() {
-  ['hyperevm', 'base'].forEach(k => {
+  ALL_CHAINS.forEach(k => {
     const el = document.getElementById('tab-' + k);
     if (el) el.classList.toggle('selected', curChain === k);
   });
@@ -615,7 +684,7 @@ updateChainTabsSelection();
 
 function renderChainTabs(overview) {
   if (!overview) return;
-  ['hyperevm', 'base'].forEach(k => {
+  ALL_CHAINS.forEach(k => {
     const o = overview[k];
     if (!o) return;
     const badge = document.getElementById('tabBadge-' + k);
@@ -876,7 +945,7 @@ function renderAll(st) {
 
   // Row 1 KPI 4: Min HF target (prefer executable volatile exposure)
   const natPx = sc.native_usd ?? sc.hype_usd ?? 0;
-  document.getElementById('kpiHypePx').textContent = `${nativeSym} ${fmtUsd(natPx, nativeSym === 'ETH' ? 2 : 3)}`;
+  document.getElementById('kpiHypePx').textContent = `${nativeSym} ${fmtUsd(natPx, nativeSym === 'ETH' ? 2 : (nativeSym === 'POL' ? 4 : 3))}`;
   const top = wl.find(x => x.category === 'volatile_exec') || wl[0];
   if (top) {
     const hfEl = document.getElementById('kpiMinHf');
@@ -963,6 +1032,65 @@ function renderAll(st) {
   }).join('') : '<div class="empty-state">暂无清算仿真或广播事件</div>';
 
   renderWatchlist();
+
+  // Row 4.3: Phase 1 Validation Scorecard (plan.md)
+  const val = st.validation || {};
+  const ov = val.overall || {};
+  const per = val.periods || {};
+  const pk = per.peak || {};
+  const qt = per.quiet || {};
+  const targetN = val.target_opportunities || 30;
+  const obsN = val.observed_opportunities || 0;
+  document.getElementById('valProgressMeta').textContent =
+    `${obsN} / ${targetN} 有效机会${val.ready_for_reeval ? ' · 已达重评门槛' : ' · 观察中（沿用现有风控参数）'}`;
+  document.getElementById('valPctLbl').textContent = `${val.progress_pct || 0}%`;
+  document.getElementById('valProgressBig').innerHTML =
+    `<span class="${obsN >= targetN ? 'pos' : ''}">${obsN} / ${targetN}</span>`;
+  document.getElementById('valPeriodSplit').textContent =
+    `高峰 ${pk.in_scope_opportunities || 0} · 平稳 ${qt.in_scope_opportunities || 0}`;
+
+  const unidx = val.not_indexed_borrowers || 0;
+  document.getElementById('valUnidxBadge').textContent = `未入索引 ${unidx}`;
+  const fmtRate = (r, num, den) => r == null ? '暂无样本' : `${r.toFixed(1)}% (${num}/${den})`;
+  const recogBig = !val.coverage_complete ? '覆盖未完'
+    : (val.needs_review > 0 ? '待核实阻塞'
+    : fmtRate(ov.recognition_rate_pct, ov.recognized_before_opponent || 0, ov.in_scope_opportunities || 0));
+  document.getElementById('valRecogBig').textContent = recogBig;
+  document.getElementById('valRecogSub').textContent =
+    `高峰 ${pk.recognition_rate_pct != null ? pk.recognition_rate_pct + '%' : '--'} · 平稳 ${qt.recognition_rate_pct != null ? qt.recognition_rate_pct + '%' : '--'}`;
+
+  document.getElementById('valIntentSub').textContent = `${ov.broadcast_intents || 0} 独立意图`;
+  document.getElementById('valFillBig').textContent =
+    fmtRate(ov.fill_rate_pct, ov.confirmed_success_intents || 0, ov.broadcast_intents || 0);
+  document.getElementById('valFillSub').textContent =
+    `成功 ${ov.confirmed_success_intents || 0} · 回滚 ${ov.reverted_intents || 0} · 超时 ${ov.timeout_intents || 0}`;
+
+  const netPnl = ov.live_net_pnl_usd || 0;
+  document.getElementById('valNetPnlBig').innerHTML =
+    `<span class="${netPnl > 0 ? 'pos' : (netPnl < 0 ? 'neg' : '')}">${fmtUsd(netPnl, 2)}</span>`;
+  const gasTot = (ov.success_exec_fee_usd || 0) + (ov.revert_exec_fee_usd || 0);
+  document.getElementById('valPnlSub').textContent =
+    `毛利 ${fmtUsd(ov.realized_profit_usd || 0, 2)} · Gas ${fmtUsd(gasTot, 4)} · L1 ${fmtUsd(ov.l1_fee_usd || 0, 4)}`;
+
+  const trigLabels = {
+    shock_immediate: '⚡ 价格冲击即时触发',
+    shock_burst: '🔥 冲击后 10s 高频窗口 (0.5s)',
+    critical_1s: '🎯 波动临界区 1s (≤1.006)',
+    periodic_hot: '⏱ 10s 常规热表轮询',
+    cold_sweep: '🧊 全量冷扫',
+  };
+  const fmtLat = (p50, p95) => (p50 == null && p95 == null) ? '—' : `${p50 ?? '-'} / ${p95 ?? '-'} ms`;
+  const trigs = val.triggers || [];
+  document.getElementById('valTriggerBody').innerHTML = trigs.length ? trigs.map(t => `
+    <tr>
+      <td><b>${esc(trigLabels[t.trigger_source] || t.trigger_source)}</b></td>
+      <td class="num">${t.attempts}</td>
+      <td class="num pos">${t.tx_sent} / ${t.sim_ok_dry}</td>
+      <td class="num muted">${t.sim_revert} / ${t.sim_skip_gas} / ${t.no_route}</td>
+      <td class="num">${fmtLat(t.detect_to_sim_p50_ms, t.detect_to_sim_p95_ms)}</td>
+      <td class="num">${fmtLat(t.total_to_send_p50_ms, t.total_to_send_p95_ms)}</td>
+    </tr>
+  `).join('') : '<tr><td colspan="6" class="empty-state">已就绪，等待首条清算试算记录写入 executions_*.jsonl…</td></tr>';
 
   // Row 4.5: External Liquidation Reconciliation
   const rec = st.reconciliation || { total: 0, in_scope_denominator: 0, recent: [] };

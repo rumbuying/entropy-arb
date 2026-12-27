@@ -1,25 +1,34 @@
 use anyhow::{anyhow, Context, Result};
 use futures_util::future::join_all;
 use mev_core::abi::{
-    decode_aave_reserve_data, decode_address_array, decode_erc20_symbol, encode_aave_get_reserve_data,
-    encode_balance_of, encode_liquidate_aave, encode_liquidate_morpho, format_address, parse_address,
-    read_address_word, read_u128_word, Call3, SEL_AAVE_GET_RESERVES_LIST, SEL_ERC20_SYMBOL, SEL_OWNER,
+    aave_user_using_as_collateral, decode_aave_reserve_data, decode_address_array,
+    decode_erc20_symbol, encode_aave_get_reserve_data, encode_aave_get_user_configuration,
+    encode_balance_of, encode_liquidate_aave, encode_liquidate_morpho, format_address,
+    parse_address, read_address_word, read_u128_word, Call3, SEL_AAVE_GET_RESERVES_LIST,
+    SEL_ERC20_SYMBOL, SEL_OWNER,
 };
 use mev_core::config::{ExecutionConfig, LendingProtocolConfig, ResolvedPool, ShadowConfig};
 use mev_core::math::PoolState;
 use mev_core::route::find_best_swap_routes;
 use mev_core::tx::{Eip1559Tx, EvmSigner};
+use serde_json::json;
 use std::collections::{HashMap, VecDeque};
+use std::fs::OpenOptions;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
+
+const TOPIC_LIQ_EXECUTED: &str =
+    "0x8e52db4673ae20e930cf17a9a76eadf6e1b0ee75c7cac9fc69bff5ee9ce29f1c";
 
 use crate::lending_sync::ActionableLiquidation;
 use crate::rpc::EvmRpcClient;
 
 #[derive(Debug, Clone)]
 struct AaveReserveMeta {
+    reserve_id: u16,
     asset: [u8; 20],
     symbol: String,
     decimals: u8,
@@ -158,13 +167,15 @@ pub struct LiquidationExecutor {
     aave_reserves: HashMap<[u8; 20], Vec<AaveReserveMeta>>,
     attempts: HashMap<PositionKey, Attempts>,
     recent_txs: VecDeque<Instant>,
+    exec_log_path: PathBuf,
 }
 
 /// Fixed USD liquidation size tiers tested BEFORE route discovery on whale positions
-/// (strictly NO 5% share floor — a $69.5M whale tests exact $2.5k / $10k / $50k / $150k chunks!).
+/// (strictly NO 5% share floor — a $69.5M whale tests exact $2.5k / $10k / $25k / $50k / $150k chunks!).
 const WHALE_TIER_USD_CAPS: &[(&str, f64)] = &[
     ("cap_150k", 150_000.0),
     ("cap_50k", 50_000.0),
+    ("cap_25k", 25_000.0),
     ("cap_10k", 10_000.0),
     ("cap_2.5k", 2_500.0),
 ];
@@ -187,7 +198,8 @@ pub struct MorphoTierPlan {
 /// Pure, testable Morpho tier & per-tier route planner:
 /// 1) Generates candidate sizes FIRST (strict USD caps with ZERO 5% minimum share floor!),
 /// 2) Calls `find_best_swap_routes` INDEPENDENTLY for each tier's scaled collateral amount,
-/// 3) Preserves smaller routable tiers even when full whale size fails the 15% slippage pre-filter!
+/// 3) Preserves BOTH best estimated route AND direct 1-hop fallback per tier so thin 3-hop
+///    altcoin paths (which may hit Slipstream `IG` gas guards) never blind smaller tiers!
 #[allow(clippy::too_many_arguments)]
 pub fn plan_morpho_tiered_routes(
     collateral_token: [u8; 20],
@@ -196,6 +208,31 @@ pub fn plan_morpho_tiered_routes(
     collateral_raw: u128,
     collateral_human: f64,
     debt_usd: f64,
+    pools: &[ResolvedPool],
+    pool_states: &HashMap<usize, PoolState>,
+) -> MorphoTierPlan {
+    plan_morpho_tiered_routes_with_hf(
+        collateral_token,
+        loan_token,
+        borrow_shares_raw,
+        collateral_raw,
+        collateral_human,
+        debt_usd,
+        0.95,
+        pools,
+        pool_states,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_morpho_tiered_routes_with_hf(
+    collateral_token: [u8; 20],
+    loan_token: [u8; 20],
+    borrow_shares_raw: u128,
+    collateral_raw: u128,
+    collateral_human: f64,
+    debt_usd: f64,
+    health_factor: f64,
     pools: &[ResolvedPool],
     pool_states: &HashMap<usize, PoolState>,
 ) -> MorphoTierPlan {
@@ -212,6 +249,17 @@ pub fn plan_morpho_tiered_routes(
             debt_usd,
             collateral_human,
         ));
+        // Only try full collateral seizure in bad-debt regime (HF < 0.96); for HF >= 0.96,
+        // seizing 100% collateral mathematically exceeds borrowShares and panics with 0x11.
+        if collateral_raw > 0 && health_factor.is_finite() && health_factor < 0.96 {
+            raw_tiers.push((
+                "100%_coll".into(),
+                collateral_raw,
+                0,
+                debt_usd,
+                collateral_human,
+            ));
+        }
         if debt_usd > 15_000.0 && borrow_shares_raw > 10 {
             for &(lbl, cap_usd) in WHALE_TIER_USD_CAPS {
                 if cap_usd < debt_usd * 0.85 {
@@ -228,37 +276,26 @@ pub fn plan_morpho_tiered_routes(
                     }
                 }
             }
-        } else {
-            // Normal / small borrower: also try full collateral seizure (protects against HF < 1/LIF
-            // bad-debt arithmetic underflow) + 50% fallback if > $3k.
-            if collateral_raw > 0 {
+        } else if debt_usd > 3_000.0 && borrow_shares_raw > 10 {
+            let half = borrow_shares_raw / 2;
+            if half > 0 {
                 raw_tiers.push((
-                    "100%_coll".into(),
-                    collateral_raw,
+                    "50%_shares".into(),
                     0,
-                    debt_usd,
-                    collateral_human,
+                    half,
+                    debt_usd * 0.5,
+                    collateral_human * 0.5,
                 ));
-            }
-            if debt_usd > 3_000.0 && borrow_shares_raw > 10 {
-                let half = borrow_shares_raw / 2;
-                if half > 0 {
-                    raw_tiers.push((
-                        "50%_shares".into(),
-                        0,
-                        half,
-                        debt_usd * 0.5,
-                        collateral_human * 0.5,
-                    ));
-                }
             }
         }
     }
 
     let mut routable: Vec<PlannedMorphoTier> = Vec::new();
     let mut rejected_reasons: Vec<String> = Vec::new();
+    let max_candidates = 12usize;
 
     for (lbl, seized, shares, target_usd, est_coll) in raw_tiers {
+        let want_routes = if routable.is_empty() { 3 } else { 2 };
         let routes = find_best_swap_routes(
             collateral_token,
             loan_token,
@@ -266,15 +303,25 @@ pub fn plan_morpho_tiered_routes(
             pools,
             pool_states,
             3,
-            2,
+            want_routes,
         );
         if routes.is_empty() {
             rejected_reasons.push(format!("{}(${:.0}):no_route_or_impact>15%", lbl, target_usd));
             continue;
         }
-        // Keep #1 route for every routable tier, plus #2 alternate route on the first routable tier
-        let take_n = if routable.is_empty() { 2 } else { 1 };
+        // Keep up to 3 diverse routes on the first routable tier (#1 overall + #1 direct 1-hop + #2 overall),
+        // and #1 + direct 1-hop fallback on subsequent tiers whenever #1 is multi-hop!
+        let take_n = if routable.is_empty() {
+            3
+        } else if routes[0].steps.len() > 1 {
+            2
+        } else {
+            1
+        };
         for r in routes.into_iter().take(take_n) {
+            if routable.len() >= max_candidates {
+                break;
+            }
             routable.push(PlannedMorphoTier {
                 label: lbl.clone(),
                 seized_assets: seized,
@@ -283,7 +330,7 @@ pub fn plan_morpho_tiered_routes(
                 route: r,
             });
         }
-        if routable.len() >= 6 {
+        if routable.len() >= max_candidates {
             break;
         }
     }
@@ -310,7 +357,8 @@ pub struct AaveTierPlan {
 }
 
 /// Pure, testable Aave V3 tier & per-tier route planner:
-/// Probes routes per USD-capped debt tier instead of screening the entire whale collateral first!
+/// Probes routes per USD-capped debt tier, protects against Aave V3.3 `MustNotLeaveDust()` on
+/// full 100% liquidations via 0bp Morpho flashLoan headroom, and keeps direct 1-hop fallback per tier.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_aave_tiered_routes(
     collateral_token: [u8; 20],
@@ -325,9 +373,14 @@ pub fn plan_aave_tiered_routes(
     pools: &[ResolvedPool],
     pool_states: &HashMap<usize, PoolState>,
 ) -> AaveTierPlan {
+    let eff_close_factor = if close_factor >= 0.999 || d_usd < 2_000.0 || c_usd < 2_000.0 {
+        1.0
+    } else {
+        close_factor.clamp(0.01, 1.0)
+    };
     let bonus_mult = 1.0 + (liq_bonus_bps.max(500.0) / 10_000.0);
     let max_by_coll_usd = c_usd / bonus_mult;
-    let max_cover_usd = (d_usd * close_factor).min(max_by_coll_usd);
+    let max_cover_usd = (d_usd * eff_close_factor).min(max_by_coll_usd);
     if max_cover_usd <= 0.0 || d_usd <= 0.0 || d_raw == 0 {
         return AaveTierPlan {
             routable: Vec::new(),
@@ -348,10 +401,36 @@ pub fn plan_aave_tiered_routes(
 
     let mut routable: Vec<PlannedAaveTier> = Vec::new();
     let mut rejected_reasons: Vec<String> = Vec::new();
+    let max_candidates = 12usize;
 
     for (lbl, tier_usd) in raw_tiers {
-        let ratio = (tier_usd / d_usd).min(close_factor).max(0.0);
-        let cover_raw = (((d_raw as f64) * ratio).floor() as u128).max(1);
+        let ratio = (tier_usd / d_usd).min(eff_close_factor).max(0.0);
+        let base_cover_raw = (((d_raw as f64) * ratio).floor() as u128).max(1);
+        // Aave V3.3 enforces MustNotLeaveDust() when leftover debt or collateral < $1,000.
+        // On a 100% close funded by 0%-fee Morpho flashLoan, borrow 101% of `d_raw` so Aave's
+        // `liquidationCall` automatically clamps to the exact wei of debt/collateral with zero
+        // leftover dust (unused flashLoan stays in HyperLiquidator and repays Morpho at 0bp!).
+        let full_debt_buf = d_raw.saturating_add((d_raw / 100).max(1));
+        let (cover_raw, use_morpho_fl) = if lbl == "full" && eff_close_factor >= 0.999 {
+            if morpho_bal >= full_debt_buf {
+                (full_debt_buf, true)
+            } else if morpho_bal >= base_cover_raw {
+                let head = base_cover_raw
+                    .saturating_add((base_cover_raw / 20).max(1))
+                    .min(full_debt_buf)
+                    .min(morpho_bal);
+                (head, true)
+            } else {
+                let small_buf = if d_usd <= max_by_coll_usd * 1.02 {
+                    d_raw.saturating_add((d_raw / 500).max(1))
+                } else {
+                    base_cover_raw
+                };
+                (small_buf, false)
+            }
+        } else {
+            (base_cover_raw, morpho_bal >= base_cover_raw)
+        };
         let est_seized_coll_usd = (tier_usd * bonus_mult).min(c_usd);
         let est_coll_human = if c_usd > 0.0 {
             c_human * (est_seized_coll_usd / c_usd).min(1.0)
@@ -371,7 +450,6 @@ pub fn plan_aave_tiered_routes(
             rejected_reasons.push(format!("{}(${:.0}):no_route_or_impact>15%", lbl, tier_usd));
             continue;
         }
-        let use_morpho_fl = morpho_bal >= cover_raw;
         let full_lbl = if lbl == "full" {
             if use_morpho_fl {
                 "full_morpho_0bp_fl".to_string()
@@ -383,8 +461,15 @@ pub fn plan_aave_tiered_routes(
         } else {
             format!("{}_aave_fl", lbl)
         };
-        let take_n = if routable.is_empty() { 2 } else { 1 };
+        let take_n = if routable.is_empty() || routes[0].steps.len() > 1 {
+            2
+        } else {
+            1
+        };
         for r in routes.into_iter().take(take_n) {
+            if routable.len() >= max_candidates {
+                break;
+            }
             routable.push(PlannedAaveTier {
                 label: full_lbl.clone(),
                 debt_to_cover: cover_raw,
@@ -393,7 +478,7 @@ pub fn plan_aave_tiered_routes(
                 route: r,
             });
         }
-        if routable.len() >= 6 {
+        if routable.len() >= max_candidates {
             break;
         }
     }
@@ -411,12 +496,16 @@ impl LiquidationExecutor {
         private_key_opt: Option<&str>,
     ) -> Result<Self> {
         let cfg = shadow_cfg.execution.clone();
-        let morpho_addr = shadow_cfg
-            .lending
-            .protocols
-            .iter()
-            .find(|p| p.kind == "morpho_blue")
-            .and_then(|p| parse_address(&p.pool_address).ok());
+        let morpho_addr = if !cfg.morpho_flashloan_address.trim().is_empty() {
+            parse_address(&cfg.morpho_flashloan_address).ok()
+        } else {
+            shadow_cfg
+                .lending
+                .protocols
+                .iter()
+                .find(|p| p.kind == "morpho_blue")
+                .and_then(|p| parse_address(&p.pool_address).ok())
+        };
 
         let liquidator_contract = if cfg.liquidator_contract.trim().is_empty() {
             None
@@ -461,6 +550,7 @@ impl LiquidationExecutor {
             }
         }
 
+        let exec_log_path = PathBuf::from(format!("logs/executions_{}.jsonl", shadow_cfg.network.chain_id));
         Ok(Self {
             cfg,
             chain_id: shadow_cfg.network.chain_id,
@@ -475,11 +565,28 @@ impl LiquidationExecutor {
             aave_reserves: HashMap::new(),
             attempts: HashMap::new(),
             recent_txs: VecDeque::new(),
+            exec_log_path,
         })
     }
 
     pub fn is_live_armed(&self) -> bool {
         self.live_mode && self.cfg.enabled && !self.cfg.dry_run && self.signer.is_some()
+    }
+
+    /// Returns true if at least one actionable item is outside borrower cooldown (or crossed
+    /// from healthy preflight into HF < 1.0), allowing the caller to skip unnecessary on-demand
+    /// pool syncs when all items are throttled while still letting `handle_actionable` clear
+    /// confirmed `pending_hash` entries once cooldown elapses.
+    pub fn has_eligible_actionable(&self, items: &[ActionableLiquidation]) -> bool {
+        let now = Instant::now();
+        let cooldown = Duration::from_secs(self.cfg.borrower_cooldown_secs);
+        items.iter().any(|item| {
+            let (key, hf) = item.identity();
+            match self.attempts.get(&key) {
+                None => hf.is_finite() && hf >= 0.0,
+                Some(a) => a.eligible(now, hf, cooldown),
+            }
+        })
     }
 
     /// Runs startup on-chain sanity checks: verifies `HyperLiquidator.owner()` matches our
@@ -556,6 +663,7 @@ impl LiquidationExecutor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn handle_actionable(
         &mut self,
         rpc: &EvmRpcClient,
@@ -567,6 +675,7 @@ impl LiquidationExecutor {
         items: &[ActionableLiquidation],
         detect_t0: Instant,
         pool_sync_ms: f64,
+        trigger_source: &str,
     ) {
         if items.is_empty() {
             return;
@@ -607,6 +716,7 @@ impl LiquidationExecutor {
                             item,
                             detect_t0,
                             pool_sync_ms,
+                            trigger_source,
                         )
                         .await
                     {
@@ -625,6 +735,7 @@ impl LiquidationExecutor {
                             item,
                             detect_t0,
                             pool_sync_ms,
+                            trigger_source,
                         )
                         .await
                     {
@@ -647,9 +758,11 @@ impl LiquidationExecutor {
         item: &ActionableLiquidation,
         detect_t0: Instant,
         pool_sync_ms: f64,
+        trigger_source: &str,
     ) -> Result<()> {
         let ActionableLiquidation::Morpho {
             protocol_label,
+            market_id,
             market_params,
             borrower,
             borrower_hex,
@@ -667,25 +780,47 @@ impl LiquidationExecutor {
         else {
             return Ok(());
         };
+        let market_id_hex = Some(format!("0x{}", hex::encode(market_id)));
 
-        let plan = plan_morpho_tiered_routes(
+        let plan = plan_morpho_tiered_routes_with_hf(
             market_params.collateral_token,
             market_params.loan_token,
             *borrow_shares_raw,
             *collateral_raw,
             *collateral_human,
             *debt_usd,
+            *health_factor,
             pools,
             pool_states,
         );
         if plan.routable.is_empty() {
+            let reason = plan.rejected_reasons.join(", ");
             warn!(
                 protocol = %protocol_label,
                 borrower = %borrower_hex,
                 hf = format!("{:.4}", health_factor),
                 debt_usd = format!("{:.2}", debt_usd),
-                rejected = %plan.rejected_reasons.join(", "),
+                rejected = %reason,
                 "[LIQ_NO_ROUTE] no routable DEX swap tier for Morpho collateral->loan pair"
+            );
+            append_exec_jsonl(
+                &self.exec_log_path,
+                &json!({
+                    "kind": "sim_attempt",
+                    "ts_ms": chrono::Utc::now().timestamp_millis(),
+                    "chain_id": self.chain_id,
+                    "block": block_number,
+                    "trigger_source": trigger_source,
+                    "protocol": protocol_label,
+                    "market_id": market_id_hex,
+                    "borrower": borrower_hex,
+                    "health_factor": health_factor,
+                    "debt_usd": debt_usd,
+                    "outcome": "no_route",
+                    "detect_to_sim_ms": (detect_t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
+                    "pool_sync_ms": (pool_sync_ms * 10.0).round() / 10.0,
+                    "error": reason,
+                }),
             );
             return Ok(());
         }
@@ -701,8 +836,10 @@ impl LiquidationExecutor {
         }
 
         let Some(liq_addr) = self.liquidator_contract else {
+            let detect_ms = detect_t0.elapsed().as_secs_f64() * 1000.0;
             info!(
                 block = block_number,
+                trigger = trigger_source,
                 protocol = %protocol_label,
                 borrower = %borrower_hex,
                 hf = format!("{:.4}", health_factor),
@@ -710,7 +847,30 @@ impl LiquidationExecutor {
                 est_profit_usd = format!("{:.2}", est_net_profit_usd),
                 best_route = %plan.routable[0].route.route_desc,
                 best_tier = %plan.routable[0].label,
+                detect_ms = format!("{:.1}", detect_ms),
                 "[LIQ_ROUTE_READY] liquidator contract not deployed yet (dry shadow telemetry)"
+            );
+            append_exec_jsonl(
+                &self.exec_log_path,
+                &json!({
+                    "kind": "sim_attempt",
+                    "ts_ms": chrono::Utc::now().timestamp_millis(),
+                    "chain_id": self.chain_id,
+                    "block": block_number,
+                    "trigger_source": trigger_source,
+                    "protocol": protocol_label,
+                    "market_id": market_id_hex,
+                    "borrower": borrower_hex,
+                    "health_factor": health_factor,
+                    "debt_usd": debt_usd,
+                    "outcome": "route_ready_shadow",
+                    "route": plan.routable[0].route.route_desc,
+                    "tier": plan.routable[0].label,
+                    "est_repay_usd": (plan.routable[0].target_usd * 100.0).round() / 100.0,
+                    "sim_profit_usd": (est_net_profit_usd * 100.0).round() / 100.0,
+                    "detect_to_sim_ms": (detect_ms * 10.0).round() / 10.0,
+                    "pool_sync_ms": (pool_sync_ms * 10.0).round() / 10.0,
+                }),
             );
             return Ok(());
         };
@@ -718,7 +878,7 @@ impl LiquidationExecutor {
         // Build exact-profit minimum threshold in loanToken raw units
         let min_profit_raw = usd_to_raw_u128(self.cfg.min_net_profit_usd, *loan_px_usd, *loan_decimals);
 
-        let mut candidates: Vec<(Vec<u8>, String)> = Vec::with_capacity(plan.routable.len());
+        let mut candidates: Vec<(Vec<u8>, String, String, f64)> = Vec::with_capacity(plan.routable.len());
         for t in &plan.routable {
             let cd = encode_liquidate_morpho(
                 market_params,
@@ -730,7 +890,9 @@ impl LiquidationExecutor {
             );
             candidates.push((
                 cd,
-                format!("{} [{} ~${:.0}]", t.route.route_desc, t.label, t.target_usd),
+                t.route.route_desc.clone(),
+                t.label.clone(),
+                t.target_usd,
             ));
         }
 
@@ -741,6 +903,7 @@ impl LiquidationExecutor {
             usd_prices,
             liq_addr,
             protocol_label,
+            market_id_hex,
             borrower_hex,
             *health_factor,
             *debt_usd,
@@ -752,6 +915,7 @@ impl LiquidationExecutor {
             item.identity().0,
             detect_t0,
             pool_sync_ms,
+            trigger_source,
         )
         .await
     }
@@ -768,6 +932,7 @@ impl LiquidationExecutor {
         item: &ActionableLiquidation,
         detect_t0: Instant,
         pool_sync_ms: f64,
+        trigger_source: &str,
     ) -> Result<()> {
         let ActionableLiquidation::Aave {
             protocol_name,
@@ -792,10 +957,15 @@ impl LiquidationExecutor {
             return Ok(());
         }
 
-        // Single Multicall3: borrower aToken + variableDebtToken balances + optional Morpho flashloan liquidity
+        // Single Multicall3: userConfiguration + borrower aToken + variableDebtToken balances + optional Morpho flashloan liquidity
         let has_morpho = self.morpho_addr.is_some();
         let stride = if has_morpho { 3 } else { 2 };
-        let mut calls = Vec::with_capacity(reserves.len() * stride);
+        let mut calls = Vec::with_capacity(1 + reserves.len() * stride);
+        calls.push(Call3 {
+            target: *pool_addr,
+            allow_failure: true,
+            call_data: encode_aave_get_user_configuration(borrower),
+        });
         for r in &reserves {
             calls.push(Call3 {
                 target: r.a_token,
@@ -816,15 +986,21 @@ impl LiquidationExecutor {
             }
         }
         let (results, _) = rpc.multicall3_aggregate3(&calls).await?;
+        let user_cfg_word: Option<&[u8]> = if results[0].success && results[0].return_data.len() >= 32 {
+            Some(&results[0].return_data)
+        } else {
+            None
+        };
 
         let mut coll_list: Vec<(&AaveReserveMeta, u128, f64, f64)> = Vec::new();
         let mut debt_list: Vec<(&AaveReserveMeta, u128, f64, f64, u128)> = Vec::new();
 
         for (i, r) in reserves.iter().enumerate() {
-            let a_res = &results[i * stride];
-            let d_res = &results[i * stride + 1];
+            let base = 1 + i * stride;
+            let a_res = &results[base];
+            let d_res = &results[base + 1];
             let m_bal = if has_morpho {
-                let m_res = &results[i * stride + 2];
+                let m_res = &results[base + 2];
                 if m_res.success && m_res.return_data.len() >= 32 {
                     read_u128_word(&m_res.return_data, 0).unwrap_or(0)
                 } else {
@@ -842,7 +1018,10 @@ impl LiquidationExecutor {
 
             if a_res.success && a_res.return_data.len() >= 32 {
                 let raw = read_u128_word(&a_res.return_data, 0).unwrap_or(0);
-                if raw > 0 {
+                let enabled_as_coll = user_cfg_word
+                    .map(|w| aave_user_using_as_collateral(w, r.reserve_id))
+                    .unwrap_or(true);
+                if raw > 0 && enabled_as_coll {
                     let human = (raw as f64) / scale;
                     let usd = human * px;
                     if usd >= 50.0 {
@@ -901,14 +1080,34 @@ impl LiquidationExecutor {
         }
 
         let Some((c_meta, d_meta, plan)) = chosen else {
+            let reason = all_rejected.join(" | ");
             warn!(
                 protocol = %protocol_name,
                 borrower = %borrower_hex,
                 hf = format!("{:.4}", health_factor),
                 coll_count = coll_list.len(),
                 debt_count = debt_list.len(),
-                rejected = %all_rejected.join(" | "),
+                rejected = %reason,
                 "[LIQ_NO_ROUTE] no routable Aave V3 (collateral, debt) tier found"
+            );
+            append_exec_jsonl(
+                &self.exec_log_path,
+                &json!({
+                    "kind": "sim_attempt",
+                    "ts_ms": chrono::Utc::now().timestamp_millis(),
+                    "chain_id": self.chain_id,
+                    "block": block_number,
+                    "trigger_source": trigger_source,
+                    "protocol": protocol_name,
+                    "market_id": serde_json::Value::Null,
+                    "borrower": borrower_hex,
+                    "health_factor": health_factor,
+                    "debt_usd": debt_usd,
+                    "outcome": "no_route",
+                    "detect_to_sim_ms": (detect_t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
+                    "pool_sync_ms": (pool_sync_ms * 10.0).round() / 10.0,
+                    "error": reason,
+                }),
             );
             return Ok(());
         };
@@ -926,8 +1125,10 @@ impl LiquidationExecutor {
         let d_px = self.resolve_token_usd_price(&d_meta.symbol, d_meta.is_stable, usd_prices);
         let proto_pair = format!("{}({}/{})", protocol_name, c_meta.symbol, d_meta.symbol);
         let Some(liq_addr) = self.liquidator_contract else {
+            let detect_ms = detect_t0.elapsed().as_secs_f64() * 1000.0;
             info!(
                 block = block_number,
+                trigger = trigger_source,
                 protocol = %proto_pair,
                 borrower = %borrower_hex,
                 hf = format!("{:.4}", health_factor),
@@ -936,14 +1137,37 @@ impl LiquidationExecutor {
                 best_tier_usd = format!("{:.0}", plan.routable[0].target_usd),
                 est_profit_usd = format!("{:.2}", est_net_profit_usd),
                 best_route = %plan.routable[0].route.route_desc,
+                detect_ms = format!("{:.1}", detect_ms),
                 "[LIQ_ROUTE_READY] liquidator contract not deployed yet (dry shadow telemetry)"
+            );
+            append_exec_jsonl(
+                &self.exec_log_path,
+                &json!({
+                    "kind": "sim_attempt",
+                    "ts_ms": chrono::Utc::now().timestamp_millis(),
+                    "chain_id": self.chain_id,
+                    "block": block_number,
+                    "trigger_source": trigger_source,
+                    "protocol": proto_pair,
+                    "market_id": serde_json::Value::Null,
+                    "borrower": borrower_hex,
+                    "health_factor": health_factor,
+                    "debt_usd": debt_usd,
+                    "outcome": "route_ready_shadow",
+                    "route": plan.routable[0].route.route_desc,
+                    "tier": plan.routable[0].label,
+                    "est_repay_usd": (plan.routable[0].target_usd * 100.0).round() / 100.0,
+                    "sim_profit_usd": (est_net_profit_usd * 100.0).round() / 100.0,
+                    "detect_to_sim_ms": (detect_ms * 10.0).round() / 10.0,
+                    "pool_sync_ms": (pool_sync_ms * 10.0).round() / 10.0,
+                }),
             );
             return Ok(());
         };
 
         let min_profit_raw = usd_to_raw_u128(self.cfg.min_net_profit_usd, d_px, d_meta.decimals);
 
-        let mut candidates: Vec<(Vec<u8>, String)> = Vec::with_capacity(plan.routable.len());
+        let mut candidates: Vec<(Vec<u8>, String, String, f64)> = Vec::with_capacity(plan.routable.len());
         for t in &plan.routable {
             let cd = encode_liquidate_aave(
                 &c_meta.asset,
@@ -956,7 +1180,9 @@ impl LiquidationExecutor {
             );
             candidates.push((
                 cd,
-                format!("{} [{} ~${:.0}]", t.route.route_desc, t.label, t.target_usd),
+                t.route.route_desc.clone(),
+                t.label.clone(),
+                t.target_usd,
             ));
         }
 
@@ -967,6 +1193,7 @@ impl LiquidationExecutor {
             usd_prices,
             liq_addr,
             &proto_pair,
+            None,
             borrower_hex,
             *health_factor,
             *debt_usd,
@@ -978,6 +1205,7 @@ impl LiquidationExecutor {
             item.identity().0,
             detect_t0,
             pool_sync_ms,
+            trigger_source,
         )
         .await
     }
@@ -991,6 +1219,7 @@ impl LiquidationExecutor {
         usd_prices: &HashMap<String, f64>,
         liq_addr: [u8; 20],
         protocol_label: &str,
+        market_id_hex: Option<String>,
         borrower_hex: &str,
         health_factor: f64,
         debt_usd: f64,
@@ -998,10 +1227,11 @@ impl LiquidationExecutor {
         profit_decimals: u8,
         profit_px_usd: f64,
         gas_limit: u64,
-        candidates: &[(Vec<u8>, String)],
+        candidates: &[(Vec<u8>, String, String, f64)],
         key: PositionKey,
         detect_t0: Instant,
         pool_sync_ms: f64,
+        trigger_source: &str,
     ) -> Result<()> {
         let liq_hex = format_address(&liq_addr);
         let from_hex = self.owner_addr.map(|a| format_address(&a));
@@ -1010,10 +1240,18 @@ impl LiquidationExecutor {
         // in parallel (~20ms single RTT instead of ~120ms sequential!).
         let sim_futs: Vec<_> = candidates
             .iter()
-            .map(|(cd, desc)| {
+            .map(|(cd, route, tier, repay_usd)| {
                 let from_ref = from_hex.as_deref();
                 let liq_ref = liq_hex.as_str();
-                async move { (rpc.eth_call_with_gas(from_ref, liq_ref, cd, Some(gas_limit)).await, cd, desc) }
+                async move {
+                    (
+                        rpc.eth_call_with_gas(from_ref, liq_ref, cd, Some(gas_limit)).await,
+                        cd,
+                        route,
+                        tier,
+                        *repay_usd,
+                    )
+                }
             })
             .collect();
 
@@ -1031,11 +1269,12 @@ impl LiquidationExecutor {
         };
 
         let (sim_results, prefetched_nonce_res) = tokio::join!(join_all(sim_futs), nonce_fut);
+        let detect_to_sim_ms = detect_t0.elapsed().as_secs_f64() * 1000.0;
 
-        let mut best: Option<(u128, Vec<u8>, String, f64)> = None;
+        let mut best: Option<(u128, Vec<u8>, String, String, f64, f64)> = None;
         let mut last_err = String::new();
 
-        for (res, cd, desc) in sim_results {
+        for (res, cd, route, tier, repay_usd) in sim_results {
             match res {
                 Ok((ret, sim_ms)) => {
                     if ret.len() >= 32 {
@@ -1043,10 +1282,17 @@ impl LiquidationExecutor {
                         if profit_raw > 0
                             && best
                                 .as_ref()
-                                .map(|(bp, _, _, _)| profit_raw > *bp)
+                                .map(|(bp, _, _, _, _, _)| profit_raw > *bp)
                                 .unwrap_or(true)
                         {
-                            best = Some((profit_raw, cd.clone(), desc.clone(), sim_ms));
+                            best = Some((
+                                profit_raw,
+                                cd.clone(),
+                                route.clone(),
+                                tier.clone(),
+                                repay_usd,
+                                sim_ms,
+                            ));
                         }
                     }
                 }
@@ -1056,53 +1302,95 @@ impl LiquidationExecutor {
             }
         }
 
-        let Some((profit_raw, best_cd, best_desc, sim_ms)) = best else {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let intent_bucket = now_ms / 60_000;
+        let intent_key = format!(
+            "{}:{}:{}:{}",
+            protocol_label,
+            market_id_hex.as_deref().unwrap_or("-"),
+            borrower_hex,
+            intent_bucket
+        );
+
+        let Some((profit_raw, best_cd, best_route, best_tier, best_repay_usd, sim_ms)) = best else {
             info!(
                 block = block_number,
+                trigger = trigger_source,
                 protocol = %protocol_label,
                 borrower = %borrower_hex,
                 hf = format!("{:.4}", health_factor),
                 candidates = candidates.len(),
                 pool_sync_ms = format!("{:.1}", pool_sync_ms),
-                total_ms = format!("{:.1}", detect_t0.elapsed().as_secs_f64() * 1000.0),
+                total_ms = format!("{:.1}", detect_to_sim_ms),
                 reason = %last_err,
                 "[LIQ_SIM_REVERT] pre-flight eth_call rejected (0 gas spent)"
+            );
+            append_exec_jsonl(
+                &self.exec_log_path,
+                &json!({
+                    "kind": "sim_attempt",
+                    "ts_ms": now_ms,
+                    "chain_id": self.chain_id,
+                    "block": block_number,
+                    "trigger_source": trigger_source,
+                    "protocol": protocol_label,
+                    "market_id": market_id_hex,
+                    "borrower": borrower_hex,
+                    "health_factor": health_factor,
+                    "debt_usd": debt_usd,
+                    "outcome": "sim_revert",
+                    "candidates": candidates.len(),
+                    "detect_to_sim_ms": (detect_to_sim_ms * 10.0).round() / 10.0,
+                    "pool_sync_ms": (pool_sync_ms * 10.0).round() / 10.0,
+                    "intent_key": intent_key,
+                    "error": &last_err[..last_err.len().min(200)],
+                }),
             );
             return Ok(());
         };
 
+        let best_desc = format!("{} [{} ~${:.0}]", best_route, best_tier, best_repay_usd);
         let scale = 10f64.powi(profit_decimals as i32);
         let profit_human = (profit_raw as f64) / scale;
         let profit_usd = profit_human * profit_px_usd;
-        let native_fallback_px = if self.native_token_symbol.to_uppercase().contains("ETH") {
-            3400.0
-        } else {
-            50.0
-        };
-        let native_usd = usd_prices
-            .get(&self.native_token_symbol)
-            .copied()
-            .or_else(|| {
-                if self.native_token_symbol.to_uppercase().contains("ETH") {
-                    usd_prices.get("WETH").copied().or_else(|| usd_prices.get("ETH").copied())
-                } else {
-                    usd_prices.get("WHYPE").copied().or_else(|| usd_prices.get("HYPE").copied())
-                }
-            })
-            .filter(|p| *p > 0.0 && p.is_finite())
-            .unwrap_or(native_fallback_px)
-            .max(1.0);
+        let native_usd = resolve_native_gas_usd_price(&self.native_token_symbol, usd_prices);
 
         let Some(gas_bid) =
             compute_dynamic_gas_bid(profit_usd, basefee_wei, gas_limit, native_usd, &self.cfg)
         else {
             info!(
                 block = block_number,
+                trigger = trigger_source,
                 protocol = %protocol_label,
                 borrower = %borrower_hex,
                 profit_usd = format!("{:.2}", profit_usd),
                 route = %best_desc,
                 "[LIQ_SIM_SKIP_GAS] simulated profit below net-of-gas threshold"
+            );
+            append_exec_jsonl(
+                &self.exec_log_path,
+                &json!({
+                    "kind": "sim_attempt",
+                    "ts_ms": now_ms,
+                    "chain_id": self.chain_id,
+                    "block": block_number,
+                    "trigger_source": trigger_source,
+                    "protocol": protocol_label,
+                    "market_id": market_id_hex,
+                    "borrower": borrower_hex,
+                    "health_factor": health_factor,
+                    "debt_usd": debt_usd,
+                    "outcome": "sim_skip_gas",
+                    "route": best_route,
+                    "tier": best_tier,
+                    "est_repay_usd": (best_repay_usd * 100.0).round() / 100.0,
+                    "sim_profit_usd": (profit_usd * 100.0).round() / 100.0,
+                    "basefee_gwei": (basefee_wei as f64) / 1e9,
+                    "detect_to_sim_ms": (detect_to_sim_ms * 10.0).round() / 10.0,
+                    "pool_sync_ms": (pool_sync_ms * 10.0).round() / 10.0,
+                    "sim_ms": (sim_ms * 10.0).round() / 10.0,
+                    "intent_key": intent_key,
+                }),
             );
             return Ok(());
         };
@@ -1110,6 +1398,7 @@ impl LiquidationExecutor {
         if !self.is_live_armed() {
             info!(
                 block = block_number,
+                trigger = trigger_source,
                 protocol = %protocol_label,
                 borrower = %borrower_hex,
                 hf = format!("{:.4}", health_factor),
@@ -1120,9 +1409,37 @@ impl LiquidationExecutor {
                 est_gas_usd = format!("{:.4}", gas_bid.est_gas_usd),
                 pool_sync_ms = format!("{:.1}", pool_sync_ms),
                 sim_ms = format!("{:.1}", sim_ms),
-                total_ms = format!("{:.1}", detect_t0.elapsed().as_secs_f64() * 1000.0),
+                total_ms = format!("{:.1}", detect_to_sim_ms),
                 route = %best_desc,
                 "[LIQ_SIM_OK] DRY-RUN passed atomic eth_call (0 gas spent)"
+            );
+            append_exec_jsonl(
+                &self.exec_log_path,
+                &json!({
+                    "kind": "sim_attempt",
+                    "ts_ms": now_ms,
+                    "chain_id": self.chain_id,
+                    "block": block_number,
+                    "trigger_source": trigger_source,
+                    "protocol": protocol_label,
+                    "market_id": market_id_hex,
+                    "borrower": borrower_hex,
+                    "health_factor": health_factor,
+                    "debt_usd": debt_usd,
+                    "outcome": "sim_ok_dry",
+                    "route": best_route,
+                    "tier": best_tier,
+                    "est_repay_usd": (best_repay_usd * 100.0).round() / 100.0,
+                    "sim_profit_usd": (profit_usd * 100.0).round() / 100.0,
+                    "est_gas_usd": (gas_bid.est_gas_usd * 10000.0).round() / 10000.0,
+                    "net_after_gas_usd": (gas_bid.net_after_gas_usd * 100.0).round() / 100.0,
+                    "tip_gwei": (gas_bid.priority_fee_wei as f64) / 1e9,
+                    "basefee_gwei": (basefee_wei as f64) / 1e9,
+                    "detect_to_sim_ms": (detect_to_sim_ms * 10.0).round() / 10.0,
+                    "pool_sync_ms": (pool_sync_ms * 10.0).round() / 10.0,
+                    "sim_ms": (sim_ms * 10.0).round() / 10.0,
+                    "intent_key": intent_key,
+                }),
             );
             return Ok(());
         }
@@ -1140,6 +1457,29 @@ impl LiquidationExecutor {
             warn!(
                 max_tx_per_minute = self.cfg.max_tx_per_minute,
                 "[LIQ_RATE_LIMITED] skipping live tx broadcast"
+            );
+            append_exec_jsonl(
+                &self.exec_log_path,
+                &json!({
+                    "kind": "sim_attempt",
+                    "ts_ms": now_ms,
+                    "chain_id": self.chain_id,
+                    "block": block_number,
+                    "trigger_source": trigger_source,
+                    "protocol": protocol_label,
+                    "market_id": market_id_hex,
+                    "borrower": borrower_hex,
+                    "health_factor": health_factor,
+                    "debt_usd": debt_usd,
+                    "outcome": "rate_limited",
+                    "route": best_route,
+                    "tier": best_tier,
+                    "est_repay_usd": (best_repay_usd * 100.0).round() / 100.0,
+                    "sim_profit_usd": (profit_usd * 100.0).round() / 100.0,
+                    "net_after_gas_usd": (gas_bid.net_after_gas_usd * 100.0).round() / 100.0,
+                    "detect_to_sim_ms": (detect_to_sim_ms * 10.0).round() / 10.0,
+                    "intent_key": intent_key,
+                }),
             );
             return Ok(());
         }
@@ -1173,6 +1513,7 @@ impl LiquidationExecutor {
         info!(
             chain = %self.chain_name,
             block = block_number,
+            trigger = trigger_source,
             tx_hash = %tx_hash,
             nonce = nonce,
             protocol = %protocol_label,
@@ -1187,15 +1528,51 @@ impl LiquidationExecutor {
             route = %best_desc,
             "[LIQ_TX_SENT] atomic liquidation tx broadcast"
         );
+        append_exec_jsonl(
+            &self.exec_log_path,
+            &json!({
+                "kind": "sim_attempt",
+                "ts_ms": chrono::Utc::now().timestamp_millis(),
+                "chain_id": self.chain_id,
+                "block": block_number,
+                "trigger_source": trigger_source,
+                "protocol": protocol_label,
+                "market_id": market_id_hex,
+                "borrower": borrower_hex,
+                "health_factor": health_factor,
+                "debt_usd": debt_usd,
+                "outcome": "tx_sent",
+                "tx_hash": tx_hash.to_lowercase(),
+                "nonce": nonce,
+                "route": best_route,
+                "tier": best_tier,
+                "est_repay_usd": (best_repay_usd * 100.0).round() / 100.0,
+                "sim_profit_usd": (profit_usd * 100.0).round() / 100.0,
+                "est_gas_usd": (gas_bid.est_gas_usd * 10000.0).round() / 10000.0,
+                "net_after_gas_usd": (gas_bid.net_after_gas_usd * 100.0).round() / 100.0,
+                "tip_gwei": (gas_bid.priority_fee_wei as f64) / 1e9,
+                "basefee_gwei": (basefee_wei as f64) / 1e9,
+                "detect_to_sim_ms": (detect_to_sim_ms * 10.0).round() / 10.0,
+                "pool_sync_ms": (pool_sync_ms * 10.0).round() / 10.0,
+                "sim_ms": (sim_ms * 10.0).round() / 10.0,
+                "send_ms": (send_ms * 10.0).round() / 10.0,
+                "total_to_send_ms": (total_to_send_ms * 10.0).round() / 10.0,
+                "intent_key": intent_key,
+            }),
+        );
 
-        // Spawn non-blocking receipt watcher + optional Telegram alert
+        // Spawn non-blocking receipt watcher + durable receipt PnL accounting + optional Telegram alert
         let rpc_clone = rpc.clone();
+        let exec_log_path = self.exec_log_path.clone();
+        let chain_id = self.chain_id;
         let tg_script = self.cfg.telegram_notify_script.clone();
         let chain_owned = self.chain_name.clone();
         let native_sym = self.native_token_symbol.clone();
         let label_owned = protocol_label.to_string();
         let borrower_owned = borrower_hex.to_string();
         let profit_desc = format!("{:.4} {} (${:.2})", profit_human, profit_symbol, profit_usd);
+        let liq_hex_owned = liq_hex.clone();
+        let trigger_owned = trigger_source.to_string();
         tokio::spawn(async move {
             for _ in 0..30 {
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1206,6 +1583,16 @@ impl LiquidationExecutor {
                             .and_then(|v| v.as_str())
                             .unwrap_or("0x0");
                         let ok = status == "0x1";
+                        let rcpt_blk = receipt
+                            .get("blockNumber")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                            .unwrap_or(0);
+                        let tx_index = receipt
+                            .get("transactionIndex")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                            .unwrap_or(0);
                         let gas_used = receipt
                             .get("gasUsed")
                             .and_then(|v| v.as_str())
@@ -1216,7 +1603,57 @@ impl LiquidationExecutor {
                             .and_then(|v| v.as_str())
                             .and_then(|s| u128::from_str_radix(s.trim_start_matches("0x"), 16).ok())
                             .unwrap_or(0);
-                        let cost_native = ((gas_used as f64) * (eff_px as f64)) / 1e18;
+                        let l1_fee_wei = receipt
+                            .get("l1Fee")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| u128::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                            .unwrap_or(0);
+                        let exec_fee_native = ((gas_used as f64) * (eff_px as f64)) / 1e18;
+                        let l1_fee_native = (l1_fee_wei as f64) / 1e18;
+                        let exec_fee_usd = exec_fee_native * native_usd;
+                        let l1_fee_usd = l1_fee_native * native_usd;
+                        let total_fee_usd = exec_fee_usd + l1_fee_usd;
+                        let realized_profit_usd = if ok {
+                            parse_realized_profit_from_receipt(&receipt, &liq_hex_owned)
+                                .map(|raw| ((raw as f64) / scale) * profit_px_usd)
+                                .unwrap_or(profit_usd)
+                        } else {
+                            0.0
+                        };
+                        let net_pnl_usd = realized_profit_usd - total_fee_usd;
+                        let confirm_ms = send_t0.elapsed().as_millis() as u64;
+                        let e2e_ms = detect_t0.elapsed().as_millis() as u64;
+
+                        append_exec_jsonl(
+                            &exec_log_path,
+                            &json!({
+                                "kind": "tx_receipt",
+                                "ts_ms": chrono::Utc::now().timestamp_millis(),
+                                "chain_id": chain_id,
+                                "tx_hash": tx_hash.to_lowercase(),
+                                "intent_key": intent_key,
+                                "trigger_source": trigger_owned,
+                                "protocol": label_owned,
+                                "market_id": market_id_hex,
+                                "borrower": borrower_owned,
+                                "status": if ok { "success" } else { "reverted" },
+                                "receipt_block": rcpt_blk,
+                                "tx_index": tx_index,
+                                "gas_used": gas_used,
+                                "effective_gas_price_wei": eff_px.to_string(),
+                                "l1_fee_wei": l1_fee_wei.to_string(),
+                                "exec_fee_native": exec_fee_native,
+                                "l1_fee_native": l1_fee_native,
+                                "exec_fee_usd": (exec_fee_usd * 10000.0).round() / 10000.0,
+                                "l1_fee_usd": (l1_fee_usd * 10000.0).round() / 10000.0,
+                                "total_fee_usd": (total_fee_usd * 10000.0).round() / 10000.0,
+                                "realized_profit_usd": (realized_profit_usd * 10000.0).round() / 10000.0,
+                                "net_pnl_usd": (net_pnl_usd * 10000.0).round() / 10000.0,
+                                "confirm_ms": confirm_ms,
+                                "e2e_ms": e2e_ms,
+                            }),
+                        );
+
                         if ok {
                             info!(
                                 chain = %chain_owned,
@@ -1224,10 +1661,13 @@ impl LiquidationExecutor {
                                 protocol = %label_owned,
                                 borrower = %borrower_owned,
                                 sim_profit = %profit_desc,
+                                realized_usd = format!("${:.2}", realized_profit_usd),
                                 gas_used = gas_used,
-                                cost_native = format!("{:.6} {}", cost_native, native_sym),
-                                confirm_ms = send_t0.elapsed().as_millis() as u64,
-                                e2e_ms = detect_t0.elapsed().as_millis() as u64,
+                                exec_fee_usd = format!("${:.4}", exec_fee_usd),
+                                l1_fee_usd = format!("${:.4}", l1_fee_usd),
+                                net_pnl_usd = format!("${:.2}", net_pnl_usd),
+                                confirm_ms = confirm_ms,
+                                e2e_ms = e2e_ms,
                                 "[LIQ_TX_CONFIRMED] SUCCESS!"
                             );
                         } else {
@@ -1235,19 +1675,21 @@ impl LiquidationExecutor {
                                 chain = %chain_owned,
                                 tx_hash = %tx_hash,
                                 protocol = %label_owned,
-                                confirm_ms = send_t0.elapsed().as_millis() as u64,
-                                e2e_ms = detect_t0.elapsed().as_millis() as u64,
+                                confirm_ms = confirm_ms,
+                                e2e_ms = e2e_ms,
                                 borrower = %borrower_owned,
                                 gas_used = gas_used,
-                                cost_native = format!("{:.6} {}", cost_native, native_sym),
+                                exec_fee_usd = format!("${:.4}", exec_fee_usd),
+                                l1_fee_usd = format!("${:.4}", l1_fee_usd),
                                 "[LIQ_TX_CONFIRMED] REVERTED on-chain (likely raced)"
                             );
                         }
                         if !tg_script.trim().is_empty() {
                             let icon = if ok { "✅ 清算成交" } else { "⚠️ 清算竞拍回滚" };
                             let msg = format!(
-                                "⚡ {} Liquidator {}\n协议: {}\n账户: {}\n模拟毛利: {}\nGas: {} ({:.6} {})\nTx: {}",
-                                chain_owned, icon, label_owned, borrower_owned, profit_desc, gas_used, cost_native, native_sym, tx_hash
+                                "⚡ {} Liquidator {}\n协议: {}\n账户: {}\n实收毛利: ${:.2} (模拟: {})\n执行费: ${:.4} · L1费: ${:.4} · 净收益: ${:+.2}\nGas: {} ({:.6} {})\nTx: {}",
+                                chain_owned, icon, label_owned, borrower_owned, realized_profit_usd, profit_desc,
+                                exec_fee_usd, l1_fee_usd, net_pnl_usd, gas_used, exec_fee_native + l1_fee_native, native_sym, tx_hash
                             );
                             send_telegram_stdin(&tg_script, &msg).await;
                         }
@@ -1259,6 +1701,23 @@ impl LiquidationExecutor {
                     }
                 }
             }
+            append_exec_jsonl(
+                &exec_log_path,
+                &json!({
+                    "kind": "tx_receipt",
+                    "ts_ms": chrono::Utc::now().timestamp_millis(),
+                    "chain_id": chain_id,
+                    "tx_hash": tx_hash.to_lowercase(),
+                    "intent_key": intent_key,
+                    "trigger_source": trigger_owned,
+                    "protocol": label_owned,
+                    "market_id": market_id_hex,
+                    "borrower": borrower_owned,
+                    "status": "timeout",
+                    "confirm_ms": send_t0.elapsed().as_millis() as u64,
+                    "e2e_ms": detect_t0.elapsed().as_millis() as u64,
+                }),
+            );
             warn!(tx_hash = %tx_hash, "[LIQ_TX_TIMEOUT] no receipt after 30s");
         });
 
@@ -1320,6 +1779,7 @@ impl LiquidationExecutor {
                 (s, d, st)
             };
             metas.push(AaveReserveMeta {
+                reserve_id: rd.reserve_id,
                 asset: *a,
                 symbol: sym,
                 decimals: dec,
@@ -1423,8 +1883,115 @@ impl LiquidationExecutor {
                 .copied()
                 .unwrap_or(0.0);
         }
+        if u.contains("POL") || u.contains("MATIC") {
+            return usd_prices
+                .get("WPOL")
+                .or_else(|| usd_prices.get("POL"))
+                .or_else(|| usd_prices.get("WMATIC"))
+                .or_else(|| usd_prices.get("MATIC"))
+                .copied()
+                .unwrap_or(0.0);
+        }
+        if u.contains("AVAX") {
+            return usd_prices
+                .get("WAVAX")
+                .or_else(|| usd_prices.get("AVAX"))
+                .copied()
+                .unwrap_or(0.0);
+        }
+        if u == "ARB" {
+            return usd_prices.get("ARB").copied().unwrap_or(0.0);
+        }
         0.0
     }
+}
+
+/// Resolves the chain native gas token USD price without falsely clamping sub-$1 tokens (POL/S) to $1.0
+/// or falling back to HYPE on non-HyperEVM chains.
+pub fn resolve_native_gas_usd_price(
+    native_token_symbol: &str,
+    usd_prices: &HashMap<String, f64>,
+) -> f64 {
+    if let Some(&px) = usd_prices.get(native_token_symbol) {
+        if px > 0.0 && px.is_finite() {
+            return px.max(0.01);
+        }
+    }
+    let u = native_token_symbol.trim().to_uppercase();
+    let (looked_up, fallback) = if u.contains("ETH") {
+        (
+            usd_prices.get("WETH").or_else(|| usd_prices.get("ETH")).copied(),
+            3400.0,
+        )
+    } else if u.contains("POL") || u.contains("MATIC") {
+        (
+            usd_prices
+                .get("WPOL")
+                .or_else(|| usd_prices.get("POL"))
+                .or_else(|| usd_prices.get("WMATIC"))
+                .or_else(|| usd_prices.get("MATIC"))
+                .copied(),
+            0.35,
+        )
+    } else if u.contains("AVAX") {
+        (
+            usd_prices.get("WAVAX").or_else(|| usd_prices.get("AVAX")).copied(),
+            25.0,
+        )
+    } else if u.contains("HYPE") {
+        (
+            usd_prices.get("WHYPE").or_else(|| usd_prices.get("HYPE")).copied(),
+            50.0,
+        )
+    } else if u == "S" || u == "WS" || u.contains("SONIC") {
+        (
+            usd_prices.get("WS").or_else(|| usd_prices.get("S")).copied(),
+            0.40,
+        )
+    } else {
+        (None, 1.0)
+    };
+    looked_up
+        .filter(|p| *p > 0.0 && p.is_finite())
+        .unwrap_or(fallback)
+        .max(0.01)
+}
+
+fn append_exec_jsonl(path: &Path, val: &serde_json::Value) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(line) = serde_json::to_string(val) {
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{}", line);
+            let _ = f.flush();
+        }
+    }
+}
+
+fn parse_realized_profit_from_receipt(receipt: &serde_json::Value, liq_hex: &str) -> Option<u128> {
+    let logs = receipt.get("logs")?.as_array()?;
+    for lg in logs {
+        let addr = lg.get("address").and_then(|v| v.as_str()).unwrap_or("");
+        if !addr.eq_ignore_ascii_case(liq_hex) {
+            continue;
+        }
+        let t0 = lg
+            .get("topics")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !t0.eq_ignore_ascii_case(TOPIC_LIQ_EXECUTED) {
+            continue;
+        }
+        let data_hex = lg.get("data").and_then(|v| v.as_str()).unwrap_or("");
+        let data = hex::decode(data_hex.trim_start_matches("0x")).ok()?;
+        if data.len() >= 160 {
+            return read_u128_word(&data, 128).ok();
+        }
+    }
+    None
 }
 
 fn usd_to_raw_u128(usd: f64, token_px_usd: f64, decimals: u8) -> u128 {
@@ -1656,5 +2223,140 @@ mod tests {
             "smaller $2.5k-$150k Aave whale tiers MUST remain routable!"
         );
         assert!(plan.routable.iter().all(|t| t.target_usd <= 150_000.0));
+    }
+
+    #[test]
+    fn test_morpho_skips_100pct_coll_when_not_bad_debt_and_aave_adds_dust_headroom() {
+        let (pools, states, usde, usdc) = mock_usde_usdc_pool(673_850.0);
+
+        // Normal liquidation (HF=0.995): 100%_coll would mathematically panic 0x11 -> must be omitted
+        let p_norm = plan_morpho_tiered_routes_with_hf(
+            usde, usdc, 500_000_000_000_000, 550_000_000_000_000_000_000, 550.0, 500.0,
+            0.995, &pools, &states,
+        );
+        assert!(p_norm.routable.iter().any(|t| t.label == "100%_shares"));
+        assert!(!p_norm.routable.iter().any(|t| t.label == "100%_coll"));
+
+        // Bad-debt liquidation (HF=0.94): 100%_coll MUST be included
+        let p_bad = plan_morpho_tiered_routes_with_hf(
+            usde, usdc, 500_000_000_000_000, 550_000_000_000_000_000_000, 550.0, 500.0,
+            0.94, &pools, &states,
+        );
+        assert!(p_bad.routable.iter().any(|t| t.label == "100%_coll"));
+
+        // Aave V3.3 small-position MustNotLeaveDust protection:
+        // $1,560 coll / $1,801 debt with abundant 0bp Morpho liquidity -> full tier borrows 101% of d_raw
+        let d_raw: u128 = 1_801_000_000;
+        let aave_plan = plan_aave_tiered_routes(
+            usde,
+            usdc,
+            1_560.0,
+            1_560.0,
+            d_raw,
+            1_801.0,
+            1.0,
+            500.0,
+            10_000_000_000,
+            &pools,
+            &states,
+        );
+        let full = aave_plan.routable.iter().find(|t| t.label == "full_morpho_0bp_fl").unwrap();
+        assert!(full.use_morpho_fl);
+        assert_eq!(full.debt_to_cover, d_raw + d_raw / 100);
+    }
+
+    #[test]
+    fn test_parse_realized_profit_from_receipt_and_eligibility() {
+        let liq = "0x77f3181f782188e6ccd7e1400c97cf3696ae822a";
+        // 5 ABI words: coll, debt, seized, repaid, profit (12_345_678 = 0xbc614e)
+        let data = format!(
+            "0x{}{}{}{}{:064x}",
+            "0".repeat(64),
+            "0".repeat(64),
+            "0".repeat(64),
+            "0".repeat(64),
+            12_345_678u128
+        );
+        let rcpt = json!({
+            "logs": [
+                {
+                    "address": "0x0000000000000000000000000000000000000001",
+                    "topics": [TOPIC_LIQ_EXECUTED],
+                    "data": data,
+                },
+                {
+                    "address": "0x77F3181F782188e6Ccd7E1400c97CF3696Ae822A",
+                    "topics": [TOPIC_LIQ_EXECUTED, "0x01", "0x02"],
+                    "data": data,
+                }
+            ]
+        });
+        assert_eq!(parse_realized_profit_from_receipt(&rcpt, liq), Some(12_345_678));
+        assert_eq!(
+            parse_realized_profit_from_receipt(&rcpt, "0x0000000000000000000000000000000000000002"),
+            None
+        );
+
+        // Eligibility check skips throttled items without deadlocking expired pending entries
+        let mut cfg = mev_core::config::ShadowConfig::load(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/base.toml"),
+        )
+        .unwrap();
+        cfg.execution.borrower_cooldown_secs = 15;
+        let mut exec = LiquidationExecutor::new(&cfg, false, None).unwrap();
+        let item_healthy = ActionableLiquidation::Aave {
+            protocol_name: "AaveV3Base".into(),
+            pool_addr: [0x11u8; 20],
+            borrower: [0x22u8; 20],
+            borrower_hex: "0x2222222222222222222222222222222222222222".into(),
+            collateral_usd: 1000.0,
+            debt_usd: 950.0,
+            health_factor: 1.0002,
+            close_factor: 0.5,
+            est_net_profit_usd: 25.0,
+        };
+        let item_liq = ActionableLiquidation::Aave {
+            protocol_name: "AaveV3Base".into(),
+            pool_addr: [0x11u8; 20],
+            borrower: [0x22u8; 20],
+            borrower_hex: "0x2222222222222222222222222222222222222222".into(),
+            collateral_usd: 1000.0,
+            debt_usd: 950.0,
+            health_factor: 0.998,
+            close_factor: 0.5,
+            est_net_profit_usd: 25.0,
+        };
+        assert!(exec.has_eligible_actionable(std::slice::from_ref(&item_healthy)));
+        let (key, _) = item_healthy.identity();
+        exec.attempts.entry(key).or_default().begin(Instant::now(), 1.0002);
+        // Same healthy probe within cooldown -> throttled
+        assert!(!exec.has_eligible_actionable(std::slice::from_ref(&item_healthy)));
+        // Crossing into HF < 1.0 -> immediately eligible
+        assert!(exec.has_eligible_actionable(std::slice::from_ref(&item_liq)));
+        // Liquidatable attempt within cooldown -> throttled
+        exec.attempts.entry(key).or_default().begin(Instant::now(), 0.998);
+        assert!(!exec.has_eligible_actionable(std::slice::from_ref(&item_liq)));
+    }
+
+    #[test]
+    fn test_resolve_native_gas_usd_price_supports_sub_dollar_pol_and_avax() {
+        let mut px = HashMap::new();
+        px.insert("WPOL".into(), 0.24);
+        px.insert("WAVAX".into(), 22.5);
+        px.insert("WETH".into(), 3100.0);
+        px.insert("WHYPE".into(), 68.0);
+
+        // Must NOT clamp POL up to $1.0 or fall back to HYPE=$50!
+        assert!((resolve_native_gas_usd_price("POL", &px) - 0.24).abs() < 1e-9);
+        assert!((resolve_native_gas_usd_price("WPOL", &px) - 0.24).abs() < 1e-9);
+        assert!((resolve_native_gas_usd_price("MATIC", &px) - 0.24).abs() < 1e-9);
+        assert!((resolve_native_gas_usd_price("AVAX", &px) - 22.5).abs() < 1e-9);
+        assert!((resolve_native_gas_usd_price("ETH", &px) - 3100.0).abs() < 1e-9);
+        assert!((resolve_native_gas_usd_price("HYPE", &px) - 68.0).abs() < 1e-9);
+
+        // Fallback sanity when price map is empty
+        let empty = HashMap::new();
+        assert!((resolve_native_gas_usd_price("POL", &empty) - 0.35).abs() < 1e-9);
+        assert!((resolve_native_gas_usd_price("AVAX", &empty) - 25.0).abs() < 1e-9);
     }
 }

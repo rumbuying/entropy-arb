@@ -1,12 +1,12 @@
 use anyhow::{Context, Result};
 use mev_core::abi::{
-    decode_aave_user_account_data, decode_erc20_decimals, decode_erc20_symbol,
+    call_l2_block_number, decode_aave_user_account_data, decode_erc20_decimals, decode_erc20_symbol,
     decode_euler_account_liquidity, decode_morpho_market_params,
     decode_morpho_position, encode_euler_account_liquidity,
     encode_get_user_account_data, encode_morpho_id_to_market_params,
     encode_morpho_position, parse_address, parse_bytes32, read_u128_word, read_u64_word, Call3,
     DecodedMorphoMarketParams, SEL_ERC20_DECIMALS, SEL_ERC20_SYMBOL, SEL_GET_BASEFEE,
-    SEL_GET_BLOCK_NUMBER, TOPIC_AAVE_V3_BORROW,
+    TOPIC_AAVE_V3_BORROW,
     TOPIC_AAVE_V3_LIQUIDATION_CALL, TOPIC_AAVE_V3_REPAY, TOPIC_AAVE_V3_SUPPLY,
     TOPIC_AAVE_V3_WITHDRAW, TOPIC_EULER_V2_BORROW, TOPIC_EULER_V2_REPAY, TOPIC_MORPHO_BORROW,
     TOPIC_MORPHO_LIQUIDATE, TOPIC_MORPHO_REPAY,
@@ -121,6 +121,7 @@ pub struct LendingTickOutcome {
     pub hot_block_number: Option<u64>,
     pub hot_basefee_wei: Option<u64>,
     pub hot_rpc_ms: Option<f64>,
+    pub trigger_source: String,
 }
 
 struct PollTarget {
@@ -181,15 +182,64 @@ struct ExternalLiqRecord {
     in_allowlist: bool,
     in_borrower_index: bool,
     in_hot_list: bool,
+    recognized_before_opponent: bool,
+    first_seen_block: Option<u64>,
     classification: String,
 }
 
-// A short poll only re-reads positions within half a basis point of HF=1.
-// The normal and shock scans always cover the full hot set.
+// Fast 1s critical polling:
+// - Correlated pairs (USDe/USDC, cbETH/WETH, wstETH/WETH) stay tight at 1.0..=1.00005 (0.5bp)
+//   so stablecoin loops at HF=1.0049 do not waste 24/7 Alchemy RPC calls.
+// - Volatile pairs (cbBTC/USDC, WETH/USDC, Aave V3) widen to 1.0..=1.006 (60bp), which captures
+//   86% of fresh Chainlink crash crossings at $0 idle cost in quiet markets.
 type MonitorKey = ([u8; 20], Option<[u8; 32]>, [u8; 20]);
+
+fn asset_family(sym: &str) -> &'static str {
+    let u = sym.to_ascii_uppercase();
+    if u.contains("USD") || u.contains("DAI") {
+        "USD"
+    } else if u.contains("HYPE") {
+        "HYPE"
+    } else if u.contains("BTC") {
+        "BTC"
+    } else if u.contains("ETH") {
+        "ETH"
+    } else if u.contains("SOL") {
+        "SOL"
+    } else if u.contains("XRP") {
+        "XRP"
+    } else if u.contains("DOGE") {
+        "DOGE"
+    } else if u.contains("ZEC") {
+        "ZEC"
+    } else if u.contains("VVV") {
+        "VVV"
+    } else if u.contains("AAVE") {
+        "AAVE"
+    } else {
+        "OTHER"
+    }
+}
+
+fn is_correlated_pair(coll_sym: &str, loan_sym: &str) -> bool {
+    let fc = asset_family(coll_sym);
+    let fl = asset_family(loan_sym);
+    fc != "OTHER" && fc == fl
+}
 
 fn critical_hf(hf: f64) -> bool {
     hf.is_finite() && (1.0..=1.00005).contains(&hf)
+}
+
+fn volatile_critical_hf(hf: f64, correlated: bool) -> bool {
+    if !hf.is_finite() {
+        return false;
+    }
+    if correlated {
+        critical_hf(hf)
+    } else {
+        (1.0..=1.006).contains(&hf)
+    }
 }
 
 pub struct LendingScanner {
@@ -201,6 +251,7 @@ pub struct LendingScanner {
     reconcile_path: PathBuf,
     store: BorrowerStoreFile,
     token_meta: HashMap<[u8; 20], (String, u8, bool)>,
+    token_hc_symbols: HashMap<[u8; 20], String>,
     configured_tokens: HashSet<[u8; 20]>,
     morpho_markets: HashMap<[u8; 32], MorphoMarketMeta>,
     hot_aave_targets: Vec<HotAaveTarget>,
@@ -211,7 +262,10 @@ pub struct LendingScanner {
     last_hf_poll: Option<Instant>,
     last_hot_poll: Option<Instant>,
     last_critical_poll: Option<Instant>,
+    shock_burst_until: Option<Instant>,
+    last_burst_poll: Option<Instant>,
     critical: HashSet<MonitorKey>,
+    seen_liquidatable: HashMap<MonitorKey, u64>,
     last_reconcile_poll: Option<Instant>,
     last_critical_log: Option<Instant>,
     reconcile_backlog: bool,
@@ -247,10 +301,19 @@ impl LendingScanner {
             BorrowerStoreFile::default()
         };
         let mut token_meta = HashMap::new();
+        let mut token_hc_symbols = HashMap::new();
         let mut configured_tokens = HashSet::new();
         for t in tokens {
             if let Ok(addr) = parse_address(&t.address) {
                 token_meta.insert(addr, (t.symbol.clone(), t.decimals, t.is_stable));
+                if let Some(ref hc) = t.hc_symbol {
+                    token_hc_symbols.insert(addr, hc.to_ascii_uppercase());
+                } else {
+                    let fam = asset_family(&t.symbol);
+                    if fam != "OTHER" && fam != "USD" {
+                        token_hc_symbols.insert(addr, fam.to_string());
+                    }
+                }
                 configured_tokens.insert(addr);
             }
         }
@@ -282,6 +345,7 @@ impl LendingScanner {
             reconcile_path,
             store,
             token_meta,
+            token_hc_symbols,
             configured_tokens,
             morpho_markets: HashMap::new(),
             hot_aave_targets: Vec::new(),
@@ -292,7 +356,10 @@ impl LendingScanner {
             last_hf_poll: None,
             last_hot_poll: None,
             last_critical_poll: None,
+            shock_burst_until: None,
+            last_burst_poll: None,
             critical: HashSet::new(),
+            seen_liquidatable: HashMap::new(),
             last_reconcile_poll: None,
             last_critical_log: None,
             reconcile_backlog: false,
@@ -324,13 +391,62 @@ impl LendingScanner {
         self.last_stats.clone()
     }
 
+    fn has_hot_target_for_assets(&self, shocked_assets: &[String]) -> bool {
+        if shocked_assets.is_empty() {
+            return false;
+        }
+        let shocked_upper: HashSet<String> =
+            shocked_assets.iter().map(|s| s.to_ascii_uppercase()).collect();
+        // Major blue-chip shocks (BTC/ETH/HYPE/SOL/AAVE/POL/ARB/LINK/AVAX) affect Aave V3 hot accounts
+        if !self.hot_aave_targets.is_empty()
+            && shocked_upper.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "BTC" | "ETH" | "HYPE" | "SOL" | "AAVE" | "POL" | "ARB" | "LINK" | "AVAX"
+                )
+            })
+        {
+            return true;
+        }
+        // For Morpho Blue, only wake up on shocks matching a hot market's collateral or loan asset
+        for mt in &self.hot_morpho_targets {
+            if let Some(meta) = self.morpho_markets.get(&mt.market_id) {
+                for tok in [meta.params.collateral_token, meta.params.loan_token] {
+                    if let Some(hc) = self.token_hc_symbols.get(&tok) {
+                        if shocked_upper.contains(hc) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn record_seen_liquidatable(&mut self, key: MonitorKey, block: u64) {
+        if block == 0 {
+            return;
+        }
+        if self.seen_liquidatable.len() > 20_000 {
+            self.seen_liquidatable.clear();
+        }
+        self.seen_liquidatable
+            .entry(key)
+            .and_modify(|b| {
+                if block < *b {
+                    *b = block;
+                }
+            })
+            .or_insert(block);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn tick(
         &mut self,
         hot_rpc: &EvmRpcClient,
         cold_rpc: &EvmRpcClient,
         latest_block: u64,
-        shock_triggered: bool,
+        shocked_assets: &[String],
         usd_prices: &HashMap<String, f64>,
         trigger_hf_threshold: f64,
         hot_watch_hf_threshold: f64,
@@ -343,31 +459,65 @@ impl LendingScanner {
             hot_block_number: None,
             hot_basefee_wei: None,
             hot_rpc_ms: None,
+            trigger_source: "none".into(),
         };
 
-        // 1. Hot-watchlist fast path FIRST on price shock (1 single Alchemy eth_call in 14-31ms!)
+        // 1. Hot-watchlist fast path FIRST on relevant price shock + 10s follow-up burst (500ms)
+        //    to catch delayed Chainlink oracle updates (0.4s-8s after CEX move) at near-$0 idle cost!
         let has_hot = !self.hot_aave_targets.is_empty() || !self.hot_morpho_targets.is_empty();
+        let shock_relevant = has_hot && self.has_hot_target_for_assets(shocked_assets);
+        if shock_relevant {
+            self.shock_burst_until = Some(Instant::now() + Duration::from_secs(10));
+        }
         let periodic_due = hot_poll_interval_secs > 0
-                && has_hot
-                && self
-                    .last_hot_poll
-                    .map(|t| t.elapsed() >= Duration::from_secs(hot_poll_interval_secs))
-                    .unwrap_or(true);
-        let critical_only = !periodic_due && !shock_triggered && hot_poll_interval_secs > 1
-            && has_hot && !self.critical.is_empty()
-            && self.last_critical_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
-        if periodic_due || (shock_triggered && has_hot) || critical_only {
-            self.last_critical_poll = Some(Instant::now());
-            // An extra shock scan must not push the regular deadline into the future.
-            if periodic_due {
-                self.last_hot_poll = Some(Instant::now());
+            && has_hot
+            && self
+                .last_hot_poll
+                .map(|t| t.elapsed() >= Duration::from_secs(hot_poll_interval_secs))
+                .unwrap_or(true);
+        let burst_due = !periodic_due
+            && !shock_relevant
+            && has_hot
+            && self.shock_burst_until.is_some_and(|u| Instant::now() < u)
+            && self
+                .last_burst_poll
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
+        let critical_only = !periodic_due
+            && !shock_relevant
+            && !burst_due
+            && hot_poll_interval_secs > 1
+            && has_hot
+            && !self.critical.is_empty()
+            && self
+                .last_critical_poll
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+
+        if periodic_due || shock_relevant || burst_due || critical_only {
+            let now = Instant::now();
+            self.last_critical_poll = Some(now);
+            if shock_relevant || burst_due {
+                self.last_burst_poll = Some(now);
             }
+            // Extra shock/burst scans must not push the regular deadline into the future.
+            if periodic_due {
+                self.last_hot_poll = Some(now);
+            }
+            let trigger_src = if shock_relevant {
+                "shock_immediate"
+            } else if burst_due {
+                "shock_burst"
+            } else if periodic_due {
+                "periodic_hot"
+            } else {
+                "critical_1s"
+            };
+            outcome.trigger_source = trigger_src.to_string();
             let (act, blk_opt, bf_opt, ms) = self
                 .poll_hot_watchlist(
                     hot_rpc,
                     critical_only,
                     latest_block,
-                    shock_triggered,
+                    shock_relevant,
                     usd_prices,
                     trigger_hf_threshold,
                     telemetry,
@@ -380,7 +530,7 @@ impl LendingScanner {
                 outcome.actionable = act;
                 return Ok(outcome);
             }
-            if shock_triggered {
+            if shock_relevant || burst_due {
                 return Ok(outcome);
             }
         }
@@ -431,7 +581,7 @@ impl LendingScanner {
         //    Runs at most 2 chunks (~200 borrowers, ~60ms) per 250ms loop tick so price-shock
         //    hot scans ALWAYS preempt within <=250ms instead of blocking for 6-15 seconds!
         let hf_due = self.cold_sweep.is_some()
-            || (shock_triggered && !has_hot)
+            || (!shocked_assets.is_empty() && !has_hot)
             || self
                 .last_hf_poll
                 .map(|t| t.elapsed() >= Duration::from_secs(self.cfg.hf_poll_interval_secs))
@@ -453,6 +603,7 @@ impl LendingScanner {
                 )
                 .await?;
             if !chunk_actionable.is_empty() {
+                outcome.trigger_source = "cold_sweep".into();
                 outcome.actionable = chunk_actionable;
             }
             return Ok(outcome);
@@ -1160,6 +1311,14 @@ impl LendingScanner {
                     "missed_in_scope"
                 };
 
+                let first_seen_block = parse_address(&proto.pool_address)
+                    .ok()
+                    .and_then(|pool_a| parse_address(&borrower).ok().map(|bor_a| (pool_a, bor_a)))
+                    .and_then(|(pool_a, bor_a)| {
+                        self.seen_liquidatable.get(&(pool_a, mid_bytes, bor_a)).copied()
+                    });
+                let recognized_before_opponent = first_seen_block.is_some_and(|b| b < blk);
+
                 records.push(ExternalLiqRecord {
                     ts_ms: now_ms,
                     chain_id: self.chain_id,
@@ -1176,6 +1335,8 @@ impl LendingScanner {
                     in_allowlist,
                     in_borrower_index,
                     in_hot_list,
+                    recognized_before_opponent,
+                    first_seen_block,
                     classification: classification.to_string(),
                 });
             } else {
@@ -1240,6 +1401,14 @@ impl LendingScanner {
                     "missed_in_scope"
                 };
 
+                let first_seen_block = parse_address(&proto.pool_address)
+                    .ok()
+                    .and_then(|pool_a| parse_address(&borrower).ok().map(|bor_a| (pool_a, bor_a)))
+                    .and_then(|(pool_a, bor_a)| {
+                        self.seen_liquidatable.get(&(pool_a, None, bor_a)).copied()
+                    });
+                let recognized_before_opponent = first_seen_block.is_some_and(|b| b < blk);
+
                 records.push(ExternalLiqRecord {
                     ts_ms: now_ms,
                     chain_id: self.chain_id,
@@ -1256,6 +1425,8 @@ impl LendingScanner {
                     in_allowlist: true,
                     in_borrower_index,
                     in_hot_list,
+                    recognized_before_opponent,
+                    first_seen_block,
                     classification: classification.to_string(),
                 });
             }
@@ -1465,6 +1636,7 @@ impl LendingScanner {
                 }
             };
 
+            let mut newly_seen_liq: Vec<(MonitorKey, u64)> = Vec::new();
             for (t, res) in chunk.iter().zip(results.iter()) {
                 if !res.success {
                     continue;
@@ -1491,6 +1663,9 @@ impl LendingScanner {
                 };
                 if acct.total_debt_usd >= self.cfg.min_debt_usd && acct.health_factor.is_finite() {
                     sw.active_debt_borrowers += 1;
+                    if t.proto_kind == "aave_v3" && acct.health_factor < 1.0 {
+                        newly_seen_liq.push(((t.pool_addr, None, t.borrower_addr), sw.block_number));
+                    }
                     let is_lower = sw
                         .lowest_hf
                         .as_ref()
@@ -1550,6 +1725,9 @@ impl LendingScanner {
                         .push((t.proto_name.clone(), t.borrower_hex.clone()));
                 }
             }
+            for (k, blk) in newly_seen_liq {
+                self.record_seen_liquidatable(k, blk);
+            }
         }
 
         // 2. Step through Morpho Blue chunks
@@ -1564,11 +1742,7 @@ impl LendingScanner {
             let chunk = &sw.morpho_targets[sw.morpho_cursor..end];
             chunks_this_tick += 1;
 
-            let mut calls = vec![Call3 {
-                target: self.mc3_addr,
-                allow_failure: true,
-                call_data: SEL_GET_BLOCK_NUMBER.to_vec(),
-            }];
+            let mut calls = vec![call_l2_block_number(self.chain_id, self.mc3_addr, true)];
             let mut markets = Vec::new();
             let mut seen = HashSet::new();
             for t in chunk {
@@ -1623,6 +1797,7 @@ impl LendingScanner {
                     }
                 }
             }
+            let mut newly_seen_liq: Vec<(MonitorKey, u64)> = Vec::new();
             for (t, res) in chunk.iter().zip(&results[positions_start..]) {
                 if !res.success || res.return_data.len() < 96 {
                     sw.incomplete_markets = true;
@@ -1668,6 +1843,9 @@ impl LendingScanner {
 
                 if debt_usd >= self.cfg.min_debt_usd && hf.is_finite() {
                     sw.active_debt_borrowers += 1;
+                    if hf < 1.0 {
+                        newly_seen_liq.push(((t.morpho_addr, Some(t.market_id), t.borrower_addr), block));
+                    }
                     let proto_label = format!(
                         "{}({}/{})",
                         t.proto_name, meta.coll_symbol, meta.loan_symbol
@@ -1737,6 +1915,9 @@ impl LendingScanner {
                         sw.candidates.push(cand);
                     }
                 }
+            }
+            for (k, blk) in newly_seen_liq {
+                self.record_seen_liquidatable(k, blk);
             }
         }
 
@@ -1859,12 +2040,8 @@ impl LendingScanner {
             }
         }
 
-        // Prepend 0: getBlockNumber(), 1: getBasefee() in the exact same eth_call!
-        calls.push(Call3 {
-            target: self.mc3_addr,
-            allow_failure: true,
-            call_data: SEL_GET_BLOCK_NUMBER.to_vec(),
-        });
+        // Prepend 0: canonical L2 blockNumber (ArbSys on Arbitrum), 1: getBasefee() in the exact same eth_call!
+        calls.push(call_l2_block_number(self.chain_id, self.mc3_addr, true));
         calls.push(Call3 {
             target: self.mc3_addr,
             allow_failure: true,
@@ -1874,6 +2051,7 @@ impl LendingScanner {
         // Pack: [Aave getUserAccountData...] + [Morpho simulated accrual + market() + oracle.price()...] + [Morpho position()...]
         let aave_start = calls.len();
         let aave_len = aave.len();
+        let morpho_len = morpho.len();
         for t in &aave {
             calls.push(Call3 {
                 target: t.pool_addr,
@@ -1915,6 +2093,7 @@ impl LendingScanner {
         let mut min_hot_desc = String::new();
 
         // 1. Decode hot Aave targets
+        let mut newly_seen_liq: Vec<(MonitorKey, u64)> = Vec::new();
         for (i, t) in aave.iter().enumerate() {
             let res = &results[aave_start + i];
             if !res.success || res.return_data.len() < 192 {
@@ -1929,8 +2108,11 @@ impl LendingScanner {
                     let short_b = &t.borrower_hex[..t.borrower_hex.len().min(10)];
                     min_hot_desc = format!("{} {} debt=${:.0}", t.proto_name, short_b, acct.total_debt_usd);
                 }
-                if critical_hf(acct.health_factor) {
+                if volatile_critical_hf(acct.health_factor, false) {
                     next_critical.insert((t.pool_addr, None, t.borrower_addr));
+                }
+                if acct.health_factor < 1.0 {
+                    newly_seen_liq.push(((t.pool_addr, None, t.borrower_addr), eff_blk));
                 }
                 if acct.health_factor < trigger_hf_threshold && (!critical_only || acct.health_factor < 1.0) {
                     if let Some(cand) = evaluate_aave_borrower(
@@ -2005,8 +2187,12 @@ impl LendingScanner {
                 let short_b = &mt.borrower_hex[..mt.borrower_hex.len().min(10)];
                 min_hot_desc = format!("{} {} debt=${:.0}", proto_label, short_b, debt_usd);
             }
-            if critical_hf(hf) {
+            let correlated = is_correlated_pair(&meta.coll_symbol, &meta.loan_symbol);
+            if volatile_critical_hf(hf, correlated) {
                 next_critical.insert((mt.morpho_addr, Some(mt.market_id), mt.borrower_addr));
+            }
+            if hf < 1.0 {
+                newly_seen_liq.push(((mt.morpho_addr, Some(mt.market_id), mt.borrower_addr), eff_blk));
             }
             if hf >= trigger_hf_threshold || (critical_only && hf >= 1.0) {
                 continue;
@@ -2047,6 +2233,9 @@ impl LendingScanner {
             }
         }
 
+        for (k, blk) in newly_seen_liq {
+            self.record_seen_liquidatable(k, blk);
+        }
         if next_critical != self.critical || (critical_only && !actionable.is_empty()) {
             info!(block = eff_blk, targets = next_critical.len(), critical_only,
                 min_hf = %min_hot_hf, actionable = actionable.len(), "[CRITICAL_HF] monitoring transition");
@@ -2067,7 +2256,7 @@ impl LendingScanner {
                 shock = shock_triggered,
                 rpc_ms = format!("{:.1}", rpc_ms),
                 hot_aave = aave_len,
-                hot_morpho = morpho.len(),
+                hot_morpho = morpho_len,
                 min_hf = format!("{:.5}", min_hot_hf),
                 target = %min_hot_desc,
                 actionable = actionable.len(),
@@ -2083,11 +2272,97 @@ impl LendingScanner {
 mod critical_tests {
     #[test]
     fn only_pre_crossing_positions_need_extra_reads() {
-        use super::critical_hf;
+        use super::{critical_hf, is_correlated_pair, volatile_critical_hf};
         assert!(critical_hf(1.000004));
         assert!(critical_hf(1.0));
         assert!(!critical_hf(1.00045));
         assert!(!critical_hf(0.9999));
         assert!(!critical_hf(f64::NAN));
+
+        // Correlated pairs (USDe/USDC, cbETH/WETH) stay tight at 1.0..=1.00005
+        assert!(is_correlated_pair("USDe", "USDC"));
+        assert!(is_correlated_pair("cbETH", "WETH"));
+        assert!(!is_correlated_pair("cbBTC", "USDC"));
+        assert!(!volatile_critical_hf(1.0049, true));
+        assert!(volatile_critical_hf(1.00003, true));
+
+        // Volatile pairs (cbBTC/USDC, WETH/USDC, Aave) widen to 1.0..=1.006
+        assert!(volatile_critical_hf(1.0049, false));
+        assert!(volatile_critical_hf(1.006, false));
+        assert!(!volatile_critical_hf(1.0061, false));
+        assert!(!volatile_critical_hf(0.999, false));
+    }
+
+    #[test]
+    fn has_hot_target_filters_irrelevant_shocks() {
+        use super::{HotAaveTarget, HotMorphoTarget, LendingScanner, MorphoMarketMeta};
+        use mev_core::abi::DecodedMorphoMarketParams;
+        use mev_core::config::ShadowConfig;
+
+        let cfg = ShadowConfig::load(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/base.toml"),
+        )
+        .unwrap();
+        let cbbtc = "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf";
+        let usdc = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+        let mut scanner = LendingScanner::load(
+            8453,
+            &cfg.lending,
+            &cfg.tokens,
+            "/tmp/nonexistent_mev_test_borrowers.json",
+            "0xcA11bde05977b3631167028862bE2a173976CA11",
+        )
+        .unwrap();
+
+        let mid = [0x11u8; 32];
+        let morpho = [0x22u8; 20];
+        let bor = [0x33u8; 20];
+        let cbbtc_addr = mev_core::abi::parse_address(cbbtc).unwrap();
+        let usdc_addr = mev_core::abi::parse_address(usdc).unwrap();
+        scanner.morpho_markets.insert(
+            mid,
+            MorphoMarketMeta {
+                params: DecodedMorphoMarketParams {
+                    loan_token: usdc_addr,
+                    collateral_token: cbbtc_addr,
+                    oracle: [0u8; 20],
+                    irm: [0u8; 20],
+                    lltv_raw: 860_000_000_000_000_000,
+                    lltv: 0.86,
+                },
+                loan_symbol: "USDC".into(),
+                loan_decimals: 6,
+                loan_is_stable: true,
+                coll_symbol: "cbBTC".into(),
+                coll_decimals: 8,
+                lltv: 0.86,
+            },
+        );
+        scanner.hot_morpho_targets.push(HotMorphoTarget {
+            proto_name: "MorphoBase".into(),
+            flashloan_fee_bps: 0.0,
+            morpho_addr: morpho,
+            market_id: mid,
+            borrower_addr: bor,
+            borrower_hex: "0x3333333333333333333333333333333333333333".into(),
+        });
+
+        // Noisy altcoin shocks with zero hot targets must be ignored!
+        assert!(!scanner.has_hot_target_for_assets(&["VVV".into(), "ZEC".into()]));
+        assert!(!scanner.has_hot_target_for_assets(&["ETH".into()]));
+        // BTC shock matches cbBTC/USDC hot market!
+        assert!(scanner.has_hot_target_for_assets(&["BTC".into()]));
+        assert!(scanner.has_hot_target_for_assets(&["VVV".into(), "BTC".into()]));
+
+        // With an Aave hot target, ETH/BTC trigger while VVV still does not
+        scanner.hot_aave_targets.push(HotAaveTarget {
+            proto_name: "AaveV3Base".into(),
+            flashloan_fee_bps: 5.0,
+            pool_addr: [0x44u8; 20],
+            borrower_addr: bor,
+            borrower_hex: "0x3333333333333333333333333333333333333333".into(),
+        });
+        assert!(scanner.has_hot_target_for_assets(&["ETH".into()]));
+        assert!(!scanner.has_hot_target_for_assets(&["VVV".into()]));
     }
 }

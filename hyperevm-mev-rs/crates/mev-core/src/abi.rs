@@ -14,9 +14,15 @@ pub const PRECOMPILE_BBO: [u8; 20] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x08, 0x0e,
 ];
 
+/// Arbitrum One ArbSys precompile (`0x0000000000000000000000000000000000000064`)
+pub const ARBSYS_PRECOMPILE: [u8; 20] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x64,
+];
+
 /// Standard Solidity 4-byte function selectors
 pub const SEL_AGGREGATE3: [u8; 4] = [0x82, 0xad, 0x56, 0xcb]; // aggregate3((address,bool,bytes)[])
 pub const SEL_GET_BLOCK_NUMBER: [u8; 4] = [0x42, 0xcb, 0xb1, 0x5c]; // getBlockNumber()
+pub const SEL_ARB_BLOCK_NUMBER: [u8; 4] = [0xa3, 0xb1, 0xb3, 0x1d]; // ArbSys.arbBlockNumber()
 pub const SEL_GET_BASEFEE: [u8; 4] = [0x3e, 0x64, 0xa6, 0x96]; // getBasefee()
 pub const SEL_SLOT0: [u8; 4] = [0x38, 0x50, 0xc7, 0xbd]; // slot0()
 pub const SEL_GLOBAL_STATE: [u8; 4] = [0xe7, 0x6c, 0x01, 0xe4]; // globalState()
@@ -33,6 +39,7 @@ pub const SEL_ERC20_DECIMALS: [u8; 4] = [0x31, 0x3c, 0xe5, 0x67]; // decimals()
 pub const SEL_ERC20_BALANCE_OF: [u8; 4] = [0x70, 0xa0, 0x82, 0x31]; // balanceOf(address)
 pub const SEL_AAVE_GET_RESERVES_LIST: [u8; 4] = [0xd1, 0x94, 0x6d, 0xbc]; // getReservesList()
 pub const SEL_AAVE_GET_RESERVE_DATA: [u8; 4] = [0x35, 0xea, 0x6a, 0x75]; // getReserveData(address)
+pub const SEL_AAVE_GET_USER_CONFIGURATION: [u8; 4] = [0x44, 0x17, 0xa5, 0x83]; // getUserConfiguration(address)
 pub const SEL_OWNER: [u8; 4] = [0x8d, 0xa5, 0xcb, 0x5b]; // owner()
 /// HyperLiquidator.liquidateMorpho((address,address,address,address,uint256),address,uint256,uint256,(address,address,bool)[],uint256)
 pub const SEL_LIQUIDATE_MORPHO: [u8; 4] = [0x92, 0xd7, 0x6b, 0x3a];
@@ -88,6 +95,25 @@ pub struct Call3 {
     pub target: [u8; 20],
     pub allow_failure: bool,
     pub call_data: Vec<u8>,
+}
+
+/// Returns a Multicall3 `Call3` reading the canonical L2 block number:
+/// on Arbitrum One (`chain_id == 42161`), `block.number` / `Multicall3.getBlockNumber()` returns
+/// the Ethereum L1 block number (~26M), so we call `ArbSys(0x64).arbBlockNumber()` instead.
+pub fn call_l2_block_number(chain_id: u64, mc3_addr: [u8; 20], allow_failure: bool) -> Call3 {
+    if chain_id == 42161 {
+        Call3 {
+            target: ARBSYS_PRECOMPILE,
+            allow_failure,
+            call_data: SEL_ARB_BLOCK_NUMBER.to_vec(),
+        }
+    } else {
+        Call3 {
+            target: mc3_addr,
+            allow_failure,
+            call_data: SEL_GET_BLOCK_NUMBER.to_vec(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -230,6 +256,29 @@ pub fn encode_get_user_account_data(user: &[u8; 20]) -> Vec<u8> {
     out.extend_from_slice(&SEL_GET_USER_ACCOUNT_DATA);
     out.extend_from_slice(&encode_address_word(user));
     out
+}
+
+pub fn encode_aave_get_user_configuration(user: &[u8; 20]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&SEL_AAVE_GET_USER_CONFIGURATION);
+    out.extend_from_slice(&encode_address_word(user));
+    out
+}
+
+/// Checks Aave V3 `UserConfigurationMap` bitmask: bit `reserve_id * 2 + 1` is set iff
+/// the user has enabled `reserve_id` as collateral.
+pub fn aave_user_using_as_collateral(config_word: &[u8], reserve_id: u16) -> bool {
+    if config_word.len() < 32 {
+        return true;
+    }
+    let bit_idx = (reserve_id as usize).saturating_mul(2).saturating_add(1);
+    if bit_idx >= 256 {
+        return false;
+    }
+    let byte_from_right = bit_idx / 8;
+    let bit_in_byte = bit_idx % 8;
+    let byte = config_word[31 - byte_from_right];
+    (byte & (1u8 << bit_in_byte)) != 0
 }
 
 pub fn encode_euler_account_liquidity(user: &[u8; 20], liquidation: bool) -> Vec<u8> {
@@ -603,6 +652,7 @@ pub fn decode_address_array(raw: &[u8]) -> Result<Vec<[u8; 20]>> {
 
 #[derive(Debug, Clone, Copy)]
 pub struct DecodedAaveReserveData {
+    pub reserve_id: u16,
     pub a_token: [u8; 20],
     pub variable_debt_token: [u8; 20],
     pub decimals: u8,
@@ -611,6 +661,7 @@ pub struct DecodedAaveReserveData {
 
 /// Decodes Aave V3 `Pool.getReserveData(address)` returning 15 static 32-byte words.
 /// - Word 0: `ReserveConfigurationMap` bitmask (`bits 32..47 = liquidationBonus`, `bits 48..55 = decimals`)
+/// - Word 7 (byte 224): `id` (`uint16` reserve index in `UserConfigurationMap`)
 /// - Word 8 (byte 256): `aTokenAddress`
 /// - Word 10 (byte 320): `variableDebtTokenAddress`
 pub fn decode_aave_reserve_data(raw: &[u8]) -> Result<DecodedAaveReserveData> {
@@ -624,9 +675,11 @@ pub fn decode_aave_reserve_data(raw: &[u8]) -> Result<DecodedAaveReserveData> {
     let liq_bonus_raw = (cfg_low >> 32) & 0xffff;
     let liq_bonus_bps = liq_bonus_raw.saturating_sub(10_000) as f64;
     let decimals = ((cfg_low >> 48) & 0xff) as u8;
+    let reserve_id = (read_u64_word(raw, 7 * 32)? & 0xffff) as u16;
     let a_token = read_address_word(raw, 8 * 32)?;
     let variable_debt_token = read_address_word(raw, 10 * 32)?;
     Ok(DecodedAaveReserveData {
+        reserve_id,
         a_token,
         variable_debt_token,
         decimals,
@@ -884,5 +937,34 @@ mod tests {
         assert_eq!(read_u64_word(&cd_a, 4 + 4 * 32).unwrap(), 1); // useMorphoFlashLoan=true
         assert_eq!(read_u64_word(&cd_a, 4 + 5 * 32).unwrap(), 224); // steps offset
         assert_eq!(read_u64_word(&cd_a, 4 + 7 * 32).unwrap(), 1); // steps.len()
+    }
+
+    #[test]
+    fn test_aave_user_configuration_collateral_bitmask() {
+        // Real Base Aave V3 userConfiguration words: WETH=id 0, USDC=id 4, cbBTC=id 6
+        let w_2100 = encode_u256_u64(0x2100);
+        assert!(!aave_user_using_as_collateral(&w_2100, 0)); // WETH not collateral
+        assert!(!aave_user_using_as_collateral(&w_2100, 4)); // USDC borrowing only (bit 8, not bit 9)
+        assert!(aave_user_using_as_collateral(&w_2100, 6));  // cbBTC collateral (bit 13)
+
+        let w_2102 = encode_u256_u64(0x2102);
+        assert!(aave_user_using_as_collateral(&w_2102, 0));  // WETH collateral (bit 1)
+        assert!(aave_user_using_as_collateral(&w_2102, 6));  // cbBTC collateral (bit 13)
+
+        let w_2302 = encode_u256_u64(0x2302);
+        assert!(aave_user_using_as_collateral(&w_2302, 4));  // USDC also collateral (bit 9)
+    }
+
+    #[test]
+    fn test_call_l2_block_number_uses_arbsys_on_arbitrum() {
+        let mc3 = [0xca; 20];
+        let arb = call_l2_block_number(42161, mc3, false);
+        assert_eq!(arb.target, ARBSYS_PRECOMPILE);
+        assert_eq!(arb.call_data, SEL_ARB_BLOCK_NUMBER.to_vec());
+
+        let base = call_l2_block_number(8453, mc3, true);
+        assert_eq!(base.target, mc3);
+        assert_eq!(base.call_data, SEL_GET_BLOCK_NUMBER.to_vec());
+        assert!(base.allow_failure);
     }
 }

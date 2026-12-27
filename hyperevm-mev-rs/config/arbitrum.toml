@@ -1,0 +1,592 @@
+# Arbitrum Mainnet (Chain ID 42161) Read-Only Shadow Liquidation Engine Configuration
+# Stage 0 Shadow Mode: $0 capital, no private key, no tx broadcast.
+# Tracks Aave V3 borrowers, runs real route planning & independent on-chain reconciliation,
+# and uses 100% free public RPCs by default (plug in ARB_RPC_URL when promoting to Live).
+
+[network]
+chain_id = 42161
+chain_name = "Arbitrum"
+native_token_symbol = "WETH"
+rpc_env_var = "ARB_RPC_URL"
+ws_env_var = "ARB_WS_URL"
+cold_rpc_url = "https://arb1.arbitrum.io/rpc"
+use_evm_ws = false
+pool_refresh_interval_secs = 300
+cold_chunk_delay_ms = 120
+hypercore_enabled = true
+default_rpc_url = "https://arbitrum-one-rpc.publicnode.com"
+hypercore_ws_url = "wss://api.hyperliquid.xyz/ws"
+multicall3_address = "0xcA11bde05977b3631167028862bE2a173976CA11"
+poll_interval_ms = 250
+rpc_timeout_ms = 10000
+
+[scanner]
+# Empty eval_sizes_usd disables Track A DEX arb scanning so 100% CPU/RPC focuses on Track B liquidations
+eval_sizes_usd = []
+max_notional_usd = 5000.0
+min_pool_virtual_liq_usd = 2500.0
+max_sim_price_impact_bps = 45.0
+min_atomic_net_bps = 3.0
+min_atomic_net_usd = 0.25
+hypercore_taker_fee_bps = 4.5
+min_cross_layer_net_bps = 8.0
+min_cross_layer_net_usd = 0.50
+gas_cost_2hop_usd = 0.05
+gas_cost_3hop_usd = 0.08
+gas_cost_cross_layer_usd = 0.05
+summary_interval_secs = 60
+shadow_log_path = "logs/arbitrum_opportunities.jsonl"
+borrowers_store_path = "data/borrowers_arbitrum.json"
+
+[lending]
+enabled = true
+logs_safe_head_lag = 32
+prune_zero_debt = true
+logs_block_span = 20000
+logs_poll_interval_secs = 60
+max_backfill_blocks = 1500000
+hf_poll_interval_secs = 600
+morpho_gql_interval_secs = 0
+oracle_shock_trigger_pct = 0.25
+min_debt_usd = 200.0
+hf_watch_threshold = 1.15
+hf_liq_threshold = 1.00
+default_liq_bonus_bps = 500.0
+liq_swap_slippage_bps = 30.0
+liq_gas_usd = 1.5
+
+[[lending.protocols]]
+name = "Arb-AaveV3"
+kind = "aave_v3"
+pool_address = "0x794a61358D6845594F94dc1DB02A252b5b4814aD"
+flashloan_fee_bps = 0.0
+logs_block_span = 20000
+max_backfill_blocks = 1500000
+
+# ---------------------------------------------------------------------------
+# Stage 0 Shadow Execution Config (strictly read-only: enabled=false, dry_run=true)
+# Calibrated from 200-sample historical contract replay (2026-12-26-arb-poly-replay).
+# ---------------------------------------------------------------------------
+[execution]
+enabled = false
+dry_run = true
+liquidator_contract = ""
+morpho_flashloan_address = "0x6c247b1F6182318877311737BaC0844bAa518F5e"
+owner_address = "0x5ba92fbcF76cD31B0eC03490dBc497b0A881186d"
+min_net_profit_usd = 2.0
+max_gas_cost_share_pct = 35.0
+max_priority_fee_gwei = 2.0
+min_priority_fee_gwei = 0.01
+gas_limit_morpho = 900000
+gas_limit_aave = 2200000
+max_tx_per_minute = 5
+borrower_cooldown_secs = 15
+trigger_hf_threshold = 1.0005
+hot_watch_hf_threshold = 1.06
+hot_poll_interval_secs = 10
+min_wallet_gas_warn = 0.005
+telegram_notify_script = ""
+
+# Live HyperCore L1 WS Price Feeds for Sub-100ms Price-Shock Triggers
+[[precompiles]]
+symbol = "BTC"
+quote = "USDC"
+kind = "perp"
+ws_coin = "BTC"
+
+[[precompiles]]
+symbol = "ETH"
+quote = "USDC"
+kind = "perp"
+ws_coin = "ETH"
+
+[[precompiles]]
+symbol = "ARB"
+quote = "USDC"
+kind = "perp"
+ws_coin = "ARB"
+
+[[precompiles]]
+symbol = "LINK"
+quote = "USDC"
+kind = "perp"
+ws_coin = "LINK"
+
+[[precompiles]]
+symbol = "AAVE"
+quote = "USDC"
+kind = "perp"
+ws_coin = "AAVE"
+
+# Verified Arbitrum Tokens
+[[tokens]]
+symbol = "DAI"
+address = "0xda10009cbd5d07dd0cecc66161fc93d7c9000da1"
+decimals = 18
+is_stable = true
+
+[[tokens]]
+symbol = "LINK"
+address = "0xf97f4df75117a78c1a5a0dbb814af92458539fb4"
+decimals = 18
+is_stable = false
+hc_symbol = "LINK"
+
+[[tokens]]
+symbol = "USDC.e"
+address = "0xff970a61a04b1ca14834a43f5de4533ebddb5cc8"
+decimals = 6
+is_stable = true
+
+[[tokens]]
+symbol = "WBTC"
+address = "0x2f2a2543b76a4166549f7aab2e75bef0aefc5b0f"
+decimals = 8
+is_stable = false
+hc_symbol = "BTC"
+
+[[tokens]]
+symbol = "WETH"
+address = "0x82af49447d8a07e3bd95bd0d56f35241523fbab1"
+decimals = 18
+is_stable = false
+hc_symbol = "ETH"
+
+[[tokens]]
+symbol = "USDT"
+address = "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9"
+decimals = 6
+is_stable = true
+
+[[tokens]]
+symbol = "AAVE"
+address = "0xba5ddd1f9d7f570dc94a51479a000e3bce967196"
+decimals = 18
+is_stable = false
+hc_symbol = "AAVE"
+
+[[tokens]]
+symbol = "wstETH"
+address = "0x5979d7b546e38e414f7e9822514be443a4800529"
+decimals = 18
+is_stable = false
+hc_symbol = "ETH"
+
+[[tokens]]
+symbol = "USDC"
+address = "0xaf88d065e77c8cc2239327c5edb3a432268e5831"
+decimals = 6
+is_stable = true
+
+[[tokens]]
+symbol = "ARB"
+address = "0x912ce59144191c1204e64559fe8253a0e49e6548"
+decimals = 18
+is_stable = false
+hc_symbol = "ARB"
+
+# Verified Top 45 Deep Arbitrum DEX Pools (UniV3 / PancakeV3 / Sushi3 / Algebra)
+[[pools]]
+name = "UNIV3-WETH-USDC-5bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0xc6962004f452be9203591991d15f6b388e09e8d0"
+token_a = "WETH"
+token_b = "USDC"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-WBTC-WETH-5bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x2f5e87c9312fa29aed5c179e456625d79015299c"
+token_a = "WBTC"
+token_b = "WETH"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-WETH-ARB-5bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0xc6f780497a95e246eb9449f5e4770916dcd6396a"
+token_a = "WETH"
+token_b = "ARB"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-WETH-USDT-5bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x641c00a822e8b671738d32a431a4fb6074e5c79d"
+token_a = "WETH"
+token_b = "USDT"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-WBTC-USDC-5bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x0e4831319a50228b9e450861297ab92dee15b44f"
+token_a = "WBTC"
+token_b = "USDC"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-WETH-USDC-30bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0xc473e2aee3441bf9240be85eb122abb059a3b57c"
+token_a = "WETH"
+token_b = "USDC"
+fee_bps = 30.0
+
+[[pools]]
+name = "UNIV3-WBTC-USDT-5bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x5969efdde3cf5c0d9a88ae51e47d721096a97203"
+token_a = "WBTC"
+token_b = "USDT"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-LINK-WETH-30bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x468b88941e7cc0b88c1869d68ab6b570bcef62ff"
+token_a = "LINK"
+token_b = "WETH"
+fee_bps = 30.0
+
+[[pools]]
+name = "UNIV3-WETH-wstETH-1bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x35218a1cbac5bbc3e57fd9bd38219d37571b3537"
+token_a = "WETH"
+token_b = "wstETH"
+fee_bps = 1.0
+
+[[pools]]
+name = "PCS3-WBTC-WETH-1bp"
+dex = "PCS3"
+kind = "v3"
+address = "0x4bfc22a4da7f31f8a912a79a7e44a822398b4390"
+token_a = "WBTC"
+token_b = "WETH"
+fee_bps = 1.0
+
+[[pools]]
+name = "UNIV3-WBTC-WETH-30bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x149e36e72726e0bcea5c59d40df2c43f60f5a22d"
+token_a = "WBTC"
+token_b = "WETH"
+fee_bps = 30.0
+
+[[pools]]
+name = "UNIV3-USDC-ARB-30bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0xaebdca1bc8d89177ebe2308d62af5e74885dccc3"
+token_a = "USDC"
+token_b = "ARB"
+fee_bps = 30.0
+
+[[pools]]
+name = "UNIV3-USDC.e-ARB-5bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0xcda53b1f66614552f834ceef361a8d12a0b8dad8"
+token_a = "USDC.e"
+token_b = "ARB"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-USDC.e-WETH-5bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0xc31e54c7a869b9fcbecc14363cf510d1c41fa443"
+token_a = "USDC.e"
+token_b = "WETH"
+fee_bps = 5.0
+
+[[pools]]
+name = "PCS3-WETH-USDC-5bp"
+dex = "PCS3"
+kind = "v3"
+address = "0xd9e2a1a61b6e61b275cec326465d417e52c1b95c"
+token_a = "WETH"
+token_b = "USDC"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-WETH-ARB-30bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x92c63d0e701caae670c9415d91c474f686298f00"
+token_a = "WETH"
+token_b = "ARB"
+fee_bps = 30.0
+
+[[pools]]
+name = "UNIV3-USDT-USDC-1bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0xbe3ad6a5669dc0b8b12febc03608860c31e2eef6"
+token_a = "USDT"
+token_b = "USDC"
+fee_bps = 1.0
+
+[[pools]]
+name = "UNIV3-WETH-AAVE-30bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0xdd672b3b768a16b9bcb4ee1060d3e8221435beaa"
+token_a = "WETH"
+token_b = "AAVE"
+fee_bps = 30.0
+
+[[pools]]
+name = "UNIV3-WBTC-ARB-30bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x689c96ceab93f5e131631d225d75dea3fd37747e"
+token_a = "WBTC"
+token_b = "ARB"
+fee_bps = 30.0
+
+[[pools]]
+name = "UNIV3-WBTC-USDC-30bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x6985cb98ce393fce8d6272127f39013f61e36166"
+token_a = "WBTC"
+token_b = "USDC"
+fee_bps = 30.0
+
+[[pools]]
+name = "UNIV3-LINK-WETH-5bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x91308bc9ce8ca2db82aa30c65619856cc939d907"
+token_a = "LINK"
+token_b = "WETH"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-USDT-ARB-30bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x97bca422ec0ee4851f2110ea743c1cd0a14835a1"
+token_a = "USDT"
+token_b = "ARB"
+fee_bps = 30.0
+
+[[pools]]
+name = "UNIV3-USDC-ARB-5bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0xb0f6ca40411360c03d41c5ffc5f179b8403cdcf8"
+token_a = "USDC"
+token_b = "ARB"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-USDC.e-WETH-30bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x17c14d2c404d167802b16c450d3c99f88f2c4f4d"
+token_a = "USDC.e"
+token_b = "WETH"
+fee_bps = 30.0
+
+[[pools]]
+name = "PCS3-USDC-ARB-5bp"
+dex = "PCS3"
+kind = "v3"
+address = "0x9ffca51d23ac7f7df82da414865ef1055e5afcc3"
+token_a = "USDC"
+token_b = "ARB"
+fee_bps = 5.0
+
+[[pools]]
+name = "PCS3-WETH-USDC-1bp"
+dex = "PCS3"
+kind = "v3"
+address = "0x7fcdc35463e3770c2fb992716cd070b63540b947"
+token_a = "WETH"
+token_b = "USDC"
+fee_bps = 1.0
+
+[[pools]]
+name = "UNIV3-WETH-USDT-30bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0xc82819f72a9e77e2c0c3a69b3196478f44303cf4"
+token_a = "WETH"
+token_b = "USDT"
+fee_bps = 30.0
+
+[[pools]]
+name = "UNIV3-WETH-ARB-100bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x92fd143a8fa0c84e016c2765648b9733b0aa519e"
+token_a = "WETH"
+token_b = "ARB"
+fee_bps = 100.0
+
+[[pools]]
+name = "PCS3-WETH-USDT-5bp"
+dex = "PCS3"
+kind = "v3"
+address = "0x0bacc7a9717e70ea0da5ac075889bd87d4c81197"
+token_a = "WETH"
+token_b = "USDT"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-LINK-WBTC-30bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0xa79fd76ca2b24631ec3151f10c0660a30bc946e7"
+token_a = "LINK"
+token_b = "WBTC"
+fee_bps = 30.0
+
+[[pools]]
+name = "UNIV3-LINK-USDT-30bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x32a5746ba6826828716cc1a394bc33301ebc7656"
+token_a = "LINK"
+token_b = "USDT"
+fee_bps = 30.0
+
+[[pools]]
+name = "CAMELOT-WETH-ARB-alg"
+dex = "CAMELOT"
+kind = "algebra"
+address = "0xe51635ae8136abac44906a8f230c2d235e9c195f"
+token_a = "WETH"
+token_b = "ARB"
+fee_bps = 1.85
+
+[[pools]]
+name = "UNIV3-AAVE-USDC-30bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x3db70832f48f8c01ee041671f7bb1cfaa2677584"
+token_a = "AAVE"
+token_b = "USDC"
+fee_bps = 30.0
+
+[[pools]]
+name = "CAMELOT-WETH-USDC-alg"
+dex = "CAMELOT"
+kind = "algebra"
+address = "0xb1026b8e7276e7ac75410f1fcbbe21796e8f7526"
+token_a = "WETH"
+token_b = "USDC"
+fee_bps = 1.0
+
+[[pools]]
+name = "PCS3-WBTC-USDC-5bp"
+dex = "PCS3"
+kind = "v3"
+address = "0x843ac8dc6d34aeb07a56812b8b36429ee46bdd07"
+token_a = "WBTC"
+token_b = "USDC"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-WETH-USDC-1bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x6f38e884725a116c9c7fbf208e79fe8828a2595f"
+token_a = "WETH"
+token_b = "USDC"
+fee_bps = 1.0
+
+[[pools]]
+name = "PCS3-WETH-AAVE-5bp"
+dex = "PCS3"
+kind = "v3"
+address = "0x80ceb98632409080924dce50c26acc25458dde17"
+token_a = "WETH"
+token_b = "AAVE"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-WETH-USDC-100bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x42fc852a750ba93d5bf772ecdc857e87a86403a9"
+token_a = "WETH"
+token_b = "USDC"
+fee_bps = 100.0
+
+[[pools]]
+name = "UNIV3-USDC.e-ARB-100bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0xa8328bf492ba1b77ad6381b3f7567d942b000baf"
+token_a = "USDC.e"
+token_b = "ARB"
+fee_bps = 100.0
+
+[[pools]]
+name = "CAMELOT-LINK-WETH-alg"
+dex = "CAMELOT"
+kind = "algebra"
+address = "0xe8795cf9c2309ecfe05df028eb0f21d5d6e3a951"
+token_a = "LINK"
+token_b = "WETH"
+fee_bps = 10.0
+
+[[pools]]
+name = "CAMELOT-USDC-ARB-alg"
+dex = "CAMELOT"
+kind = "algebra"
+address = "0xfae2ae0a9f87fd35b5b0e24b47bac796a7eefea1"
+token_a = "USDC"
+token_b = "ARB"
+fee_bps = 2.45
+
+[[pools]]
+name = "CAMELOT-DAI-USDC-alg"
+dex = "CAMELOT"
+kind = "algebra"
+address = "0x45fae8d0d2ace73544baab452f9020925afccc75"
+token_a = "DAI"
+token_b = "USDC"
+fee_bps = 0.5
+
+[[pools]]
+name = "PCS3-WETH-USDT-1bp"
+dex = "PCS3"
+kind = "v3"
+address = "0x389938cf14be379217570d8e4619e51fbdafaa21"
+token_a = "WETH"
+token_b = "USDT"
+fee_bps = 1.0
+
+[[pools]]
+name = "PCS3-WBTC-WETH-5bp"
+dex = "PCS3"
+kind = "v3"
+address = "0x54076c901d4fdf76c1fa1f77fafc3fc1022adbe5"
+token_a = "WBTC"
+token_b = "WETH"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-DAI-USDT-1bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x7f580f8a02b759c350e6b8340e7c2d4b8162b6a9"
+token_a = "DAI"
+token_b = "USDT"
+fee_bps = 1.0

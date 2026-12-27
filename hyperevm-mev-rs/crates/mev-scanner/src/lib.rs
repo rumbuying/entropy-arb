@@ -303,32 +303,34 @@ pub async fn run_shadow_scanner(
             telemetry.record_block(snap.block_number, snap.rpc_ms, &all_opps, &near_miss);
         }
 
-        // Track B: Lending borrower discovery + HF monitoring (with HyperCore shock trigger)
+        // Track B: Lending borrower discovery + HF monitoring (per-asset HyperCore shock trigger)
         if let Some(lender) = lending.as_mut() {
-            let mut shock_triggered = false;
+            let mut shocked_assets: Vec<String> = Vec::new();
             for key in &shock_watch_assets {
                 if let Some(&cur) = ref_oracles.get(key.as_str()) {
-                    if let Some(&prev) = last_oracle_snapshot.get(key.as_str()) {
-                        if prev > 0.0 {
+                    if cur <= 0.0 || !cur.is_finite() {
+                        continue;
+                    }
+                    match last_oracle_snapshot.get(key.as_str()).copied() {
+                        Some(prev) if prev > 0.0 => {
                             let pct = ((cur - prev).abs() / prev) * 100.0;
                             if pct >= cfg.lending.oracle_shock_trigger_pct {
-                                shock_triggered = true;
+                                // Only update the shocked asset's baseline so noisy altcoins (VVV/ZEC)
+                                // never reset BTC/ETH drift tracking!
+                                last_oracle_snapshot.insert(key.clone(), cur);
+                                shocked_assets.push(key.clone());
                                 info!(
                                     asset = %key,
                                     prev = prev,
                                     cur = cur,
                                     pct = format!("{:.2}%", pct),
-                                    "HyperCore price shock detected -> immediate Track B hot scan"
+                                    "HyperCore price shock detected -> checking relevant Track B hot targets"
                                 );
                             }
                         }
-                    }
-                }
-            }
-            if shock_triggered || last_oracle_snapshot.is_empty() {
-                for key in &shock_watch_assets {
-                    if let Some(&cur) = ref_oracles.get(key.as_str()) {
-                        last_oracle_snapshot.insert(key.clone(), cur);
+                        _ => {
+                            last_oracle_snapshot.insert(key.clone(), cur);
+                        }
                     }
                 }
             }
@@ -339,7 +341,7 @@ pub async fn run_shadow_scanner(
                     &rpc,
                     &cold_rpc,
                     last_synced_block,
-                    shock_triggered,
+                    &shocked_assets,
                     &usd_prices,
                     cfg.execution.trigger_hf_threshold,
                     cfg.execution.hot_watch_hf_threshold,
@@ -361,10 +363,17 @@ pub async fn run_shadow_scanner(
                             telemetry.record_block(last_synced_block, ms, &[], &near_miss);
                         }
                     }
-                    if !outcome.actionable.is_empty() {
-                        // On-demand fresh pool snapshot on fast Alchemy right before execution!
+                    if !outcome.actionable.is_empty()
+                        && executor.has_eligible_actionable(&outcome.actionable)
+                    {
+                        // On-demand fresh pool snapshot on fast Alchemy right before execution
+                        // (skip if already refreshed within 800ms during an active shock burst!).
+                        let need_fresh_pools = lean_liq_only
+                            && last_pool_refresh
+                                .map(|t| t.elapsed() >= Duration::from_millis(800))
+                                .unwrap_or(true);
                         let ps_t0 = Instant::now();
-                        let (exec_blk, exec_bf, exec_pools, exec_usd) = if lean_liq_only {
+                        let (exec_blk, exec_bf, exec_pools, exec_usd) = if need_fresh_pools {
                             match sync_block_snapshot(&rpc, &cfg, &pools).await {
                                 Ok(fresh) => {
                                     last_synced_block = last_synced_block.max(fresh.block_number);
@@ -394,13 +403,13 @@ pub async fn run_shadow_scanner(
                             }
                         } else {
                             (
-                                snap.block_number,
-                                snap.basefee_wei,
+                                last_synced_block.max(snap.block_number),
+                                if last_basefee_wei > 0 { last_basefee_wei } else { snap.basefee_wei },
                                 snap.pool_states.clone(),
                                 usd_prices.clone(),
                             )
                         };
-                        let pool_sync_ms = if lean_liq_only {
+                        let pool_sync_ms = if need_fresh_pools {
                             ps_t0.elapsed().as_secs_f64() * 1000.0
                         } else {
                             0.0
@@ -416,6 +425,7 @@ pub async fn run_shadow_scanner(
                                 &outcome.actionable,
                                 detect_t0,
                                 pool_sync_ms,
+                                &outcome.trigger_source,
                             )
                             .await;
                     }

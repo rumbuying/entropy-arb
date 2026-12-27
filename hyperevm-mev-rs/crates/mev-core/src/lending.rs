@@ -49,8 +49,11 @@ pub fn evaluate_aave_borrower(
         LiquidationStatus::Watch
     };
 
-    // Aave V3 close factor rule: 100% if HF < 0.95 or small debt (< $2,000), otherwise 50%
-    let close_factor = if acct.health_factor < 0.95 || acct.total_debt_usd < 2000.0 {
+    // Aave V3.3 close factor rule: 100% if HF < 0.95, or total debt < $2,000, or total collateral < $2,000
+    let close_factor = if acct.health_factor < 0.95
+        || acct.total_debt_usd < 2000.0
+        || acct.total_collateral_usd < 2000.0
+    {
         1.0
     } else {
         0.5

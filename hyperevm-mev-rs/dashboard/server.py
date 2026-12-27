@@ -44,6 +44,7 @@ CHAINS = {
         "borrowers_path": ROOT / "data" / "borrowers.json",
         "log_path": ROOT / "logs" / "shadow_opportunities.jsonl",
         "reconcile_path": ROOT / "logs" / "reconcile_999.jsonl",
+        "executions_path": ROOT / "logs" / "executions_999.jsonl",
         "service": "hyperevm-mev-shadow.service",
         "rpc_env": "HYPEREVM_RPC_URL",
         "deploy_block": 54817483,
@@ -60,11 +61,46 @@ CHAINS = {
         "borrowers_path": ROOT / "data" / "borrowers_base.json",
         "log_path": ROOT / "logs" / "base_opportunities.jsonl",
         "reconcile_path": ROOT / "logs" / "reconcile_8453.jsonl",
+        "executions_path": ROOT / "logs" / "executions_8453.jsonl",
         "service": "base-mev-liquidator.service",
         "rpc_env": "BASE_RPC_URL",
         "deploy_block": 74963099,
         "native_fallback_px": 1600.0,
         "log_chunk_span": 19_000,
+    },
+    "arbitrum": {
+        "key": "arbitrum",
+        "label": "Arbitrum",
+        "chain_id": 42161,
+        "native_symbol": "ETH",
+        "explorer": "https://arbiscan.io",
+        "config_path": ROOT / "config" / "arbitrum.toml",
+        "borrowers_path": ROOT / "data" / "borrowers_arbitrum.json",
+        "log_path": ROOT / "logs" / "arbitrum_opportunities.jsonl",
+        "reconcile_path": ROOT / "logs" / "reconcile_42161.jsonl",
+        "executions_path": ROOT / "logs" / "executions_42161.jsonl",
+        "service": "arbitrum-mev-shadow.service",
+        "rpc_env": "ARB_RPC_URL",
+        "deploy_block": 0,
+        "native_fallback_px": 1600.0,
+        "log_chunk_span": 20_000,
+    },
+    "polygon": {
+        "key": "polygon",
+        "label": "Polygon",
+        "chain_id": 137,
+        "native_symbol": "POL",
+        "explorer": "https://polygonscan.com",
+        "config_path": ROOT / "config" / "polygon.toml",
+        "borrowers_path": ROOT / "data" / "borrowers_polygon.json",
+        "log_path": ROOT / "logs" / "polygon_opportunities.jsonl",
+        "reconcile_path": ROOT / "logs" / "reconcile_137.jsonl",
+        "executions_path": ROOT / "logs" / "executions_137.jsonl",
+        "service": "polygon-mev-shadow.service",
+        "rpc_env": "POLYGON_RPC_URL",
+        "deploy_block": 0,
+        "native_fallback_px": 0.08,
+        "log_chunk_span": 10_000,
     },
 }
 
@@ -380,10 +416,8 @@ def _audit_coverage(path: Path, cfg: dict) -> list[dict]:
     return coverage
 
 
-def _read_reconcile_summary(path: Path, cfg: dict) -> dict:
-    coverage = _audit_coverage(path, cfg)
-    complete = bool(coverage) and all(c["state"] == "ok" for c in coverage)
-    rows = _tail_jsonl(path, max_bytes=600_000)
+def _load_dedup_reconcile_items(path: Path) -> list[dict]:
+    rows = _tail_jsonl(path, max_bytes=1_600_000)
     # After a crash a page can be replayed. Keep distinct events from the
     # same transaction, and replace legacy records when indexed events exist.
     dedup = {}
@@ -402,7 +436,13 @@ def _read_reconcile_summary(path: Path, cfg: dict) -> dict:
             dedup[(tx, r["log_index"])] = r
         elif legacy not in indexed:
             dedup[legacy] = r
-    items = sorted(dedup.values(), key=lambda x: (-int(x.get("block", 0) or 0), -int(x.get("ts_ms", 0) or 0)))
+    return sorted(dedup.values(), key=lambda x: (-int(x.get("block", 0) or 0), -int(x.get("ts_ms", 0) or 0)))
+
+
+def _read_reconcile_summary(path: Path, cfg: dict) -> dict:
+    coverage = _audit_coverage(path, cfg)
+    complete = bool(coverage) and all(c["state"] == "ok" for c in coverage)
+    items = _load_dedup_reconcile_items(path)
     counts = {
         "ours_executed": 0,
         "missed_in_scope": 0,
@@ -434,6 +474,309 @@ def _read_reconcile_summary(path: Path, cfg: dict) -> dict:
         "capture_rate_pct": round(counts["ours_executed"] / denom * 100.0, 1) if complete and denom > 0 and not counts["needs_review"] else None,
         **counts,
         "recent": items[:30],
+    }
+
+
+def _percentile(vals: list[float], q: float) -> float | None:
+    if not vals:
+        return None
+    s = sorted(vals)
+    pos = (len(s) - 1) * q
+    lo = int(pos)
+    hi = min(len(s) - 1, lo + 1)
+    v = s[lo] + (s[hi] - s[lo]) * (pos - lo)
+    return round(v, 1)
+
+
+def _read_validation_scorecard(
+    exec_path: Path,
+    reconcile_path: Path,
+    cfg: dict,
+    reconcile_summary: dict | None = None,
+) -> dict:
+    """Compute Phase-1 observation scorecard strictly following plan.md acceptance metrics."""
+    rec = reconcile_summary if reconcile_summary is not None else _read_reconcile_summary(reconcile_path, cfg)
+    rec_items = _load_dedup_reconcile_items(reconcile_path)
+    exec_rows = _tail_jsonl(exec_path, max_bytes=2_000_000)
+
+    chain_id = int(cfg.get("network", {}).get("chain_id", 8453) or 8453)
+    # Consecutive-block merge window (~60s: 300 blocks on Base 200ms, 60 blocks on HyperEVM 1s)
+    merge_block_span = 300 if chain_id == 8453 else 60
+
+    sim_attempts: list[dict] = []
+    receipts_by_tx: dict[str, dict] = {}
+    for r in exec_rows:
+        kind = r.get("kind")
+        if kind == "sim_attempt":
+            sim_attempts.append(r)
+        elif kind == "tx_receipt":
+            txh = str(r.get("tx_hash", "")).lower()
+            if not txh:
+                continue
+            prev = receipts_by_tx.get(txh)
+            # Prefer terminal success/reverted over timeout
+            if prev is None or (prev.get("status") == "timeout" and r.get("status") != "timeout"):
+                receipts_by_tx[txh] = r
+
+    # Track earliest sim_attempt block per (borrower, market_id_or_empty) for pre-opponent recognition check
+    sim_blocks_by_key: dict[tuple[str, str], list[int]] = {}
+    shock_hours: set[int] = set()
+    trigger_stats: dict[str, dict] = {}
+
+    # Deduplicate broadcast intents (retries/replacements share intent_key)
+    intents: dict[str, dict] = {}
+    for a in sim_attempts:
+        ts_ms = int(a.get("ts_ms", 0) or 0)
+        hr_bucket = ts_ms // 3_600_000 if ts_ms > 0 else 0
+        trig = str(a.get("trigger_source") or "unknown")
+        if trig in ("shock_immediate", "shock_burst") and hr_bucket > 0:
+            shock_hours.add(hr_bucket)
+
+        bor = str(a.get("borrower", "")).lower()
+        mid = str(a.get("market_id") or "").lower()
+        blk = int(a.get("block", 0) or 0)
+        if bor and blk > 0:
+            sim_blocks_by_key.setdefault((bor, mid), []).append(blk)
+            if mid:
+                sim_blocks_by_key.setdefault((bor, ""), []).append(blk)
+
+        t_slot = trigger_stats.setdefault(
+            trig,
+            {
+                "trigger_source": trig,
+                "attempts": 0,
+                "tx_sent": 0,
+                "sim_ok_dry": 0,
+                "sim_revert": 0,
+                "sim_skip_gas": 0,
+                "no_route": 0,
+                "rate_limited": 0,
+                "detect_to_sim_ms_vals": [],
+                "total_to_send_ms_vals": [],
+            },
+        )
+        t_slot["attempts"] += 1
+        out = str(a.get("outcome") or "")
+        if out == "route_ready_shadow":
+            t_slot["sim_ok_dry"] += 1
+        elif out in ("tx_sent", "sim_ok_dry", "sim_revert", "sim_skip_gas", "no_route", "rate_limited"):
+            t_slot[out] += 1
+        d_ms = a.get("detect_to_sim_ms")
+        if isinstance(d_ms, (int, float)) and d_ms >= 0:
+            t_slot["detect_to_sim_ms_vals"].append(float(d_ms))
+        s_ms = a.get("total_to_send_ms")
+        if isinstance(s_ms, (int, float)) and s_ms >= 0:
+            t_slot["total_to_send_ms_vals"].append(float(s_ms))
+
+        if out == "tx_sent":
+            txh = str(a.get("tx_hash", "")).lower()
+            ikey = str(a.get("intent_key") or txh)
+            ent = intents.setdefault(
+                ikey,
+                {"intent_key": ikey, "tx_hashes": [], "ts_ms": ts_ms, "hr_bucket": hr_bucket, "trigger_source": trig},
+            )
+            if txh and txh not in ent["tx_hashes"]:
+                ent["tx_hashes"].append(txh)
+
+    # Also capture any receipt whose sim_attempt aged out of tail
+    for txh, rc in receipts_by_tx.items():
+        ikey = str(rc.get("intent_key") or txh)
+        if ikey not in intents:
+            ts_ms = int(rc.get("ts_ms", 0) or 0)
+            intents[ikey] = {
+                "intent_key": ikey,
+                "tx_hashes": [txh],
+                "ts_ms": ts_ms,
+                "hr_bucket": ts_ms // 3_600_000 if ts_ms > 0 else 0,
+                "trigger_source": str(rc.get("trigger_source") or "unknown"),
+            }
+
+    # Deduplicate consecutive-block in-scope pre-indexed reconciliation events (ours_executed + missed_in_scope)
+    # Sort ascending by block to merge consecutive opportunities for same (protocol, market_id/pair, borrower)
+    rec_asc = sorted(rec_items, key=lambda x: (int(x.get("block", 0) or 0), int(x.get("log_index", 0) or 0)))
+    hour_event_counts: dict[int, int] = {}
+    for x in rec_asc:
+        if x.get("classification") in ("ours_executed", "missed_in_scope", "not_indexed_borrower"):
+            ts_ms = int(x.get("ts_ms", 0) or 0)
+            if ts_ms > 0:
+                hb = ts_ms // 3_600_000
+                hour_event_counts[hb] = hour_event_counts.get(hb, 0) + 1
+    peak_hours = shock_hours | {hb for hb, cnt in hour_event_counts.items() if cnt >= 2}
+
+    dedup_in_scope: list[dict] = []
+    last_opp_blk: dict[tuple[str, str, str], int] = {}
+    not_indexed_dedup = 0
+    last_unidx_blk: dict[tuple[str, str, str], int] = {}
+
+    for x in rec_asc:
+        cls = str(x.get("classification", ""))
+        blk = int(x.get("block", 0) or 0)
+        bor = str(x.get("borrower", "")).lower()
+        mid = str(x.get("market_id") or "").lower()
+        pkey = (str(x.get("protocol", "")), mid or str(x.get("pair", "")), bor)
+
+        if cls == "not_indexed_borrower":
+            prev_b = last_unidx_blk.get(pkey)
+            if prev_b is None or blk - prev_b > merge_block_span:
+                not_indexed_dedup += 1
+                last_unidx_blk[pkey] = blk
+            continue
+
+        if cls not in ("ours_executed", "missed_in_scope"):
+            continue
+
+        # Check pre-opponent recognition from reconcile record OR execution sim_attempt log
+        recog = cls == "ours_executed" or bool(x.get("recognized_before_opponent", False))
+        if not recog and bor and blk > 0:
+            cand_blks = sim_blocks_by_key.get((bor, mid), []) or sim_blocks_by_key.get((bor, ""), [])
+            if any(blk - 3600 <= sb < blk for sb in cand_blks):
+                recog = True
+
+        prev_b = last_opp_blk.get(pkey)
+        if prev_b is not None and blk - prev_b <= merge_block_span:
+            # Merge into previous opportunity: upgrade status if we executed or recognized
+            if dedup_in_scope:
+                for prev in reversed(dedup_in_scope):
+                    if prev["_pkey"] == pkey:
+                        if cls == "ours_executed":
+                            prev["ours_executed"] = True
+                        if recog:
+                            prev["recognized"] = True
+                        break
+            last_opp_blk[pkey] = blk
+            continue
+
+        ts_ms = int(x.get("ts_ms", 0) or 0)
+        hb = ts_ms // 3_600_000 if ts_ms > 0 else 0
+        dedup_in_scope.append(
+            {
+                "_pkey": pkey,
+                "block": blk,
+                "ts_ms": ts_ms,
+                "period": "peak" if hb in peak_hours else "quiet",
+                "ours_executed": cls == "ours_executed",
+                "recognized": recog,
+            }
+        )
+        last_opp_blk[pkey] = blk
+
+    # Aggregate intents & realized net PnL (strictly deducting success gas + revert gas + L1 fee)
+    def _summarize_period(period_filter: str | None) -> dict:
+        opps = [o for o in dedup_in_scope if period_filter is None or o["period"] == period_filter]
+        in_scope_cnt = len(opps)
+        recog_cnt = sum(1 for o in opps if o["recognized"])
+        ours_reconciled_cnt = sum(1 for o in opps if o["ours_executed"])
+
+        p_intents = [
+            it for it in intents.values()
+            if period_filter is None or (("peak" if it["hr_bucket"] in peak_hours else "quiet") == period_filter)
+        ]
+        broadcast_cnt = len(p_intents)
+        success_intents = 0
+        reverted_intents = 0
+        timeout_intents = 0
+        pending_intents = 0
+
+        realized_profit = 0.0
+        success_exec_fee = 0.0
+        revert_exec_fee = 0.0
+        l1_fee = 0.0
+        counted_txs: set[str] = set()
+
+        for it in p_intents:
+            statuses = []
+            for txh in it["tx_hashes"]:
+                rc = receipts_by_tx.get(txh)
+                if rc:
+                    st = str(rc.get("status", ""))
+                    statuses.append(st)
+                    if txh not in counted_txs and st in ("success", "reverted"):
+                        counted_txs.add(txh)
+                        ex_usd = float(rc.get("exec_fee_usd", 0.0) or 0.0)
+                        l1_usd = float(rc.get("l1_fee_usd", 0.0) or 0.0)
+                        l1_fee += l1_usd
+                        if st == "success":
+                            realized_profit += float(rc.get("realized_profit_usd", 0.0) or 0.0)
+                            success_exec_fee += ex_usd
+                        else:
+                            revert_exec_fee += ex_usd
+            if "success" in statuses:
+                success_intents += 1
+            elif "reverted" in statuses:
+                reverted_intents += 1
+            elif "timeout" in statuses:
+                timeout_intents += 1
+            else:
+                pending_intents += 1
+
+        can_report_recog = (
+            bool(rec.get("coverage_complete"))
+            and int(rec.get("needs_review", 0) or 0) == 0
+            and in_scope_cnt > 0
+        )
+        recog_rate = round(recog_cnt / in_scope_cnt * 100.0, 1) if can_report_recog else None
+        fill_rate = round(success_intents / broadcast_cnt * 100.0, 1) if broadcast_cnt > 0 else None
+        net_pnl = realized_profit - success_exec_fee - revert_exec_fee - l1_fee
+
+        return {
+            "in_scope_opportunities": in_scope_cnt,
+            "recognized_before_opponent": recog_cnt,
+            "ours_reconciled": ours_reconciled_cnt,
+            "recognition_rate_pct": recog_rate,
+            "broadcast_intents": broadcast_cnt,
+            "confirmed_success_intents": success_intents,
+            "reverted_intents": reverted_intents,
+            "timeout_intents": timeout_intents,
+            "pending_intents": pending_intents,
+            "fill_rate_pct": fill_rate,
+            "realized_profit_usd": round(realized_profit, 4),
+            "success_exec_fee_usd": round(success_exec_fee, 4),
+            "revert_exec_fee_usd": round(revert_exec_fee, 4),
+            "l1_fee_usd": round(l1_fee, 4),
+            "live_net_pnl_usd": round(net_pnl, 4),
+        }
+
+    overall = _summarize_period(None)
+    peak = _summarize_period("peak")
+    quiet = _summarize_period("quiet")
+
+    trigger_order = ("shock_immediate", "shock_burst", "critical_1s", "periodic_hot", "cold_sweep")
+    triggers_out = []
+    for k in list(trigger_order) + [x for x in sorted(trigger_stats) if x not in trigger_order]:
+        if k not in trigger_stats:
+            continue
+        ts = trigger_stats[k]
+        triggers_out.append(
+            {
+                "trigger_source": k,
+                "attempts": ts["attempts"],
+                "tx_sent": ts["tx_sent"],
+                "sim_ok_dry": ts["sim_ok_dry"],
+                "sim_revert": ts["sim_revert"],
+                "sim_skip_gas": ts["sim_skip_gas"],
+                "no_route": ts["no_route"],
+                "rate_limited": ts["rate_limited"],
+                "detect_to_sim_p50_ms": _percentile(ts["detect_to_sim_ms_vals"], 0.50),
+                "detect_to_sim_p95_ms": _percentile(ts["detect_to_sim_ms_vals"], 0.95),
+                "total_to_send_p50_ms": _percentile(ts["total_to_send_ms_vals"], 0.50),
+                "total_to_send_p95_ms": _percentile(ts["total_to_send_ms_vals"], 0.95),
+            }
+        )
+
+    target_opps = 30
+    return {
+        "target_opportunities": target_opps,
+        "observed_opportunities": overall["in_scope_opportunities"],
+        "progress_pct": round(min(100.0, overall["in_scope_opportunities"] / target_opps * 100.0), 1),
+        "ready_for_reeval": overall["in_scope_opportunities"] >= target_opps,
+        "coverage_complete": bool(rec.get("coverage_complete")),
+        "needs_review": int(rec.get("needs_review", 0) or 0),
+        "not_indexed_borrowers": not_indexed_dedup,
+        "overall": overall,
+        "periods": {"peak": peak, "quiet": quiet},
+        "triggers": triggers_out,
+        "sim_attempts_total": len(sim_attempts),
+        "fixed_cost_note": "节点与运行固定成本独立核算，不与链上账单重复扣减",
     }
 
 
@@ -614,6 +957,10 @@ def _resolve_token_usd_price(symbol: str, is_stable: bool, native_sym: str, nati
         return 70.0
     if "SOL" in u:
         return 190.0
+    if "POL" in u or "MATIC" in u:
+        return 0.35
+    if "AVAX" in u:
+        return 25.0
     return 0.0
 
 
@@ -900,6 +1247,9 @@ def build_chain_state(chain_key: str, force: bool = False, allow_blocking_rpc: b
         borrowers = _read_borrowers_index(chain_def["borrowers_path"], cfg)
         telem = _parse_shadow_telemetry(chain_def["log_path"], cfg)
         reconcile = _read_reconcile_summary(chain_def["reconcile_path"], cfg)
+        validation = _read_validation_scorecard(
+            chain_def["executions_path"], chain_def["reconcile_path"], cfg, reconcile_summary=reconcile
+        )
         exec_events, logs_tail = _read_journal_events(chain_def["service"])
 
         latest_kpi = telem.get("latest_kpi") or {}
@@ -985,6 +1335,7 @@ def build_chain_state(chain_key: str, force: bool = False, allow_blocking_rpc: b
             "protocols": borrowers["protocols"],
             "watchlist": telem["watchlist"],
             "reconciliation": reconcile,
+            "validation": validation,
             "exec_events": exec_events,
             "logs_tail": logs_tail,
         }
@@ -996,7 +1347,7 @@ def build_chain_state(chain_key: str, force: bool = False, allow_blocking_rpc: b
 
 def build_overview(force: bool = False) -> dict:
     items = {}
-    for k in ("hyperevm", "base"):
+    for k in tuple(CHAINS.keys()):
         st = build_chain_state(k, force=force)
         wl = st["watchlist"]
         top = wl[0] if wl else None
@@ -1075,7 +1426,7 @@ class MevDashboardHandler(BaseHTTPRequestHandler):
 
 def _bg_state_refresher() -> None:
     while True:
-        for k in ("hyperevm", "base"):
+        for k in tuple(CHAINS.keys()):
             try:
                 build_chain_state(k, force=False, allow_blocking_rpc=False)
             except Exception:
@@ -1086,7 +1437,7 @@ def _bg_state_refresher() -> None:
 def main() -> None:
     threading.Thread(target=_bg_state_refresher, name="mev-bg-refresher", daemon=True).start()
     server = ThreadingHTTPServer((BIND_HOST, BIND_PORT), MevDashboardHandler)
-    print(f"entropy-mev-web (HyperEVM + Base) listening on http://{BIND_HOST}:{BIND_PORT}", flush=True)
+    print(f"entropy-mev-web (HyperEVM + Base + Arbitrum + Polygon) listening on http://{BIND_HOST}:{BIND_PORT}", flush=True)
     server.serve_forever()
 
 

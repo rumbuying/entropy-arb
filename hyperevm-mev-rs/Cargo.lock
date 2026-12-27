@@ -964,10 +964,16 @@ name = "mev-bot"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "dotenvy",
+ "futures-util",
+ "hex",
  "mev-core",
  "mev-scanner",
+ "reqwest",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
