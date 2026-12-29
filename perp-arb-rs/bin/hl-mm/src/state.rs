@@ -547,6 +547,8 @@ pub struct EquityLogRecord<'a> {
     pub gross_notional_usd: f64,
     pub max_dd_usd: f64,
     pub io_pnl_usd: f64,
+    #[serde(default)]
+    pub io_grid_pnl_usd: f64,
     pub alt_pnl_usd: f64,
     pub xyz_pnl_usd: f64,
     pub arcus_pnl_usd: f64,

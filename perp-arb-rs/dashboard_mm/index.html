@@ -86,6 +86,7 @@
   .num { text-align:right; font-family:var(--mono); font-variant-numeric:tabular-nums; }
   .tag { display:inline-block; padding:1px 6px; border-radius:4px; font-size:10.5px; font-weight:500; }
   .tag.io { background:var(--purple-soft); color:var(--purple); }
+  .tag.grid { background:var(--red-soft); color:var(--red); }
   .tag.alt { background:var(--blue-soft); color:var(--blue); }
   .tag.xyz { background:var(--accent-soft); color:var(--accent); }
   .tag.arcus { background:var(--yellow-soft); color:var(--yellow); }
@@ -111,6 +112,7 @@
   <span id="pSvc" class="pill"><span class="dot"></span>引擎 --</span>
   <span id="pUptime" class="pill">--</span>
   <span class="spacer"></span>
+  <a class="btn" style="color:var(--blue);font-weight:650" href="actions">地址动作对比 ↗</a>
   <a class="btn" href="/arb/ops">⚙️ 运维管理</a>
   <span id="readError" role="status" class="neg"></span>
   <button class="btn" onclick="refresh()">刷新</button>
@@ -167,6 +169,7 @@
       <div class="tabs">
         <button class="tab active" onclick="setFilter('all', this)">全部</button>
         <button class="tab" onclick="setFilter('io-maker', this)">io (0.3bp)</button>
+        <button class="tab" onclick="setFilter('io-grid', this)">io网格 (宽点差)</button>
         <button class="tab" onclick="setFilter('alt-spike', this)">HL接针 (1.5bp)</button>
         <button class="tab" onclick="setFilter('xyz-spike', this)">xyz接针 (0.3bp)</button>
         <button class="tab" onclick="setFilter('arcus-spike', this)">Arcus接针 (1.5bp)</button>
@@ -304,7 +307,8 @@ function renderChart(curve) {
 function trackTagInfo(track) {
   switch (track) {
     case 'io-maker': return ['io', 'io↔xyz', 'Track 1 · io:* 纯 Maker (0.30bp)'];
-    case 'alt-spike': return ['alt', 'HL接针', 'Track 2 · HL Main 外盘接针 (1.50bp)'];
+    case 'io-grid': return ['grid', 'io网格', 'Track 1b · io:* 宽价差多层网格 (Shadow)'];
+    case 'alt-spike': return ['alt', 'HL接针', 'Track 2 · HL Main 外盘延迟捕获 (1.50bp)'];
     case 'xyz-spike': return ['xyz', 'xyz接针', 'Track 3 · xyz:* 脉冲接针 (0.30bp)'];
     case 'arcus-spike': return ['arcus', 'Arcus接针', 'Track 4 · Arcus 脉冲接针 (1.50bp · Shadow)'];
     case 'bulk-maker': return ['bulk', 'Bulk 0bp', 'Track 5 · Bulk 0费 Maker (0.00bp · Shadow)'];
@@ -317,7 +321,7 @@ function renderSymbols(syms) {
   rows.sort((a, b) => (b.fill_count - a.fill_count) || (b.trades_seen - a.trades_seen) || (b.spread_bps - a.spread_bps));
   document.getElementById('symBody').innerHTML = rows.map(s => {
     const [tcls, tlbl] = trackTagInfo(s.track);
-    const stCls = (s.status === 'quoting' || s.status === 'spike_net' || s.status === 'spike_armed' || s.status === 'unloading_inv') ? 'on' : (s.status.includes('toxic') || s.status.includes('cd') ? 'warn' : '');
+    const stCls = (s.status === 'quoting' || s.status === 'grid_quoting' || s.status === 'spike_net' || s.status === 'spike_armed' || s.status === 'unloading_inv') ? 'on' : (s.status.includes('toxic') || s.status.includes('cd') ? 'warn' : '');
     const dust = s.status === 'dust_resting' || s.status === 'dust_wait';
     const statusText = s.status === 'thin_market' ? '双向成交不足' : s.status === 'dust_resting' ? '小额余单挂单中' : (s.status === 'dust_wait' ? '小额仓位待减仓' : s.status);
     const digits = Math.abs(s.notional_usd) < 1 ? 4 : (Math.abs(s.notional_usd) < 10 ? 2 : 0);

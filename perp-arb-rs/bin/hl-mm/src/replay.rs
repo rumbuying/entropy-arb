@@ -132,6 +132,8 @@ pub struct ReplaySummary {
     pub exit_target_vs_resting_bps: f64,
     pub io_fills: u64,
     pub io_exec_net_usd: f64,
+    pub io_grid_fills: u64,
+    pub io_grid_exec_net_usd: f64,
     pub alt_fills: u64,
     pub alt_exec_net_usd: f64,
     pub xyz_fills: u64,
@@ -164,6 +166,7 @@ fn synthetic_spec(venue: VenueId, sym: &str, sample_px: f64, decimals: Option<u3
     });
     let min_base = 10f64.powi(-(sz_dec as i32));
     let (maker_fee, taker_fee) = match venue {
+        VenueId::EntropyIo if sym.eq_ignore_ascii_case("PRL") => (3.00, 9.00),
         VenueId::EntropyIo | VenueId::HlXyz => (0.30, 0.90),
         VenueId::Bulk => (0.0, 3.50),
         VenueId::Arcus => (1.50, 4.50),
@@ -233,6 +236,17 @@ pub fn replay_tape_variant(
             sym_meta.insert(k.clone(), (su.clone(), TrackKind::IoMaker, VenueId::EntropyIo, Some((VenueId::HlXyz, lsym.clone()))));
             leader_map.entry((VenueId::HlXyz, lsym)).or_default().push(k.clone());
             ledgers.insert(k.clone(), SymbolLedger::new(su, TrackKind::IoMaker, "entropy-io", "hl-xyz", 0.30));
+            signals.insert(k.clone(), SymbolSignalState::default());
+            orders.insert(k, ShadowOrders::default());
+        }
+    }
+    if cfg.track_io_grid.enabled {
+        for s in &cfg.track_io_grid.symbols {
+            let su = s.to_uppercase();
+            let k = format!("{}:{}", VenueId::EntropyIo, su);
+            let mfee = if su == "PRL" { 3.00 } else { 0.30 };
+            sym_meta.insert(k.clone(), (su.clone(), TrackKind::IoGrid, VenueId::EntropyIo, None));
+            ledgers.insert(k.clone(), SymbolLedger::new(su, TrackKind::IoGrid, "entropy-io", "self-ema", mfee));
             signals.insert(k.clone(), SymbolSignalState::default());
             orders.insert(k, ShadowOrders::default());
         }
@@ -312,6 +326,7 @@ pub fn replay_tape_variant(
         };
         let tcfg = match tk {
             TrackKind::IoMaker => &cfg.track_io,
+            TrackKind::IoGrid => &cfg.track_io_grid,
             TrackKind::AltSpike => &cfg.track_alt,
             TrackKind::XyzSpike => &cfg.track_xyz,
             TrackKind::ArcusSpike => &cfg.track_arcus,
@@ -369,6 +384,8 @@ pub fn replay_tape_variant(
             // fee and observes a cooldown. Omitting this inflated replay PnL.
             so.bid = None;
             so.ask = None;
+            so.extra_bids.clear();
+            so.extra_asks.clear();
             let px = if side == Side::Sell { mb.bid_px } else { mb.ask_px };
             if let Some(l) = ledgers.get_mut(k) {
                 l.sim_requests += 1;
@@ -432,16 +449,20 @@ pub fn replay_tape_variant(
 
                 if let Some(mapped) = leader_map.get(&(venue, su.clone())).cloned() {
                     for k in mapped {
-                        if let Some((_, tk, _, _)) = sym_meta.get(&k) {
+                        if let Some((msym, tk, mv, _)) = sym_meta.get(&k).cloned() {
                             let tcfg = match tk {
                                 TrackKind::IoMaker => &cfg.track_io,
+                                TrackKind::IoGrid => &cfg.track_io_grid,
                                 TrackKind::AltSpike => &cfg.track_alt,
                                 TrackKind::XyzSpike => &cfg.track_xyz,
                                 TrackKind::ArcusSpike => &cfg.track_arcus,
                                 TrackKind::BulkMaker => &cfg.track_bulk,
                             };
                             if let Some(sig) = signals.get_mut(&k) {
-                                sig.on_leader_tick(bbo.microprice, *ts, tcfg);
+                                let jump = sig.on_leader_tick(bbo.microprice, *ts, tcfg);
+                                if let Some(mb) = books.get(&(mv, msym)) {
+                                    sig.on_leader_lag_check(mb.mid, bbo.microprice, jump, *ts, tcfg);
+                                }
                             }
                             eval_one(&k, *ts, &cfg, &books, &specs, &sym_meta, &mut ledgers, &mut signals, &mut orders, &mut exit_gap_sum_bps, &mut exit_gap_cnt);
                         }
@@ -451,6 +472,7 @@ pub fn replay_tape_variant(
                 if let Some((_, tk, mv, leader)) = sym_meta.get(&mk).cloned() {
                     let tcfg = match tk {
                         TrackKind::IoMaker => &cfg.track_io,
+                        TrackKind::IoGrid => &cfg.track_io_grid,
                         TrackKind::AltSpike => &cfg.track_alt,
                         TrackKind::XyzSpike => &cfg.track_xyz,
                         TrackKind::ArcusSpike => &cfg.track_arcus,
@@ -494,29 +516,34 @@ pub fn replay_tape_variant(
                 let Some(spec) = specs.get(&(mv, su)) else { continue };
                 let agg_side = if side == "B" { Side::Buy } else { Side::Sell };
                 let position = ledgers.get(&mk).map_or(0.0, |l| l.qty);
-                if let Some(sf) = orders.get_mut(&mk).and_then(|so| {
-                    so.match_print(agg_side, *px, *qty, *ts, *ts, spec, position, &cfg.shadow)
-                }) {
+                let fills = orders
+                    .get_mut(&mk)
+                    .map(|so| so.match_print_all(agg_side, *px, *qty, *ts, *ts, spec, position, &cfg.shadow))
+                    .unwrap_or_default();
+                if !fills.is_empty() {
                     let tcfg = match tk {
                         TrackKind::IoMaker => &cfg.track_io,
+                        TrackKind::IoGrid => &cfg.track_io_grid,
                         TrackKind::AltSpike => &cfg.track_alt,
                         TrackKind::XyzSpike => &cfg.track_xyz,
                         TrackKind::ArcusSpike => &cfg.track_arcus,
                         TrackKind::BulkMaker => &cfg.track_bulk,
                     };
-                    if let Some(sig) = signals.get_mut(&mk) {
-                        sig.record_fill_cooldown(sf.side, *ts, tcfg.post_fill_cooldown_ms);
-                    }
-                    if let Some(l) = ledgers.get_mut(&mk) {
-                        let is_open = l.is_opening_fill(sf.side);
-                        l.apply_fill(sf.side, sf.price, sf.qty, sf.fee_bps, sf.is_taker, *ts);
-                        match sf.trigger {
-                            "queue_fill" => l.queue_fills += 1,
-                            "trade_through" => l.trade_through_fills += 1,
-                            "cancel_race" => l.cancel_race_fills += 1,
-                            _ => {}
+                    for sf in fills {
+                        if let Some(sig) = signals.get_mut(&mk) {
+                            sig.record_fill_cooldown(sf.side, *ts, tcfg.post_fill_cooldown_ms);
                         }
-                        markouts.push(mk.clone(), sf.side, sf.price, *ts, is_open);
+                        if let Some(l) = ledgers.get_mut(&mk) {
+                            let is_open = l.is_opening_fill(sf.side);
+                            l.apply_fill(sf.side, sf.price, sf.qty, sf.fee_bps, sf.is_taker, *ts);
+                            match sf.trigger {
+                                "queue_fill" => l.queue_fills += 1,
+                                "trade_through" => l.trade_through_fills += 1,
+                                "cancel_race" => l.cancel_race_fills += 1,
+                                _ => {}
+                            }
+                            markouts.push(mk.clone(), sf.side, sf.price, *ts, is_open);
+                        }
                     }
                     eval_one(&mk, *ts, &cfg, &books, &specs, &sym_meta, &mut ledgers, &mut signals, &mut orders, &mut exit_gap_sum_bps, &mut exit_gap_cnt);
                 }
@@ -553,6 +580,10 @@ pub fn replay_tape_variant(
             TrackKind::IoMaker => {
                 sum.io_fills += l.fill_count;
                 sum.io_exec_net_usd += l.exec_net_pnl_usd();
+            }
+            TrackKind::IoGrid => {
+                sum.io_grid_fills += l.fill_count;
+                sum.io_grid_exec_net_usd += l.exec_net_pnl_usd();
             }
             TrackKind::AltSpike => {
                 sum.alt_fills += l.fill_count;
@@ -643,7 +674,7 @@ pub fn run_ab_replay_cli(cfg: &MmConfig, tape_path: &Path) -> Result<()> {
             r.exit_target_vs_resting_bps,
         );
         println!(
-            "    taker={} q={} thr={} race={} alo_rej={} | req={} req/$v={:.2} | openM5={:+.2} M15={:+.2} M60={:+.2} | io:{}(${:+.3}) alt:{}(${:+.3}) xyz:{}(${:+.3}) arc:{}(${:+.3}) blk:{}(${:+.3})",
+            "    taker={} q={} thr={} race={} alo_rej={} | req={} req/$v={:.2} | openM5={:+.2} M15={:+.2} M60={:+.2} | io:{}(${:+.3}) grid:{}(${:+.3}) alt:{}(${:+.3}) xyz:{}(${:+.3}) arc:{}(${:+.3}) blk:{}(${:+.3})",
             r.taker_fills,
             r.queue_fills,
             r.through_fills,
@@ -656,6 +687,8 @@ pub fn run_ab_replay_cli(cfg: &MmConfig, tape_path: &Path) -> Result<()> {
             r.open_m60_bps,
             r.io_fills,
             r.io_exec_net_usd,
+            r.io_grid_fills,
+            r.io_grid_exec_net_usd,
             r.alt_fills,
             r.alt_exec_net_usd,
             r.xyz_fills,

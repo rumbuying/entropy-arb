@@ -10,6 +10,10 @@ pub struct MmConfig {
     pub quota: QuotaConfig,
     pub shadow: ShadowConfig,
     pub track_io: TrackConfig,
+    /// Optional Shadow-only wide-spread self-anchored multi-level grid on `entropy-io` pre-IPO coins
+    /// (aligned to `0x215df04b`'s `io:PRL` 13-bid/12-ask ladder earning +28bp net!).
+    #[serde(default = "default_disabled_track")]
+    pub track_io_grid: TrackConfig,
     pub track_alt: TrackConfig,
     #[serde(default = "default_disabled_track")]
     pub track_xyz: TrackConfig,
@@ -176,6 +180,29 @@ pub struct TrackConfig {
     pub max_dislocation_bps: f64,
     pub min_requote_ms: i64,
     pub requote_deadband_bps: f64,
+    /// Optional per-track hard stop-loss override in bps (`0.0` = fall back to `risk.hard_stop_loss_bps`).
+    #[serde(default)]
+    pub hard_stop_loss_bps: f64,
+    /// On external-leader `spike_catcher` tracks (`alt-spike`), allow passive #1 front-of-queue
+    /// Maker take-profit once `hold_sec >= spike_tp_foq_after_sec` and BBO covers 2*maker_fee + margin,
+    /// avoiding 15s `soft_time_lock` Taker exits (`0.0` = disabled, wait for full leader fair catch-up).
+    #[serde(default)]
+    pub spike_tp_foq_after_sec: f64,
+    /// When `true` on an external-leader `spike_catcher` track (`alt-spike`), arm on BOTH
+    /// HL thin-book sweeps AND sudden Leader-lead / Maker-lag dislocations (matching `0x7ec66f20`),
+    /// clear stale opposite-side toxic cooldown on leader reversal, and step to front-of-queue PostOnly.
+    #[serde(default)]
+    pub leader_lag_capture: bool,
+    /// Multi-level passive grid depth per side (`1` = standard single-slot BBO quoting;
+    /// `> 1` = layered wide-spread passive grid matching `0x215df04b`'s `io:PRL` ladder).
+    #[serde(default = "default_grid_levels")]
+    pub grid_levels: usize,
+    /// Starting offset from fair value (bps) for Level 0 when `grid_levels > 1`.
+    #[serde(default)]
+    pub grid_start_bps: f64,
+    /// Base spacing (bps) between successive grid levels (widens geometrically outward).
+    #[serde(default)]
+    pub grid_step_bps: f64,
     pub basis_fast_halflife_sec: f64,
     pub basis_slow_halflife_sec: f64,
     pub symbols: Vec<String>,
@@ -212,6 +239,7 @@ fn default_exit_urgency_extra() -> f64 { 1.0 }
 fn default_exit_min_requote_ms() -> i64 { 400 }
 fn default_exit_deadband_bps() -> f64 { 0.60 }
 fn default_post_fill_cd() -> i64 { 3000 }
+fn default_grid_levels() -> usize { 1 }
 fn default_true() -> bool { true }
 
 fn default_disabled_track() -> TrackConfig {
@@ -243,6 +271,12 @@ fn default_disabled_track() -> TrackConfig {
         max_dislocation_bps: 0.0,
         min_requote_ms: 1200,
         requote_deadband_bps: 2.5,
+        hard_stop_loss_bps: 0.0,
+        spike_tp_foq_after_sec: 0.0,
+        leader_lag_capture: false,
+        grid_levels: 1,
+        grid_start_bps: 0.0,
+        grid_step_bps: 0.0,
         basis_fast_halflife_sec: 15.0,
         basis_slow_halflife_sec: 90.0,
         symbols: vec![],

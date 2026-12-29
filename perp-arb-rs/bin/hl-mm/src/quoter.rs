@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackKind {
     IoMaker,
+    IoGrid,
     AltSpike,
     XyzSpike,
     ArcusSpike,
@@ -15,6 +16,7 @@ impl TrackKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             TrackKind::IoMaker => "io-maker",
+            TrackKind::IoGrid => "io-grid",
             TrackKind::AltSpike => "alt-spike",
             TrackKind::XyzSpike => "xyz-spike",
             TrackKind::ArcusSpike => "arcus-spike",
@@ -39,6 +41,9 @@ pub struct QuoteDecision {
     pub vol_bps: f64,
     pub bid: Option<QuoteSideTarget>,
     pub ask: Option<QuoteSideTarget>,
+    /// Additional outer passive grid levels beyond L0 (`bid`/`ask`) when `cfg.grid_levels > 1`.
+    pub extra_bids: Vec<QuoteSideTarget>,
+    pub extra_asks: Vec<QuoteSideTarget>,
     /// True when Toxic-Pull triggered -> bypass requote debounce immediately!
     pub urgent_cancel_bid: bool,
     pub urgent_cancel_ask: bool,
@@ -155,7 +160,11 @@ impl SymbolSignalState {
         }
 
         let jump_250 = self.signed_jump_bps(leader_px, now_ms, 250);
-        let jump_1500 = self.signed_jump_bps(leader_px, now_ms, 1500);
+        let jump_1500 = if cfg.leader_lag_capture {
+            self.signed_impulse_bps(leader_px, now_ms, 1500)
+        } else {
+            self.signed_jump_bps(leader_px, now_ms, 1500)
+        };
         let jump = if jump_250.abs() >= jump_1500.abs() {
             jump_250
         } else {
@@ -164,11 +173,57 @@ impl SymbolSignalState {
 
         if jump <= -cfg.toxic_pull_bps {
             self.bid_toxic_until_ms = self.bid_toxic_until_ms.max(now_ms + cfg.toxic_cooldown_ms);
+            if cfg.leader_lag_capture {
+                // Leader just dumped sharply — Ask is now the favorable side, clear stale ask_toxic!
+                self.ask_toxic_until_ms = 0;
+            }
         }
         if jump >= cfg.toxic_pull_bps {
             self.ask_toxic_until_ms = self.ask_toxic_until_ms.max(now_ms + cfg.toxic_cooldown_ms);
+            if cfg.leader_lag_capture {
+                // Leader just surged sharply — Bid is now the favorable side, clear stale bid_toxic!
+                self.bid_toxic_until_ms = 0;
+            }
         }
         jump
+    }
+
+    /// Arm immediately on the millisecond the external Leader surges/dumps while Maker lags behind
+    /// (`0x7ec66f20` HL-Main crypto lag capture: e.g. Binance jumps +25bp while HL still sits -20bp cheap!).
+    pub fn on_leader_lag_check(
+        &mut self,
+        maker_px: f64,
+        leader_px: f64,
+        leader_jump_bps: f64,
+        now_ms: i64,
+        cfg: &TrackConfig,
+    ) {
+        if !(cfg.leader_lag_capture && cfg.spike_catcher && cfg.spike_arm_bps > 0.0) {
+            return;
+        }
+        if !self.ratio_init || maker_px <= 0.0 || leader_px <= 0.0 {
+            return;
+        }
+        if self.first_maker_ts_ms == 0 || now_ms - self.first_maker_ts_ms < 2_000 {
+            return;
+        }
+        let fair_px = leader_px * self.effective_ratio();
+        if fair_px <= 0.0 || !fair_px.is_finite() {
+            return;
+        }
+        let disloc_bps = (maker_px / fair_px - 1.0) * 1e4;
+        if cfg.max_dislocation_bps > 0.0 && disloc_bps.abs() > cfg.max_dislocation_bps {
+            return;
+        }
+        let ttl = cfg.spike_arm_ttl_ms.max(1_000);
+        let jump_req = cfg.spike_arm_bps * 0.60;
+        if disloc_bps <= -cfg.spike_arm_bps && leader_jump_bps >= jump_req {
+            self.armed_bid_until_ms = self.armed_bid_until_ms.max(now_ms + ttl);
+            self.bid_toxic_until_ms = 0;
+        } else if disloc_bps >= cfg.spike_arm_bps && leader_jump_bps <= -jump_req {
+            self.armed_ask_until_ms = self.armed_ask_until_ms.max(now_ms + ttl);
+            self.ask_toxic_until_ms = 0;
+        }
     }
 
     /// Update robust clamped self-EMA for self-anchored Spike-Catcher markets (`xyz-spike`).
@@ -288,11 +343,26 @@ impl SymbolSignalState {
         let j500 = self.signed_maker_jump_bps(maker_px, now_ms, 500);
         let j3000 = self.signed_maker_jump_bps(maker_px, now_ms, 3_000);
         let self_jump = if j500.abs() >= j3000.abs() { j500 } else { j3000 };
+        let leader_jump = if has_external_leader && cfg.leader_lag_capture {
+            self.current_leader_jump_bps(now_ms)
+        } else {
+            0.0
+        };
         let jump_req = cfg.spike_arm_bps * 0.60;
-        if disloc_bps >= cfg.spike_arm_bps && self_jump >= jump_req {
+        if disloc_bps >= cfg.spike_arm_bps
+            && (self_jump >= jump_req || (cfg.leader_lag_capture && leader_jump <= -jump_req))
+        {
             self.armed_ask_until_ms = self.armed_ask_until_ms.max(now_ms + ttl);
-        } else if disloc_bps <= -cfg.spike_arm_bps && self_jump <= -jump_req {
+            if cfg.leader_lag_capture && leader_jump <= -jump_req {
+                self.ask_toxic_until_ms = 0;
+            }
+        } else if disloc_bps <= -cfg.spike_arm_bps
+            && (self_jump <= -jump_req || (cfg.leader_lag_capture && leader_jump >= jump_req))
+        {
             self.armed_bid_until_ms = self.armed_bid_until_ms.max(now_ms + ttl);
+            if cfg.leader_lag_capture && leader_jump >= jump_req {
+                self.bid_toxic_until_ms = 0;
+            }
         }
     }
 
@@ -309,6 +379,46 @@ impl SymbolSignalState {
             }
         }
         0.0
+    }
+
+    /// Detect true directional impulse over `[now_ms - window_ms, now_ms)` including V-bounces
+    /// (`high -> low -> bounce`) and inverted-V dumps (`low -> high -> drop`).
+    fn signed_impulse_bps(&self, cur_px: f64, now_ms: i64, window_ms: i64) -> f64 {
+        let cutoff = now_ms - window_ms;
+        let mut min_px = f64::INFINITY;
+        let mut min_t = 0i64;
+        let mut max_px = 0.0f64;
+        let mut max_t = 0i64;
+        for &(t, px) in &self.leader_hist {
+            if t >= cutoff && t < now_ms && px > 0.0 {
+                if px <= min_px {
+                    min_px = px;
+                    min_t = t;
+                }
+                if px >= max_px {
+                    max_px = px;
+                    max_t = t;
+                }
+            }
+        }
+        if !min_px.is_finite() || max_px <= 0.0 {
+            return 0.0;
+        }
+        let up_from_min = (cur_px / min_px - 1.0) * 1e4;
+        let dn_from_max = (cur_px / max_px - 1.0) * 1e4;
+        if up_from_min > 0.0 && dn_from_max >= 0.0 {
+            up_from_min
+        } else if dn_from_max < 0.0 && up_from_min <= 0.0 {
+            dn_from_max
+        } else if min_t >= max_t && up_from_min > 0.0 {
+            up_from_min
+        } else if max_t > min_t && dn_from_max < 0.0 {
+            dn_from_max
+        } else if up_from_min.abs() >= dn_from_max.abs() {
+            up_from_min
+        } else {
+            dn_from_max
+        }
     }
 
     /// Update ratio-normalized dual-EWMA (`ln(maker_px / leader_px)`).
@@ -382,7 +492,7 @@ impl SymbolSignalState {
             return 0.0;
         }
         let j1 = self.signed_jump_bps(self.last_leader_px, now_ms, 250);
-        let j2 = self.signed_jump_bps(self.last_leader_px, now_ms, 1500);
+        let j2 = self.signed_impulse_bps(self.last_leader_px, now_ms, 1500);
         if j1.abs() >= j2.abs() { j1 } else { j2 }
     }
 }
@@ -470,7 +580,12 @@ pub fn compute_quote(
         } else {
             risk.max_hold_sec
         };
-        let hit_hard_stop = risk.hard_stop_loss_bps > 0.0 && upnl_bps <= -risk.hard_stop_loss_bps;
+        let eff_hard_stop = if cfg.hard_stop_loss_bps > 0.0 {
+            cfg.hard_stop_loss_bps
+        } else {
+            risk.hard_stop_loss_bps
+        };
+        let hit_hard_stop = eff_hard_stop > 0.0 && upnl_bps <= -eff_hard_stop;
         // Require covering BOTH entry Maker fee AND exit Taker fee so 15s lock is strictly net-positive!
         let hit_soft_time = cfg.soft_time_stop_sec > 0.0
             && hold_sec >= cfg.soft_time_stop_sec
@@ -490,6 +605,8 @@ pub fn compute_quote(
                 vol_bps,
                 bid: None,
                 ask: None,
+                extra_bids: Vec::new(),
+                extra_asks: Vec::new(),
                 urgent_cancel_bid: true,
                 urgent_cancel_ask: true,
                 emergency_flatten: if close_qty >= spec.min_base {
@@ -528,7 +645,13 @@ pub fn compute_quote(
         } else {
             (1.0 - maker_bbo.ask_px / pos.avg_entry_px) * 1e4
         };
-        let limit = if cfg.spike_catcher && hold_sec < 3.0 { -25.0 } else { -4.0 };
+        let limit = if cfg.spike_catcher && hold_sec < 3.0 {
+            -25.0
+        } else if cfg.grid_levels > 1 {
+            -35.0
+        } else {
+            -4.0
+        };
         upnl_bps < limit
     };
 
@@ -596,16 +719,24 @@ pub fn compute_quote(
     // - On reducing exits (`is_exit`): when `allow_step` is true, allow `raw_px` (anchored to `fair_px + exit_off` or
     //   `reservation_px`) to price freely inside a wide spread down/up to the strict PostOnly boundary
     //   (`ask_px - tick` for exit Bid, `bid_px + tick` for exit Ask) so wide thin books don't trap exits 20bp off fair!
+    let grid_mode = !cfg.spike_catcher && cfg.grid_levels > 1;
+    let lag_front_step = cfg.spike_catcher
+        && cfg.leader_lag_capture
+        && spike_armed_mode
+        && leader_bbo_opt.is_some();
+
     let calc_bid_px = |raw_px: f64, is_exit: bool| -> Option<f64> {
         let allow_step = tick > 0.0
             && if cfg.spike_catcher {
+                (is_exit || lag_front_step) && maker_bbo.spread_bps >= cfg.step_inside_spread_bps
+            } else if grid_mode {
                 is_exit && maker_bbo.spread_bps >= cfg.step_inside_spread_bps
             } else {
                 maker_bbo.spread_bps >= cfg.step_inside_spread_bps
                     || (is_exit && exit_urgency >= 0.50 && maker_bbo.spread_bps >= 1.8)
             };
         let max_passive = if allow_step {
-            let candidate = if is_exit {
+            let candidate = if is_exit || lag_front_step {
                 spec.round_price(maker_bbo.ask_px - tick, false)
             } else {
                 spec.round_price(maker_bbo.bid_px + tick, false)
@@ -630,13 +761,15 @@ pub fn compute_quote(
     let calc_ask_px = |raw_px: f64, is_exit: bool| -> Option<f64> {
         let allow_step = tick > 0.0
             && if cfg.spike_catcher {
+                (is_exit || lag_front_step) && maker_bbo.spread_bps >= cfg.step_inside_spread_bps
+            } else if grid_mode {
                 is_exit && maker_bbo.spread_bps >= cfg.step_inside_spread_bps
             } else {
                 maker_bbo.spread_bps >= cfg.step_inside_spread_bps
                     || (is_exit && exit_urgency >= 0.50 && maker_bbo.spread_bps >= 1.8)
             };
         let min_passive = if allow_step {
-            let candidate = if is_exit {
+            let candidate = if is_exit || lag_front_step {
                 spec.round_price(maker_bbo.bid_px + tick, true)
             } else {
                 spec.round_price(maker_bbo.ask_px - tick, true)
@@ -677,10 +810,20 @@ pub fn compute_quote(
                 let exit_off = cfg.exit_target_edge_bps
                     + exit_urgency * (urgent_floor - cfg.exit_target_edge_bps);
                 let fair_exit = fair_px * (1.0 - exit_off * 1e-4);
-                // When live BBO already covers round-trip Maker fees + margin, step to #1 front-of-queue
-                // (`bid + tick`) to capture reversion as Maker instead of sitting far behind BBO on a slow EMA!
-                let tp_bid = if pos.avg_entry_px > 0.0 && spike_armed_mode {
-                    let min_edge_bps = (2.0 * spec.maker_fee_bps + 1.0) * (1.0 - 0.85 * exit_urgency);
+                // When self-anchored EMA lags a fast sweep (`leader_bbo_opt.is_none()`), step to #1
+                // front-of-queue once live BBO covers round-trip Maker fees + margin.
+                // On external-leader tracks (`alt-spike`), trust live Binance fair_exit so we capture
+                // the full +15..+35bp HL catch-up instead of dumping early at +4bp!
+                let allow_foq_tp = pos.avg_entry_px > 0.0
+                    && spike_armed_mode
+                    && (leader_bbo_opt.is_none()
+                        || (cfg.spike_tp_foq_after_sec > 0.0 && hold_sec >= cfg.spike_tp_foq_after_sec));
+                let tp_bid = if allow_foq_tp {
+                    let min_edge_bps = if leader_bbo_opt.is_none() {
+                        (2.0 * spec.maker_fee_bps + 1.0) * (1.0 - 0.85 * exit_urgency)
+                    } else {
+                        (2.0 * spec.maker_fee_bps + 2.5) * (1.0 - 0.60 * exit_urgency)
+                    };
                     let foq_bid = if tick > 0.0 && maker_bbo.bid_px + tick < maker_bbo.ask_px - 1e-12 {
                         spec.round_price(maker_bbo.bid_px + tick, false)
                     } else {
@@ -701,8 +844,14 @@ pub fn compute_quote(
             if cfg.spike_catcher {
                 let fair_bid = fair_px * (1.0 - half * 1e-4);
                 if spike_armed_mode {
-                    // Event-driven armed dump-fade: join dumped BBO (strictly <= fair - half)
-                    fair_bid.min(maker_bbo.bid_px)
+                    if lag_front_step {
+                        // Binance-lead / HL-lag capture (`0x7ec66f20`): price up to `fair - half`,
+                        // clamped strictly PostOnly (`<= ask_px - tick`) to grab front-of-queue on lagging HL!
+                        fair_bid
+                    } else {
+                        // Self-anchored or non-lag dump-fade: join dumped BBO (strictly <= fair - half)
+                        fair_bid.min(maker_bbo.bid_px)
+                    }
                 } else {
                     // Legacy 24/7 outer net: strictly behind BOTH Fair Value AND current BBO bid
                     let book_bid = maker_bbo.bid_px * (1.0 - (cfg.spike_entry_offset_bps * 0.5) * 1e-4);
@@ -743,8 +892,16 @@ pub fn compute_quote(
                 let exit_off = cfg.exit_target_edge_bps
                     + exit_urgency * (urgent_floor - cfg.exit_target_edge_bps);
                 let fair_exit = fair_px * (1.0 + exit_off * 1e-4);
-                let tp_ask = if pos.avg_entry_px > 0.0 && spike_armed_mode {
-                    let min_edge_bps = (2.0 * spec.maker_fee_bps + 1.0) * (1.0 - 0.85 * exit_urgency);
+                let allow_foq_tp = pos.avg_entry_px > 0.0
+                    && spike_armed_mode
+                    && (leader_bbo_opt.is_none()
+                        || (cfg.spike_tp_foq_after_sec > 0.0 && hold_sec >= cfg.spike_tp_foq_after_sec));
+                let tp_ask = if allow_foq_tp {
+                    let min_edge_bps = if leader_bbo_opt.is_none() {
+                        (2.0 * spec.maker_fee_bps + 1.0) * (1.0 - 0.85 * exit_urgency)
+                    } else {
+                        (2.0 * spec.maker_fee_bps + 2.5) * (1.0 - 0.60 * exit_urgency)
+                    };
                     let foq_ask = if tick > 0.0 && maker_bbo.ask_px - tick > maker_bbo.bid_px + 1e-12 {
                         spec.round_price(maker_bbo.ask_px - tick, true)
                     } else {
@@ -764,8 +921,12 @@ pub fn compute_quote(
             if cfg.spike_catcher {
                 let fair_ask = fair_px * (1.0 + half * 1e-4);
                 if spike_armed_mode {
-                    // Event-driven armed pump-fade: join spiked BBO (strictly >= fair + half)
-                    fair_ask.max(maker_bbo.ask_px)
+                    if lag_front_step {
+                        fair_ask
+                    } else {
+                        // Self-anchored or non-lag pump-fade: join spiked BBO (strictly >= fair + half)
+                        fair_ask.max(maker_bbo.ask_px)
+                    }
                 } else {
                     let book_ask = maker_bbo.ask_px * (1.0 + (cfg.spike_entry_offset_bps * 0.5) * 1e-4);
                     fair_ask.max(book_ask)
@@ -796,6 +957,104 @@ pub fn compute_quote(
         None
     };
 
+    let (bid, ask, extra_bids, extra_asks) = if grid_mode {
+        // Multi-level wide-spread passive grid (`0x215df04b` io:PRL style):
+        // - Reducing side: L0 sits aggressively at front-of-queue / reservation_px to harvest wide spread.
+        // - Opening/adding side: geometric ladder from `base_start_bps` outward to catch thin-book sweeps.
+        let levels = cfg.grid_levels.min(12);
+        let base_start_bps = (cfg.grid_start_bps + spec.maker_fee_bps * 2.5 + cfg.vol_mult * vol_bps)
+            .max(spec.maker_fee_bps * 2.0 + cfg.edge_bps)
+            .max(cfg.min_half_spread_bps);
+        let step_bps = cfg.grid_step_bps.max(5.0);
+        let sym_budget = (cfg.max_sym_notional_usd - abs_pos_notional).max(0.0);
+        let port_budget = (risk.max_total_gross_notional_usd - total_gross_notional_usd).max(0.0);
+        let open_budget = sym_budget.min(port_budget);
+
+        let build_grid_side = |side: Side, is_exit: bool, want: bool| -> (Option<QuoteSideTarget>, Vec<QuoteSideTarget>) {
+            if !want {
+                return (None, Vec::new());
+            }
+            if is_exit {
+                let exit_half = ((spec.maker_fee_bps + cfg.edge_bps).max(1.5)
+                    * (1.0 - 0.70 * exit_urgency))
+                    .max(0.5);
+                let raw_px = match side {
+                    Side::Buy => reservation_px * (1.0 - exit_half * 1e-4),
+                    Side::Sell => reservation_px * (1.0 + exit_half * 1e-4),
+                };
+                let px_opt = match side {
+                    Side::Buy => calc_bid_px(raw_px, true),
+                    Side::Sell => calc_ask_px(raw_px, true),
+                };
+                let l0 = px_opt.and_then(|px| {
+                    let qty = spec.floor_qty(pos.qty.abs().min((cfg.clip_notional_usd * 3.0) / px));
+                    if qty >= spec.min_base {
+                        Some(QuoteSideTarget { price: px, qty, reduce_only: true })
+                    } else {
+                        None
+                    }
+                });
+                return (l0, Vec::new());
+            }
+            let skew_shift = match side {
+                Side::Buy => q.max(0.0) * cfg.inv_skew_bps,
+                Side::Sell => (-q).max(0.0) * cfg.inv_skew_bps,
+            };
+            let mut out: Vec<QuoteSideTarget> = Vec::with_capacity(levels);
+            let mut planned_ntl = 0.0f64;
+            let mut last_px = 0.0f64;
+            for i in 0..levels {
+                let idx = i as f64;
+                let lvl_ntl = cfg.clip_notional_usd * (1.0 + 0.15 * idx);
+                if planned_ntl + lvl_ntl > open_budget + 1e-6 {
+                    break;
+                }
+                let off_bps = base_start_bps + skew_shift + idx * step_bps * (1.0 + 0.20 * idx);
+                let raw_px = match side {
+                    Side::Buy => fair_px * (1.0 - off_bps * 1e-4),
+                    Side::Sell => fair_px * (1.0 + off_bps * 1e-4),
+                };
+                let rounded = match side {
+                    Side::Buy => {
+                        let p = spec.round_price(raw_px.min(maker_bbo.bid_px), false);
+                        if p > 0.0 && p < maker_bbo.ask_px - 1e-12 && (last_px == 0.0 || p < last_px - 1e-12) {
+                            Some(p)
+                        } else {
+                            None
+                        }
+                    }
+                    Side::Sell => {
+                        let p = spec.round_price(raw_px.max(maker_bbo.ask_px), true);
+                        if p > maker_bbo.bid_px + 1e-12 && (last_px == 0.0 || p > last_px + 1e-12) {
+                            Some(p)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                let Some(px) = rounded else { continue };
+                let qty = spec.floor_qty(lvl_ntl / px);
+                if qty >= spec.min_base && qty * px >= spec.min_notional {
+                    planned_ntl += qty * px;
+                    last_px = px;
+                    out.push(QuoteSideTarget { price: px, qty, reduce_only: false });
+                }
+            }
+            if out.is_empty() {
+                (None, Vec::new())
+            } else {
+                let l0 = out.remove(0);
+                (Some(l0), out)
+            }
+        };
+
+        let (gb, geb) = build_grid_side(Side::Buy, is_short, want_bid);
+        let (ga, gea) = build_grid_side(Side::Sell, is_long, want_ask);
+        (gb, ga, geb, gea)
+    } else {
+        (bid, ask, Vec::new(), Vec::new())
+    };
+
     let status_note = if daily_halted {
         "daily_loss_halt"
     } else if hard_stop_frozen && !has_pos {
@@ -822,6 +1081,8 @@ pub fn compute_quote(
         "spike_armed"
     } else if cfg.spike_catcher {
         "spike_net"
+    } else if grid_mode {
+        "grid_quoting"
     } else {
         "quoting"
     };
@@ -833,6 +1094,8 @@ pub fn compute_quote(
         vol_bps,
         bid,
         ask,
+        extra_bids,
+        extra_asks,
         urgent_cancel_bid: bid_toxic && bid.is_none(),
         urgent_cancel_ask: ask_toxic && ask.is_none(),
         emergency_flatten: None,
@@ -934,6 +1197,12 @@ mod tests {
             max_dislocation_bps: 25.0,
             min_requote_ms: 450,
             requote_deadband_bps: 0.65,
+            hard_stop_loss_bps: 0.0,
+            spike_tp_foq_after_sec: 0.0,
+            leader_lag_capture: false,
+            grid_levels: 1,
+            grid_start_bps: 0.0,
+            grid_step_bps: 0.0,
             basis_fast_halflife_sec: 25.0,
             basis_slow_halflife_sec: 240.0,
             symbols: vec!["NVDA".into()],
@@ -970,6 +1239,12 @@ mod tests {
             max_dislocation_bps: 0.0,
             min_requote_ms: 1200,
             requote_deadband_bps: 3.0,
+            hard_stop_loss_bps: 0.0,
+            spike_tp_foq_after_sec: 0.0,
+            leader_lag_capture: false,
+            grid_levels: 1,
+            grid_start_bps: 0.0,
+            grid_step_bps: 0.0,
             basis_fast_halflife_sec: 25.0,
             basis_slow_halflife_sec: 240.0,
             symbols: vec!["MON".into()],
@@ -1252,6 +1527,143 @@ mod tests {
             exit_bid.price > reverted_bbo.bid_px && exit_bid.price < reverted_bbo.ask_px,
             "spike exit bid {} should step to #1 front-of-queue inside {}/{} instead of lagging at 48.10",
             exit_bid.price, reverted_bbo.bid_px, reverted_bbo.ask_px
+        );
+    }
+
+    #[test]
+    fn test_binance_lead_hl_lag_arms_clears_toxic_and_steps_foq() {
+        // Reproduces exact live STRK sequence captured from 0x7ec66f20:
+        // 1) Binance dumps sharply -> sets bid_toxic for 2500ms.
+        // 2) 1.5s later Binance V-bounces +25bp while HL Main lags -23bp cheap!
+        //    leader_lag_capture MUST clear stale bid_toxic, arm Bid, and step to #1 front-of-queue PostOnly!
+        let spec = sample_spec(VenueId::HlMain, "STRK", 1.50);
+        let mut cfg = spike_cfg();
+        cfg.spike_arm_bps = 10.0;
+        cfg.spike_entry_offset_bps = 5.0;
+        cfg.step_inside_spread_bps = 0.50;
+        cfg.toxic_pull_bps = 5.0;
+        cfg.toxic_cooldown_ms = 2500;
+        cfg.leader_lag_capture = true;
+        let risk = v2_risk();
+
+        let mut sig = SymbolSignalState::default();
+        // Warmup >= 2s at 100.00
+        sig.on_maker_tick(100.00, 100.00, 1_000, true, &cfg);
+        sig.update_ratio(100.00, 100.00, 1_000, &cfg);
+        sig.on_leader_tick(100.00, 1_000, &cfg);
+        sig.on_maker_tick(100.00, 100.00, 3_500, true, &cfg);
+        sig.on_leader_tick(100.00, 3_500, &cfg);
+
+        // Binance dumps -30bp at t=4000 -> sets bid_toxic until 6500
+        sig.on_leader_tick(99.70, 4_000, &cfg);
+        assert!(sig.bid_toxic_until_ms >= 6_500);
+        sig.on_maker_tick(99.70, 99.70, 4_500, true, &cfg);
+
+        // Binance V-bounces +25bp to 99.95 at t=5000 while HL still lags at 99.70/99.74 (spread=4bp, disloc=-23bp)
+        let hl_lag = sample_bbo(99.70, 99.74);
+        let bn_bounce = sample_bbo(99.94, 99.96);
+        let jump = sig.on_leader_tick(bn_bounce.microprice, 5_000, &cfg);
+        sig.on_leader_lag_check(hl_lag.mid, bn_bounce.microprice, jump, 5_000, &cfg);
+        assert_eq!(sig.bid_toxic_until_ms, 0, "upward leader reversal must clear stale bid_toxic!");
+        assert!(sig.armed_bid_until_ms > 5_000, "Binance-lead HL-lag must immediately arm Bid!");
+
+        let dec = compute_quote(
+            5_000, &hl_lag, Some(&bn_bounce), &spec, &sig, PositionView::default(),
+            0.0, false, false, &cfg, &risk,
+        );
+        let bid = dec.bid.expect("armed lag Bid must be emitted");
+        assert!(
+            bid.price > hl_lag.bid_px && bid.price < hl_lag.ask_px,
+            "lag Bid {} should step to #1 front-of-queue inside {}/{} while staying strictly PostOnly",
+            bid.price, hl_lag.bid_px, hl_lag.ask_px
+        );
+        assert!(dec.ask.is_none(), "Ask must stay pulled while Binance is surging!");
+    }
+
+    #[test]
+    fn test_wide_spread_multi_level_grid_quotes_ladder_and_bbo_exit() {
+        // Reproduces 0x215df04b's io:PRL ladder: 6 levels per side when flat,
+        // and aggressive #1 front-of-queue reduce_only L0 exit when holding inventory!
+        let spec = sample_spec(VenueId::EntropyIo, "PRL", 3.00);
+        let mut cfg = io_cfg();
+        cfg.grid_levels = 6;
+        cfg.grid_start_bps = 16.0;
+        cfg.grid_step_bps = 18.0;
+        cfg.clip_notional_usd = 50.0;
+        cfg.max_sym_notional_usd = 450.0;
+        cfg.inv_skew_bps = 20.0;
+        cfg.step_inside_spread_bps = 1.0;
+        cfg.min_entry_spread_bps = 0.0;
+        let risk = v2_risk();
+
+        let mut sig = SymbolSignalState::default();
+        sig.on_self_mid_tick(100.0, 1_000, &cfg);
+        sig.on_self_mid_tick(100.0, 2_000, &cfg);
+        let bbo = sample_bbo(99.88, 100.12); // 24bp wide pre-IPO spread
+
+        // 1. Flat -> 6 monotonic bid levels & 6 monotonic ask levels
+        let d_flat = compute_quote(
+            3_000, &bbo, None, &spec, &sig, PositionView::default(),
+            0.0, false, false, &cfg, &risk,
+        );
+        assert_eq!(d_flat.status_note, "grid_quoting");
+        let b0 = d_flat.bid.expect("grid L0 bid");
+        let a0 = d_flat.ask.expect("grid L0 ask");
+        assert_eq!(d_flat.extra_bids.len(), 5, "expected 5 extra bid levels (6 total)");
+        assert_eq!(d_flat.extra_asks.len(), 5, "expected 5 extra ask levels (6 total)");
+        assert!(b0.price <= bbo.bid_px && d_flat.extra_bids[0].price < b0.price);
+        assert!(a0.price >= bbo.ask_px && d_flat.extra_asks[0].price > a0.price);
+
+        // 2. Caught a sweep Short @ 100.60 -> L0 Bid steps inside wide spread to take profit as Maker!
+        let short_pos = PositionView { qty: -1.5, avg_entry_px: 100.60, open_ts_ms: 4_000 };
+        let d_short = compute_quote(
+            5_000, &bbo, None, &spec, &sig, short_pos,
+            150.0, false, false, &cfg, &risk,
+        );
+        let exit_b = d_short.bid.expect("reducing L0 bid must exist");
+        assert!(exit_b.reduce_only);
+        assert!(d_short.extra_bids.is_empty(), "reducing side should keep clean L0 exit");
+        assert!(
+            exit_b.price > bbo.bid_px && exit_b.price < bbo.ask_px,
+            "grid reducing exit {} should step inside 24bp spread {}/{} to #1 front-of-queue",
+            exit_b.price, bbo.bid_px, bbo.ask_px
+        );
+        assert!(!d_short.extra_asks.is_empty(), "adding side keeps skewed outer ladder");
+    }
+
+    #[test]
+    fn test_external_leader_spike_tp_foq_after_sec() {
+        let spec = sample_spec(VenueId::HlMain, "PUMP", 1.50);
+        let mut cfg = spike_cfg();
+        cfg.spike_arm_bps = 12.0;
+        cfg.step_inside_spread_bps = 0.50;
+        cfg.exit_target_edge_bps = -2.0;
+        cfg.exit_tighten_start_sec = 3.0;
+        cfg.exit_tighten_full_sec = 14.0;
+        cfg.spike_tp_foq_after_sec = 8.0;
+        let risk = v2_risk();
+
+        let mut sig = SymbolSignalState::default();
+        sig.ratio_init = true;
+        sig.log_ratio_fast = 0.0;
+        sig.log_ratio_slow = 0.0;
+        // Long from 100.00; HL BBO moved up to 100.12/100.14 (+12bp), while Binance fair sits higher at 100.25
+        let hl_bbo = sample_bbo(100.12, 100.14);
+        let bn_bbo = sample_bbo(100.24, 100.26);
+        let long_pos = PositionView { qty: 1.5, avg_entry_px: 100.00, open_ts_ms: 1_000 };
+
+        // At hold_sec = 4s (< 8s): must still target Binance fair_exit (~100.23), NOT dump at HL BBO
+        let dec_early = compute_quote(5_000, &hl_bbo, Some(&bn_bbo), &spec, &sig, long_pos, 150.0, false, false, &cfg, &risk);
+        let ask_early = dec_early.ask.expect("early exit ask");
+        assert!(ask_early.price > 100.18, "before spike_tp_foq_after_sec, ask {} should wait near fair", ask_early.price);
+
+        // At hold_sec = 9s (>= 8s): profitable BBO should step down to #1 front-of-queue Maker (< 100.14, > 100.12)
+        let dec_late = compute_quote(10_000, &hl_bbo, Some(&bn_bbo), &spec, &sig, long_pos, 150.0, false, false, &cfg, &risk);
+        let ask_late = dec_late.ask.expect("late exit ask");
+        assert!(
+            ask_late.price > hl_bbo.bid_px && ask_late.price < hl_bbo.ask_px,
+            "after spike_tp_foq_after_sec, ask {} should step to #1 FOQ inside {}/{}",
+            ask_late.price, hl_bbo.bid_px, hl_bbo.ask_px
         );
     }
 }

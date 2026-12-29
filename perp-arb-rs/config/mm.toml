@@ -36,7 +36,7 @@ throttle_multiplier = 3.0
 
 [shadow]
 # Venue metadata for historical tape segments.
-replay_size_decimals = { ANTH = 3, DRAM = 2, NVDA = 3, SNDK = 4, ANT = 2, MON = 0, MORPHO = 1, SUPER = 0, VIRTUAL = 1, ZEC = 2, STRK = 1, PUMP = 0, LIT = 1, FOGO = 0, MOVE = 0, KBONK = 2, KPEPE = 2, ENA = 1, WLFI = 0, W = 1, PENGU = 0, BTC = 4, SOL = 2 }
+replay_size_decimals = { ANTH = 3, DRAM = 2, NVDA = 3, SNDK = 4, ANT = 2, MON = 0, MORPHO = 1, SUPER = 0, VIRTUAL = 1, ZEC = 2, STRK = 1, PUMP = 0, LIT = 1, FOGO = 0, MOVE = 0, PENDLE = 0, NEAR = 1, KBONK = 2, KPEPE = 0, ENA = 1, WLFI = 0, W = 1, PENGU = 0, BTC = 4, SOL = 2, PRL = 1, ANDURIL = 3, GPRO = 0, KLSH = 2, POLY = 2 }
 # Simulated Tokyo order placement latency (ms)
 order_latency_ms = 18
 # Realistic cancel in-flight latency (ms): orders remain exposed to adverse fills during cancel flight!
@@ -67,12 +67,12 @@ clip_notional_usd = 150.0
 max_sym_notional_usd = 450.0
 min_entry_spread_bps = 0.65
 min_half_spread_bps = 0.35
-edge_bps = 0.25
+edge_bps = 0.60
 vol_mult = 0.60
 step_inside_spread_bps = 2.5
-inv_skew_bps = 2.5
-exit_tighten_start_sec = 30.0
-exit_tighten_full_sec = 180.0
+inv_skew_bps = 5.0
+exit_tighten_start_sec = 12.0
+exit_tighten_full_sec = 90.0
 exit_urgency_extra_bps = 1.0
 soft_time_stop_sec = 0.0
 max_hold_sec = 0.0
@@ -81,14 +81,13 @@ exit_min_requote_ms = 400
 exit_deadband_bps = 0.60
 toxic_pull_bps = 0.90
 toxic_cooldown_ms = 2200
-post_fill_cooldown_ms = 1500
+post_fill_cooldown_ms = 3000
 max_dislocation_bps = 25.0
-min_requote_ms = 1100
-requote_deadband_bps = 1.00
+min_requote_ms = 2000
+requote_deadband_bps = 1.80
 basis_fast_halflife_sec = 25.0
 basis_slow_halflife_sec = 240.0
 symbols = [
-    "NVDA",
     "ANTH",
     "DRAM",
     "SNDK",
@@ -97,28 +96,71 @@ symbols = [
 ANTH = "ANT"
 
 # ------------------------------------------------------------------------------
-# Track 2: alt-spike (aligned to 0x7ec66f20 HL Main Event-Driven Burst Fade Maker)
+# Track 1b: io-grid (Shadow-only — aligned to 0x215df04b's io:PRL multi-level wide-spread grid!)
+# 0x215df04b earned 98% of his daily profit (+$65.71 / +28.4bp net!) on wide-spread pre-IPO
+# io:* books with a multi-level passive ladder + aggressive front-of-queue reducing L0 exit.
+# ------------------------------------------------------------------------------
+[track_io_grid]
+enabled = true
+spike_catcher = false
+grid_levels = 6
+grid_start_bps = 40.0
+grid_step_bps = 22.0
+clip_notional_usd = 50.0
+max_sym_notional_usd = 400.0
+hard_stop_loss_bps = 400.0
+min_entry_spread_bps = 0.0
+min_half_spread_bps = 15.0
+edge_bps = 2.0
+vol_mult = 0.80
+step_inside_spread_bps = 1.0
+inv_skew_bps = 25.0
+exit_tighten_start_sec = 20.0
+exit_tighten_full_sec = 180.0
+exit_urgency_extra_bps = 1.0
+soft_time_stop_sec = 0.0
+max_hold_sec = 0.0
+exit_min_requote_ms = 500
+exit_deadband_bps = 1.5
+toxic_pull_bps = 25.0
+toxic_cooldown_ms = 1500
+post_fill_cooldown_ms = 500
+max_dislocation_bps = 450.0
+min_requote_ms = 2000
+requote_deadband_bps = 6.0
+basis_fast_halflife_sec = 45.0
+basis_slow_halflife_sec = 300.0
+# Pruned illiquid pre-IPO bleeders (ANDURIL/KLSH/POLY lost -$38.65 over 24.8h; 0x215df04b only grids PRL)
+symbols = [
+    "PRL",
+]
+
+# ------------------------------------------------------------------------------
+# Track 2: alt-spike (aligned to 0x7ec66f20 HL Main Binance-Lead / HL-Lag Capture!)
 # Forensic alignment:
-#   - ZERO resting orders in quiet time (`spike_arm_bps = 12.0` -> `spike_standby`, 0 quota burn!)
-#   - Arms ONLY the fade side on >=12bp HL-vs-Binance sweep dislocation (joins spiked BBO >= fair + 8bp)
-#   - 300ms post-fill cooldown lets multi-tick sweeps layer 2-3 fade clips up to $450
-#   - Exact 2-tier time stops: 15s profit-lock (`upnl >= taker_fee`) + 30s hard Taker cut (`100% <= 31s`)
+#   - ZERO resting orders in quiet time (`spike_arm_bps = 10.0` -> `spike_standby`, 0 quota burn!)
+#   - `leader_lag_capture = true`: arms on BOTH HL thin-book sweeps AND Binance surges where HL lags!
+#   - Clears stale opposite-side toxic cooldown on leader reversal & steps to #1 front-of-queue PostOnly
+#   - Exits near live Binance fair value (+15..+35bp catch-up), with 15s profit-lock + 30s hard cut!
 # ------------------------------------------------------------------------------
 [track_alt]
 enabled = true
 spike_catcher = true
+leader_lag_capture = true
 clip_notional_usd = 150.0
 max_sym_notional_usd = 450.0
 min_entry_spread_bps = 0.0
 min_half_spread_bps = 2.0
-spike_entry_offset_bps = 8.0
+spike_entry_offset_bps = 6.0
 spike_arm_bps = 12.0
-spike_arm_ttl_ms = 8000
+spike_arm_ttl_ms = 2500
 soft_time_stop_sec = 15.0
 max_hold_sec = 30.0
-exit_target_edge_bps = -0.50
+hard_stop_loss_bps = 45.0
+spike_tp_foq_after_sec = 8.0
+exit_target_edge_bps = -2.0
 exit_urgency_extra_bps = 1.50
-exit_min_requote_ms = 350
+exit_min_requote_ms = 250
 exit_deadband_bps = 0.60
 edge_bps = 0.50
 vol_mult = 0.80
@@ -130,32 +172,31 @@ toxic_pull_bps = 6.5
 toxic_cooldown_ms = 2500
 post_fill_cooldown_ms = 300
 max_dislocation_bps = 120.0
-min_requote_ms = 400
-requote_deadband_bps = 1.5
+min_requote_ms = 200
+requote_deadband_bps = 2.0
 basis_fast_halflife_sec = 25.0
 basis_slow_halflife_sec = 240.0
-# Active high-volatility HL Main + Binance Futures pairs from 0x7ec66f20's live universe (0 idle quota burn!)
+# Top proven HL Main crypto winners from 0x7ec66f20 (+5.4bp to +30.6bp net after 1.2/4.0bp fees!)
 symbols = [
-    "ZEC",
-    "PUMP",
-    "LIT",
-    "STRK",
     "FOGO",
+    "PENDLE",
+    "STRK",
+    "NEAR",
+    "LIT",
+    "PUMP",
+    "KPEPE",
     "MON",
-    "SUPER",
     "MORPHO",
     "VIRTUAL",
-    "MOVE",
+    "VVV",
 ]
 
 # ------------------------------------------------------------------------------
-# Track 3: xyz-spike (aligned to 0x7ec66f20 HL xyz:* Growth Mode — 0.30bp Maker / 0.90bp Taker!)
-# 0x7ec66f20 earns 66% of total net profit on xyz:* Growth Mode (4.4x lower fee drag than HL Main!).
-# Self-anchored event-driven arming requires BOTH >=14bp dislocation vs clamped EMA AND >=8.4bp fast
-# <=3s jump in the same direction (blocks slow trends), with strict 15s lock + 30s hard time-stop!
+# Track 3: xyz-spike (PAUSED — blind self-EMA equities get hit hard on TradFi trend opens,
+# verified on BOTH our shadow -$23.94 AND 0x7ec66f20 -$445 on the exact same Monday morning!)
 # ------------------------------------------------------------------------------
 [track_xyz]
-enabled = true
+enabled = false
 spike_catcher = true
 clip_notional_usd = 150.0
 max_sym_notional_usd = 450.0
@@ -207,16 +248,19 @@ symbols = [
 [track_arcus]
 enabled = true
 spike_catcher = true
+leader_lag_capture = true
 clip_notional_usd = 100.0
 max_sym_notional_usd = 300.0
 min_entry_spread_bps = 0.0
 min_half_spread_bps = 2.0
-spike_entry_offset_bps = 8.0
+spike_entry_offset_bps = 6.0
 spike_arm_bps = 12.0
-spike_arm_ttl_ms = 8000
+spike_arm_ttl_ms = 2500
 soft_time_stop_sec = 15.0
 max_hold_sec = 30.0
-exit_target_edge_bps = -0.50
+hard_stop_loss_bps = 45.0
+spike_tp_foq_after_sec = 8.0
+exit_target_edge_bps = -2.0
 exit_urgency_extra_bps = 1.50
 exit_min_requote_ms = 400
 exit_deadband_bps = 0.60
@@ -253,16 +297,17 @@ symbols = [
 [track_bulk]
 enabled = true
 spike_catcher = true
+leader_lag_capture = true
 clip_notional_usd = 150.0
 max_sym_notional_usd = 450.0
 min_entry_spread_bps = 0.0
 min_half_spread_bps = 1.5
-spike_entry_offset_bps = 5.0
+spike_entry_offset_bps = 4.0
 spike_arm_bps = 8.0
-spike_arm_ttl_ms = 8000
+spike_arm_ttl_ms = 2500
 soft_time_stop_sec = 15.0
 max_hold_sec = 30.0
-exit_target_edge_bps = -0.30
+exit_target_edge_bps = -1.50
 exit_urgency_extra_bps = 1.50
 exit_min_requote_ms = 350
 exit_deadband_bps = 0.60
@@ -285,12 +330,12 @@ symbols = [
     "SOL",
 ]
 
-# Shadow-only A/B profile (conservative 0.5x alt sizing; aligned dislocation ceiling so 12bp spikes arm!)
+# Shadow-only A/B profile (aligned to cross-validated Dec 28+29 replay winner; keeps conservative 0.5x alt clip)
 [shadow.profile]
-io_edge_bps = 0.25
+io_edge_bps = 0.60
 io_step_inside_spread_bps = 2.50
-io_exit_start_sec = 30.0
-io_exit_full_sec = 180.0
+io_exit_start_sec = 12.0
+io_exit_full_sec = 90.0
 alt_size_fraction = 0.50
 # Event-driven spike arming replaces static flow gating across both Shadow and Live (`0` = disabled).
 alt_flow_window_sec = 0

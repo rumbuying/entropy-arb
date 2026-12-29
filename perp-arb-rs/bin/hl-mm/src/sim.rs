@@ -40,11 +40,13 @@ pub struct SimExecStats {
     pub alo_rejections: u64,
 }
 
-/// Per-symbol Shadow order book state (at most 1 resting Bid + 1 resting Ask).
+/// Per-symbol Shadow order book state (L0 Bid/Ask plus optional outer grid levels).
 #[derive(Debug, Default, Clone)]
 pub struct ShadowOrders {
     pub bid: Option<ShadowOrder>,
     pub ask: Option<ShadowOrder>,
+    pub extra_bids: Vec<ShadowOrder>,
+    pub extra_asks: Vec<ShadowOrder>,
     pub last_action_ms: i64,
     pub stats: SimExecStats,
     flow: VecDeque<(i64, Side, f64)>,
@@ -107,22 +109,35 @@ impl ShadowOrders {
     /// Initiate a realistic cancel with `cancel_latency_ms` in-flight window.
     /// Returns `true` if a cancel request was actually issued.
     pub fn request_cancel(&mut self, side: Side, now_ms: i64, cancel_latency_ms: i64) -> bool {
-        let slot = match side {
-            Side::Buy => &mut self.bid,
-            Side::Sell => &mut self.ask,
+        let mut issued = false;
+        let (slot, extras) = match side {
+            Side::Buy => (&mut self.bid, &mut self.extra_bids),
+            Side::Sell => (&mut self.ask, &mut self.extra_asks),
         };
-        let Some(ord) = slot.as_mut() else {
-            return false;
-        };
-        if ord.cancel_effective_at_ms.is_some() {
-            return false;
+        if let Some(ord) = slot.as_mut() {
+            if ord.cancel_effective_at_ms.is_none() {
+                if cancel_latency_ms <= 0 {
+                    *slot = None;
+                } else {
+                    ord.cancel_effective_at_ms = Some(now_ms + cancel_latency_ms);
+                }
+                issued = true;
+            }
         }
-        if cancel_latency_ms <= 0 {
-            *slot = None;
-        } else {
-            ord.cancel_effective_at_ms = Some(now_ms + cancel_latency_ms);
+        if !extras.is_empty() {
+            if cancel_latency_ms <= 0 {
+                extras.clear();
+                issued = true;
+            } else {
+                for ord in extras.iter_mut() {
+                    if ord.cancel_effective_at_ms.is_none() {
+                        ord.cancel_effective_at_ms = Some(now_ms + cancel_latency_ms);
+                        issued = true;
+                    }
+                }
+            }
         }
-        true
+        issued
     }
 
     /// Advance simulated order lifecycle against live BBO:
@@ -138,43 +153,38 @@ impl ShadowOrders {
         simulate_alo_reject: bool,
     ) -> u64 {
         let mut alo_rejs = 0u64;
-        if let Some(ord) = &mut self.bid {
+        let mut poll_one = |ord: &mut ShadowOrder| -> bool {
             if let Some(ct) = ord.cancel_effective_at_ms {
                 if now_ms >= ct {
-                    self.bid = None;
+                    return false;
                 }
             }
-        }
+            if !ord.alo_validated && now_ms - ord.placed_ts_ms >= order_latency_ms {
+                let crosses = match ord.side {
+                    Side::Buy => bbo.ask_px > 0.0 && ord.price >= bbo.ask_px - 1e-12,
+                    Side::Sell => bbo.bid_px > 0.0 && ord.price <= bbo.bid_px + 1e-12,
+                };
+                if simulate_alo_reject && crosses {
+                    self.stats.alo_rejections += 1;
+                    alo_rejs += 1;
+                    return false;
+                }
+                ord.alo_validated = true;
+            }
+            true
+        };
         if let Some(ord) = &mut self.bid {
-            if !ord.alo_validated && now_ms - ord.placed_ts_ms >= order_latency_ms {
-                if simulate_alo_reject && bbo.ask_px > 0.0 && ord.price >= bbo.ask_px - 1e-12 {
-                    self.bid = None;
-                    self.stats.alo_rejections += 1;
-                    alo_rejs += 1;
-                } else {
-                    ord.alo_validated = true;
-                }
-            }
-        }
-
-        if let Some(ord) = &mut self.ask {
-            if let Some(ct) = ord.cancel_effective_at_ms {
-                if now_ms >= ct {
-                    self.ask = None;
-                }
+            if !poll_one(ord) {
+                self.bid = None;
             }
         }
         if let Some(ord) = &mut self.ask {
-            if !ord.alo_validated && now_ms - ord.placed_ts_ms >= order_latency_ms {
-                if simulate_alo_reject && bbo.bid_px > 0.0 && ord.price <= bbo.bid_px + 1e-12 {
-                    self.ask = None;
-                    self.stats.alo_rejections += 1;
-                    alo_rejs += 1;
-                } else {
-                    ord.alo_validated = true;
-                }
+            if !poll_one(ord) {
+                self.ask = None;
             }
         }
+        self.extra_bids.retain_mut(|ord| poll_one(ord));
+        self.extra_asks.retain_mut(|ord| poll_one(ord));
         alo_rejs
     }
 
@@ -245,6 +255,81 @@ impl ShadowOrders {
             });
             action = true;
         }
+        // Reconcile optional outer multi-level grid orders (`extra_bids` / `extra_asks`) with calm
+        // outer deadband so deep ladder levels preserve queue priority and avoid request churn.
+        let outer_deadband = deadband.max(6.0);
+        for (side, targets, urgent) in [
+            (Side::Buy, &dec.extra_bids, dec.urgent_cancel_bid),
+            (Side::Sell, &dec.extra_asks, dec.urgent_cancel_ask),
+        ] {
+            let extras = match side {
+                Side::Buy => &mut self.extra_bids,
+                Side::Sell => &mut self.extra_asks,
+            };
+            if targets.is_empty() && extras.is_empty() {
+                continue;
+            }
+            if targets.is_empty() {
+                if !urgent && now - self.last_action_ms < min_ms {
+                    continue;
+                }
+                if cfg.cancel_latency_ms <= 0 {
+                    extras.clear();
+                    action = true;
+                } else {
+                    for o in extras.iter_mut() {
+                        if o.cancel_effective_at_ms.is_none() {
+                            o.cancel_effective_at_ms = Some(now + cfg.cancel_latency_ms);
+                            action = true;
+                        }
+                    }
+                }
+                continue;
+            }
+            if self.last_action_ms > 0 && now - self.last_action_ms < min_ms {
+                continue;
+            }
+            let active_count = extras.iter().filter(|o| o.cancel_effective_at_ms.is_none()).count();
+            let mut need_sync = active_count != targets.len();
+            if !need_sync {
+                for (o, t) in extras.iter().filter(|o| o.cancel_effective_at_ms.is_none()).zip(targets.iter()) {
+                    if needs_requote(o.price, o.qty, t, self.last_action_ms, now, min_ms, outer_deadband) {
+                        need_sync = true;
+                        break;
+                    }
+                }
+            }
+            if need_sync {
+                let mut next = Vec::with_capacity(targets.len());
+                for t in targets {
+                    let prev = extras.iter().find(|o| {
+                        o.cancel_effective_at_ms.is_none()
+                            && o.reduce_only == t.reduce_only
+                            && (o.price - t.price).abs() <= 1e-12
+                            && o.qty >= t.qty
+                    });
+                    let (queue, placed, validated) = prev
+                        .map(|o| (o.queue_ahead_qty, o.placed_ts_ms, o.alo_validated))
+                        .unwrap_or_else(|| (
+                            Self::estimate_queue_ahead(side, t.price, bbo, cfg.join_queue_fraction),
+                            now,
+                            false,
+                        ));
+                    next.push(ShadowOrder {
+                        side,
+                        price: t.price,
+                        qty: t.qty,
+                        reduce_only: t.reduce_only,
+                        placed_ts_ms: placed,
+                        queue_ahead_qty: queue,
+                        alo_validated: validated,
+                        cancel_effective_at_ms: None,
+                    });
+                }
+                *extras = next;
+                action = true;
+            }
+        }
         if action { self.last_action_ms = now; }
         (action, toxic)
     }
@@ -259,15 +344,18 @@ impl ShadowOrders {
         }
     }
 
-    /// A queue estimate may include a fractional lot, but an exchange fill cannot.
+    /// Conservative volume-capped matching across L0 and any outer grid levels on the hit side.
+    /// A single trade print can never fill more total base qty than `qty * cap` across ALL levels!
     #[allow(clippy::too_many_arguments)]
-    pub fn match_print(
+    pub fn match_print_all(
         &mut self, aggressor: Side, px: f64, qty: f64, trade_ts: i64, now: i64,
         spec: &InstrumentSpec, position: f64, cfg: &ShadowConfig,
-    ) -> Option<SimFill> {
+    ) -> Vec<SimFill> {
         self.cap_reductions(position, spec);
-        let fill = self.on_live_trade(aggressor, px, qty, trade_ts, now, cfg.order_latency_ms,
-            spec.maker_fee_bps, cfg.trade_through_cap_mult, Some(spec));
+        let fills = self.on_live_trade_all(
+            aggressor, px, qty, trade_ts, now, cfg.order_latency_ms,
+            spec.maker_fee_bps, cfg.trade_through_cap_mult, Some(spec),
+        );
         // Record after matching so a public print can never fill a quote it just enabled.
         if let Some((window, _)) = cfg.alt_flow.filter(|_| spec.venue == VenueId::HlMain) {
             let usd = px * qty;
@@ -276,52 +364,116 @@ impl ShadowOrders {
                 self.flow.push_back((now, aggressor, usd));
             }
         }
-        fill
+        fills
     }
 
+    /// A queue estimate may include a fractional lot, but an exchange fill cannot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn match_print(
+        &mut self, aggressor: Side, px: f64, qty: f64, trade_ts: i64, now: i64,
+        spec: &InstrumentSpec, position: f64, cfg: &ShadowConfig,
+    ) -> Option<SimFill> {
+        self.match_print_all(aggressor, px, qty, trade_ts, now, spec, position, cfg)
+            .into_iter()
+            .next()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_live_trade_all(
+        &mut self, aggressor: Side, px: f64, size: f64, trade_ts: i64, now: i64,
+        latency: i64, fee_bps: f64, cap: f64, spec: Option<&InstrumentSpec>,
+    ) -> Vec<SimFill> {
+        let mut out = Vec::new();
+        if !(px.is_finite() && px > 0.0 && size.is_finite() && size > 0.0) {
+            return out;
+        }
+        let mut rem_trade_vol = size;
+        let (slot, extras) = match aggressor {
+            Side::Sell => (&mut self.bid, &mut self.extra_bids),
+            Side::Buy => (&mut self.ask, &mut self.extra_asks),
+        };
+        let mut stats_delta = SimExecStats::default();
+        let mut try_match = |ord: &mut ShadowOrder| -> (Option<SimFill>, bool) {
+            if ord.cancel_effective_at_ms.is_some_and(|t| now >= t || trade_ts >= t) {
+                return (None, false);
+            }
+            if rem_trade_vol <= 1e-12 {
+                return (None, true);
+            }
+            let arrival = ord.placed_ts_ms + latency;
+            if now < arrival || trade_ts < arrival {
+                return (None, true);
+            }
+            let through = match aggressor {
+                Side::Sell => px < ord.price - 1e-12,
+                Side::Buy => px > ord.price + 1e-12,
+            };
+            let available = if through {
+                ord.queue_ahead_qty = 0.0;
+                if cap > 0.0 { rem_trade_vol * cap } else { ord.qty }
+            } else if (px - ord.price).abs() <= 1e-12 {
+                let ahead = ord.queue_ahead_qty.min(rem_trade_vol);
+                ord.queue_ahead_qty -= ahead;
+                rem_trade_vol - ahead
+            } else {
+                return (None, true);
+            };
+            let raw = available.min(ord.qty);
+            let qty = spec.map_or(raw, |sp| sp.floor_qty(raw));
+            if qty <= 1e-12 {
+                return (None, true);
+            }
+            let trigger = if ord.cancel_effective_at_ms.is_some() {
+                stats_delta.cancel_race_fills += 1;
+                "cancel_race"
+            } else if through {
+                stats_delta.trade_through_fills += 1;
+                "trade_through"
+            } else {
+                stats_delta.queue_fills += 1;
+                "queue_fill"
+            };
+            let fill = SimFill { side: ord.side, price: ord.price, qty, fee_bps, is_taker: false, trigger };
+            ord.qty -= qty;
+            if cap > 0.0 {
+                rem_trade_vol = (rem_trade_vol - qty / cap).max(0.0);
+            }
+            (Some(fill), ord.qty > 1e-12)
+        };
+
+        if let Some(ord) = slot.as_mut() {
+            let (fill, keep) = try_match(ord);
+            if let Some(f) = fill {
+                out.push(f);
+            }
+            if !keep {
+                *slot = None;
+            }
+        }
+        if !extras.is_empty() {
+            extras.retain_mut(|ord| {
+                let (fill, keep) = try_match(ord);
+                if let Some(f) = fill {
+                    out.push(f);
+                }
+                keep
+            });
+        }
+        self.stats.cancel_race_fills += stats_delta.cancel_race_fills;
+        self.stats.trade_through_fills += stats_delta.trade_through_fills;
+        self.stats.queue_fills += stats_delta.queue_fills;
+        out
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn on_live_trade(
         &mut self, aggressor: Side, px: f64, size: f64, trade_ts: i64, now: i64,
         latency: i64, fee_bps: f64, cap: f64, spec: Option<&InstrumentSpec>,
     ) -> Option<SimFill> {
-        if !(px.is_finite() && px > 0.0 && size.is_finite() && size > 0.0) { return None; }
-        let slot = match aggressor { Side::Sell => &mut self.bid, Side::Buy => &mut self.ask };
-        let ord = slot.as_mut()?;
-        if ord.cancel_effective_at_ms.is_some_and(|t| now >= t || trade_ts >= t) {
-            *slot = None;
-            return None;
-        }
-        let arrival = ord.placed_ts_ms + latency;
-        if now < arrival || trade_ts < arrival { return None; }
-        let through = match aggressor {
-            Side::Sell => px < ord.price - 1e-12,
-            Side::Buy => px > ord.price + 1e-12,
-        };
-        let available = if through {
-            ord.queue_ahead_qty = 0.0;
-            if cap > 0.0 { size * cap } else { ord.qty }
-        } else if (px - ord.price).abs() <= 1e-12 {
-            let ahead = ord.queue_ahead_qty.min(size);
-            ord.queue_ahead_qty -= ahead;
-            size - ahead
-        } else { return None };
-        let raw = available.min(ord.qty);
-        let qty = spec.map_or(raw, |sp| sp.floor_qty(raw));
-        if qty <= 1e-12 { return None; }
-        let trigger = if ord.cancel_effective_at_ms.is_some() {
-            self.stats.cancel_race_fills += 1;
-            "cancel_race"
-        } else if through {
-            self.stats.trade_through_fills += 1;
-            "trade_through"
-        } else {
-            self.stats.queue_fills += 1;
-            "queue_fill"
-        };
-        let fill = SimFill { side: ord.side, price: ord.price, qty, fee_bps, is_taker: false, trigger };
-        ord.qty -= qty;
-        if ord.qty <= 1e-12 { *slot = None; }
-        Some(fill)
+        self.on_live_trade_all(aggressor, px, size, trade_ts, now, latency, fee_bps, cap, spec)
+            .into_iter()
+            .next()
     }
 
     pub fn on_book_cross(
@@ -635,5 +787,34 @@ mod tests {
         assert_eq!(agg.cnt_5s, 2);
         assert_eq!(agg.open_cnt_5s, 1);
         assert!((agg.open_mean_5s() - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_multi_level_grid_sweep_is_strictly_volume_capped() {
+        let mut so = ShadowOrders::default();
+        so.bid = Some(ShadowOrder {
+            side: Side::Buy, price: 99.80, qty: 1.0, reduce_only: false,
+            placed_ts_ms: 1000, queue_ahead_qty: 0.0, alo_validated: true, cancel_effective_at_ms: None,
+        });
+        so.extra_bids = vec![
+            ShadowOrder {
+                side: Side::Buy, price: 99.60, qty: 1.0, reduce_only: false,
+                placed_ts_ms: 1000, queue_ahead_qty: 0.0, alo_validated: true, cancel_effective_at_ms: None,
+            },
+            ShadowOrder {
+                side: Side::Buy, price: 99.40, qty: 1.0, reduce_only: false,
+                placed_ts_ms: 1000, queue_ahead_qty: 0.0, alo_validated: true, cancel_effective_at_ms: None,
+            },
+        ];
+        // A single 1.4-unit sell sweeps down to 99.30 -> MUST fill L0 (1.0) + partial L1 (0.4) = 1.4 total,
+        // NEVER 3.0 across all 3 levels!
+        let fills = so.on_live_trade_all(Side::Sell, 99.30, 1.4, 1100, 1100, 18, 0.30, 1.0, None);
+        assert_eq!(fills.len(), 2);
+        assert!((fills[0].price - 99.80).abs() < 1e-9 && (fills[0].qty - 1.0).abs() < 1e-9);
+        assert!((fills[1].price - 99.60).abs() < 1e-9 && (fills[1].qty - 0.4).abs() < 1e-9);
+        assert!(so.bid.is_none());
+        assert_eq!(so.extra_bids.len(), 2);
+        assert!((so.extra_bids[0].qty - 0.6).abs() < 1e-9);
+        assert!((so.extra_bids[1].qty - 1.0).abs() < 1e-9);
     }
 }

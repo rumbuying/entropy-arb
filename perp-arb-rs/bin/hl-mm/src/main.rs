@@ -80,6 +80,7 @@ fn sym_key(venue: VenueId, sym: &str) -> String {
 fn track_cfg(cfg: &MmConfig, tk: TrackKind) -> &TrackConfig {
     match tk {
         TrackKind::IoMaker => &cfg.track_io,
+        TrackKind::IoGrid => &cfg.track_io_grid,
         TrackKind::AltSpike => &cfg.track_alt,
         TrackKind::XyzSpike => &cfg.track_xyz,
         TrackKind::ArcusSpike => &cfg.track_arcus,
@@ -358,10 +359,12 @@ async fn main() -> Result<()> {
     let mode_str = if is_live { "live" } else { "shadow" };
 
     info!(
-        "=== hl-mm v2.3 starting | mode={} | io_maker={}({}) | alt_spike={}({}) | xyz_spike={}({}) | arcus_spike={}({}) | bulk_maker={}({}) | strict_sim(cap={:.1},cancel_ms={},alo_rej={}) ===",
+        "=== hl-mm v2.4 starting | mode={} | io_maker={}({}) | io_grid={}({}) | alt_spike={}({}) | xyz_spike={}({}) | arcus_spike={}({}) | bulk_maker={}({}) | strict_sim(cap={:.1},cancel_ms={},alo_rej={}) ===",
         mode_str,
         cfg.track_io.enabled,
         cfg.track_io.symbols.len(),
+        cfg.track_io_grid.enabled,
+        cfg.track_io_grid.symbols.len(),
         cfg.track_alt.enabled,
         cfg.track_alt.symbols.len(),
         cfg.track_xyz.enabled,
@@ -404,21 +407,23 @@ async fn main() -> Result<()> {
     let (market_tx, mut market_rx) = mpsc::unbounded_channel::<MarketEvent>();
     let (private_tx, mut private_rx) = mpsc::unbounded_channel::<PrivateEvent>();
 
-    // Multi-venue Shadow-only public adapters (strictly read-only: NEVER instantiated in --live
-    // so co-located live `arb-bot` accounts on Arcus / Bulk are 100% isolated!).
+    // Multi-venue & multi-level Shadow-only tracks (strictly disabled in --live):
+    // - Arcus / Bulk: read-only isolation from co-located live `arb-bot`.
+    // - io_grid: multi-level grid requires multi-order Live OMS before enabling in --live.
+    let enable_io_grid_shadow = !is_live && cfg.track_io_grid.enabled && !cfg.track_io_grid.symbols.is_empty();
     let enable_arcus_shadow = !is_live && cfg.track_arcus.enabled && !cfg.track_arcus.symbols.is_empty();
     let enable_bulk_shadow = !is_live && cfg.track_bulk.enabled && !cfg.track_bulk.symbols.is_empty();
-    if is_live && (cfg.track_arcus.enabled || cfg.track_bulk.enabled) {
-        warn!("[hl-mm] ignoring track_arcus/track_bulk in --live mode (Shadow-only read-only tracks)");
+    if is_live && (cfg.track_io_grid.enabled || cfg.track_arcus.enabled || cfg.track_bulk.enabled) {
+        warn!("[hl-mm] ignoring track_io_grid/track_arcus/track_bulk in --live mode (Shadow-only tracks)");
     }
 
     // Instantiate adapters (ensure exactly ONE enabled HL maker adapter reports unified Spot USDC equity
     // so disabling track_io does not cause `--live` boot to see equity == 0 on a Unified Account!)
-    let io_reports_spot = cfg.track_io.enabled;
+    let io_reports_spot = cfg.track_io.enabled || enable_io_grid_shadow;
     let hlm_reports_spot = !io_reports_spot && cfg.track_alt.enabled;
     let xyz_reports_spot = !io_reports_spot && !hlm_reports_spot && cfg.track_xyz.enabled;
 
-    let io_adapter = if cfg.track_io.enabled {
+    let io_adapter = if cfg.track_io.enabled || enable_io_grid_shadow {
         Some(Arc::new(
             HyperliquidAdapter::new(
                 VenueId::EntropyIo,
@@ -536,51 +541,94 @@ async fn main() -> Result<()> {
     let mut leader_to_keys: HashMap<(VenueId, String), Vec<String>> = HashMap::new();
     let mut managed_syms_by_venue: HashMap<VenueId, HashSet<String>> = HashMap::new();
 
-    // Track 1: io-maker anchored to hl-xyz
+    // Track 1 (`io-maker`, anchored to `hl-xyz`) & Track 1b (`io-grid`, self-anchored multi-level wide-spread pre-IPO)
     if let Some(io) = &io_adapter {
-        let reqs: Vec<(String, Option<String>)> = cfg
-            .track_io
-            .symbols
-            .iter()
-            .map(|s| (s.to_uppercase(), None))
-            .collect();
+        let mut io_want: Vec<String> = Vec::new();
+        let mut io_seen: HashSet<String> = HashSet::new();
+        if cfg.track_io.enabled {
+            for s in &cfg.track_io.symbols {
+                let su = s.to_uppercase();
+                if io_seen.insert(su.clone()) {
+                    io_want.push(su);
+                }
+            }
+        }
+        if enable_io_grid_shadow {
+            for s in &cfg.track_io_grid.symbols {
+                let su = s.to_uppercase();
+                if io_seen.insert(su.clone()) {
+                    io_want.push(su);
+                }
+            }
+        }
+        let reqs: Vec<(String, Option<String>)> = io_want.iter().map(|s| (s.clone(), None)).collect();
         let io_loaded: HashSet<String> = io.load_markets(&reqs).await?.into_iter().collect();
-        for sym in &cfg.track_io.symbols {
-            let su = sym.to_uppercase();
-            let lsym = cfg
-                .track_io
-                .leader_overrides
-                .get(&su)
-                .map(|s| s.to_uppercase())
-                .unwrap_or_else(|| su.clone());
-            if io_loaded.contains(&su) && xyz_loaded.contains(&lsym) {
+        if cfg.track_io.enabled {
+            for sym in &cfg.track_io.symbols {
+                let su = sym.to_uppercase();
+                let lsym = cfg
+                    .track_io
+                    .leader_overrides
+                    .get(&su)
+                    .map(|s| s.to_uppercase())
+                    .unwrap_or_else(|| su.clone());
+                if io_loaded.contains(&su) && xyz_loaded.contains(&lsym) {
+                    let k = sym_key(VenueId::EntropyIo, &su);
+                    managed_syms_by_venue
+                        .entry(VenueId::EntropyIo)
+                        .or_default()
+                        .insert(su.clone());
+                    symbol_metas.insert(
+                        k.clone(),
+                        SymbolMeta {
+                            key: k.clone(),
+                            symbol: su.clone(),
+                            track: TrackKind::IoMaker,
+                            maker_venue: VenueId::EntropyIo,
+                            leader: Some((VenueId::HlXyz, lsym.clone())),
+                        },
+                    );
+                    leader_to_keys
+                        .entry((VenueId::HlXyz, lsym))
+                        .or_default()
+                        .push(k);
+                } else {
+                    warn!(
+                        "[track_io] skipping {} (io_loaded={} xyz_leader={} loaded={})",
+                        su,
+                        io_loaded.contains(&su),
+                        lsym,
+                        xyz_loaded.contains(&lsym)
+                    );
+                }
+            }
+        }
+        if enable_io_grid_shadow {
+            for sym in &cfg.track_io_grid.symbols {
+                let su = sym.to_uppercase();
                 let k = sym_key(VenueId::EntropyIo, &su);
-                managed_syms_by_venue
-                    .entry(VenueId::EntropyIo)
-                    .or_default()
-                    .insert(su.clone());
-                symbol_metas.insert(
-                    k.clone(),
-                    SymbolMeta {
-                        key: k.clone(),
-                        symbol: su.clone(),
-                        track: TrackKind::IoMaker,
-                        maker_venue: VenueId::EntropyIo,
-                        leader: Some((VenueId::HlXyz, lsym.clone())),
-                    },
-                );
-                leader_to_keys
-                    .entry((VenueId::HlXyz, lsym))
-                    .or_default()
-                    .push(k);
-            } else {
-                warn!(
-                    "[track_io] skipping {} (io_loaded={} xyz_leader={} loaded={})",
-                    su,
-                    io_loaded.contains(&su),
-                    lsym,
-                    xyz_loaded.contains(&lsym)
-                );
+                if symbol_metas.contains_key(&k) {
+                    warn!("[track_io_grid] skipping {} (already registered on track_io)", su);
+                    continue;
+                }
+                if io_loaded.contains(&su) {
+                    managed_syms_by_venue
+                        .entry(VenueId::EntropyIo)
+                        .or_default()
+                        .insert(su.clone());
+                    symbol_metas.insert(
+                        k.clone(),
+                        SymbolMeta {
+                            key: k,
+                            symbol: su,
+                            track: TrackKind::IoGrid,
+                            maker_venue: VenueId::EntropyIo,
+                            leader: None,
+                        },
+                    );
+                } else {
+                    warn!("[track_io_grid] skipping {} (not found on entropy-io)", su);
+                }
             }
         }
     }
@@ -1226,6 +1274,8 @@ async fn main() -> Result<()> {
                 if let Some(so) = shadow_orders.get_mut(key) {
                     so.bid = None;
                     so.ask = None;
+                    so.extra_bids.clear();
+                    so.extra_asks.clear();
                 }
                 let exec_px = match close_side {
                     Side::Sell => maker_bbo.bid_px,
@@ -1758,6 +1808,7 @@ async fn main() -> Result<()> {
 
         let tracks = vec![
             summarize_track(TrackKind::IoMaker),
+            summarize_track(TrackKind::IoGrid),
             summarize_track(TrackKind::AltSpike),
             summarize_track(TrackKind::XyzSpike),
             summarize_track(TrackKind::ArcusSpike),
@@ -1871,8 +1922,16 @@ async fn main() -> Result<()> {
                                 for k in mapped_keys {
                                     if let Some(meta) = symbol_metas.get(&k) {
                                         let tcfg = track_cfg(&cfg, meta.track);
+                                        let m_mid = books
+                                            .read()
+                                            .get(&(meta.maker_venue, meta.symbol.clone()))
+                                            .and_then(|bk| bk.bbo())
+                                            .map(|x| x.mid);
                                         if let Some(sig) = signals.get_mut(&k) {
-                                            sig.on_leader_tick(lm, now, tcfg);
+                                            let jump = sig.on_leader_tick(lm, now, tcfg);
+                                            if let Some(mm) = m_mid {
+                                                sig.on_leader_lag_check(mm, lm, jump, now, tcfg);
+                                            }
                                         }
                                         evaluate_symbol(
                                             &k, now, is_live, mode_str, &cfg, meta, &books, &specs,
@@ -1945,47 +2004,52 @@ async fn main() -> Result<()> {
                                     continue;
                                 };
                                 let position = ledgers.get(&mk).map_or(0.0, |l| l.qty);
-                                let fill_opt = shadow_orders.get_mut(&mk).and_then(|so| {
-                                    so.match_print(side, price, qty, ts_ms, now, &spec, position, &cfg.shadow)
-                                });
-                                if let Some(sf) = fill_opt {
+                                let fills = shadow_orders
+                                    .get_mut(&mk)
+                                    .map(|so| {
+                                        so.match_print_all(side, price, qty, ts_ms, now, &spec, position, &cfg.shadow)
+                                    })
+                                    .unwrap_or_default();
+                                if !fills.is_empty() {
                                     let tcfg = track_cfg(&cfg, meta.track);
-                                    if let Some(sig) = signals.get_mut(&mk) {
-                                        sig.record_fill_cooldown(sf.side, now, tcfg.post_fill_cooldown_ms);
-                                    }
-                                    if let Some(l) = ledgers.get_mut(&mk) {
-                                        let is_open = l.is_opening_fill(sf.side);
-                                        let (rpnl, fee_usd, hold_s) = l.apply_fill(
-                                            sf.side, sf.price, sf.qty, sf.fee_bps, sf.is_taker, now,
-                                        );
-                                        match sf.trigger {
-                                            "queue_fill" => l.queue_fills += 1,
-                                            "trade_through" => l.trade_through_fills += 1,
-                                            "cancel_race" => l.cancel_race_fills += 1,
-                                            _ => {}
+                                    for sf in fills {
+                                        if let Some(sig) = signals.get_mut(&mk) {
+                                            sig.record_fill_cooldown(sf.side, now, tcfg.post_fill_cooldown_ms);
                                         }
-                                        markouts.push(mk.clone(), sf.side, sf.price, now, is_open);
-                                        let _ = append_jsonl(
-                                            &fills_path,
-                                            &FillLogRecord {
-                                                ts_ms: now,
-                                                mode: mode_str,
-                                                track: meta.track.as_str(),
-                                                symbol: &meta.symbol,
-                                                venue: meta.maker_venue.as_str(),
-                                                side: if sf.side == Side::Buy { "BUY" } else { "SELL" },
-                                                price: sf.price,
-                                                qty: sf.qty,
-                                                notional_usd: sf.price * sf.qty,
-                                                fee_bps: sf.fee_bps,
-                                                fee_usd,
-                                                is_taker: sf.is_taker,
-                                                trigger: sf.trigger,
-                                                rpnl_usd: rpnl,
-                                                hold_sec: hold_s,
-                                                pos_after: l.qty,
-                                            },
-                                        );
+                                        if let Some(l) = ledgers.get_mut(&mk) {
+                                            let is_open = l.is_opening_fill(sf.side);
+                                            let (rpnl, fee_usd, hold_s) = l.apply_fill(
+                                                sf.side, sf.price, sf.qty, sf.fee_bps, sf.is_taker, now,
+                                            );
+                                            match sf.trigger {
+                                                "queue_fill" => l.queue_fills += 1,
+                                                "trade_through" => l.trade_through_fills += 1,
+                                                "cancel_race" => l.cancel_race_fills += 1,
+                                                _ => {}
+                                            }
+                                            markouts.push(mk.clone(), sf.side, sf.price, now, is_open);
+                                            let _ = append_jsonl(
+                                                &fills_path,
+                                                &FillLogRecord {
+                                                    ts_ms: now,
+                                                    mode: mode_str,
+                                                    track: meta.track.as_str(),
+                                                    symbol: &meta.symbol,
+                                                    venue: meta.maker_venue.as_str(),
+                                                    side: if sf.side == Side::Buy { "BUY" } else { "SELL" },
+                                                    price: sf.price,
+                                                    qty: sf.qty,
+                                                    notional_usd: sf.price * sf.qty,
+                                                    fee_bps: sf.fee_bps,
+                                                    fee_usd,
+                                                    is_taker: sf.is_taker,
+                                                    trigger: sf.trigger,
+                                                    rpnl_usd: rpnl,
+                                                    hold_sec: hold_s,
+                                                    pos_after: l.qty,
+                                                },
+                                            );
+                                        }
                                     }
                                     evaluate_symbol(
                                         &mk, now, is_live, mode_str, &cfg, &meta, &books, &specs,
@@ -2318,6 +2382,7 @@ async fn main() -> Result<()> {
                 let total_cycles: u64 = ledgers.values().map(|l| l.completed_cycles).sum();
                 let total_gross: f64 = ledgers.values().map(|l| (l.qty * l.last_maker_mid).abs()).sum();
                 let io_pnl: f64 = ledgers.values().filter(|l| l.track == TrackKind::IoMaker).map(|l| l.net_pnl_usd()).sum();
+                let io_grid_pnl: f64 = ledgers.values().filter(|l| l.track == TrackKind::IoGrid).map(|l| l.net_pnl_usd()).sum();
                 let alt_pnl: f64 = ledgers.values().filter(|l| l.track == TrackKind::AltSpike).map(|l| l.net_pnl_usd()).sum();
                 let xyz_pnl: f64 = ledgers.values().filter(|l| l.track == TrackKind::XyzSpike).map(|l| l.net_pnl_usd()).sum();
                 let arcus_pnl: f64 = ledgers.values().filter(|l| l.track == TrackKind::ArcusSpike).map(|l| l.net_pnl_usd()).sum();
@@ -2337,6 +2402,7 @@ async fn main() -> Result<()> {
                         gross_notional_usd: total_gross,
                         max_dd_usd: max_drawdown_usd,
                         io_pnl_usd: io_pnl,
+                        io_grid_pnl_usd: io_grid_pnl,
                         alt_pnl_usd: alt_pnl,
                         xyz_pnl_usd: xyz_pnl,
                         arcus_pnl_usd: arcus_pnl,

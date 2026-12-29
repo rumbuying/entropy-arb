@@ -22,6 +22,9 @@ FILLS_PATH = MM_LOGS / "fills.jsonl"
 EQUITY_PATH = MM_LOGS / "equity.jsonl"
 HTML_PATH = ROOT / "dashboard_mm" / "index.html"
 
+LAB_PAGE = HTML_PATH.with_name("actions.html")
+LAB_DATA = Path("/var/lib/entropy-mm-watch/dashboard.json")
+
 BIND_HOST = os.environ.get("MM_WEB_HOST", "127.0.0.1")
 BIND_PORT = int(os.environ.get("MM_WEB_PORT", "9104"))
 SERVICE_UNIT = "hl-mm-rs.service"
@@ -171,6 +174,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, HTML_PATH.read_bytes(), "text/html; charset=utf-8")
             else:
                 self._send(404, b"index.html missing", "text/plain; charset=utf-8")
+            return
+        if path in ("/actions", "/actions/", "/api/actions"):
+            api = path == "/api/actions"
+            try:
+                body = (LAB_DATA if api else LAB_PAGE).read_bytes()
+            except OSError:
+                self._send(503, b'{"error":"action observer unavailable"}', "application/json")
+                return
+            self._send(200, body, "application/json; charset=utf-8" if api else "text/html; charset=utf-8")
             return
         if path == "/api/state":
             portal = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("view") == ["portal"]
