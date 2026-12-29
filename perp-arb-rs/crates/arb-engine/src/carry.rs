@@ -1701,6 +1701,32 @@ pub fn merge_throttled_pool_safety_exits(
     }
 }
 
+/// The live fallback divides free collateral by the entire leg, including earlier fills.
+/// Only the new order consumes additional IM. Other legs without a liquidation price
+/// also rely on this pool's free collateral, so protect the largest of those legs.
+fn incremental_collateral_cap(
+    free_usd: f64,
+    pool_im_rate: f64,
+    existing_leg_usd: f64,
+    largest_other_synthetic_usd: f64,
+    min_liq_distance_pct: f64,
+) -> f64 {
+    if min_liq_distance_pct <= 0.0 {
+        return f64::INFINITY;
+    }
+    if !free_usd.is_finite() || !pool_im_rate.is_finite() || pool_im_rate <= 0.0
+        || !existing_leg_usd.is_finite() || existing_leg_usd < 0.0
+        || !largest_other_synthetic_usd.is_finite() || !min_liq_distance_pct.is_finite()
+    {
+        return 0.0;
+    }
+    let ratio = (min_liq_distance_pct + ENTRY_LIQ_HEADROOM_BUFFER_PCT) / 100.0;
+    // free - IM * add >= ratio * max(existing + add, largest_other)
+    let own_cap = (free_usd - ratio * existing_leg_usd) / (pool_im_rate + ratio);
+    let other_cap = (free_usd - ratio * largest_other_synthetic_usd) / pool_im_rate;
+    own_cap.min(other_cap).max(0.0)
+}
+
 /// Compute the maximum incremental per-leg notional (`<= desired_notional`) a venue can accept
 /// while guaranteeing post-open liquidation distance remains safely above `min_liq_distance_pct`
 /// (using default 20% IMR).
@@ -3948,7 +3974,7 @@ impl FundingCarryEngine {
 
         for (pos, reason, snap) in immediate_exits {
             warn!(
-                "[CARRY-SAFETY-EXIT] {} ({} S / {} L) TRIGGERED reason={} | short_move={:+.1}% long_move={:+.1}% min_liq_dist={:?}% min_free_margin={:?}%",
+                "[CARRY-SAFETY-EXIT] {} ({} S / {} L) TRIGGERED reason={} | short_move={:+.1}% long_move={:+.1}% min_liq_dist={:?}% min_free_margin={:?}% liq_venue={:?} margin_venue={:?} leg_usd={:.2}",
                 pos.symbol,
                 pos.short_venue,
                 pos.long_venue,
@@ -3957,6 +3983,9 @@ impl FundingCarryEngine {
                 snap.long_move_pct,
                 snap.min_liq_dist_pct.map(|x| (x * 10.0).round() / 10.0),
                 snap.min_venue_free_ratio.map(|x| (x * 1000.0).round() / 10.0),
+                snap.liq_distressed_venue,
+                snap.distressed_venue,
+                pos.notional_usd,
             );
             if self.shadow_mode {
                 continue;
@@ -4508,12 +4537,12 @@ impl FundingCarryEngine {
                     });
                 // Snapshot current per-pool gross & directional notionals so pre-entry checks can
                 // guarantee projected post-open cross-margin liq distance stays >= min_liq_distance_pct + 10%!
+                let active = self.state.lock().active_positions.clone();
                 let (pool_gross_ntl, pool_long_ntl, pool_short_ntl) = {
-                    let st = self.state.lock();
                     let mut gross: HashMap<VenueId, f64> = HashMap::new();
                     let mut longs: HashMap<VenueId, f64> = HashMap::new();
                     let mut shorts: HashMap<VenueId, f64> = HashMap::new();
-                    for p in &st.active_positions {
+                    for p in &active {
                         let sp = canonical_pool_venue(p.short_venue);
                         let lp = canonical_pool_venue(p.long_venue);
                         *gross.entry(sp).or_insert(0.0) += p.notional_usd;
@@ -4537,7 +4566,35 @@ impl FundingCarryEngine {
                         effective_initial_margin_rate(q.long_venue, l_lev),
                     )
                 };
-                let check_liq_pair = |rm: &RiskManager, ntl: f64| -> Result<(), &'static str> {
+                let existing_usd = existing_same_pair.as_ref().map_or(0.0, |p| p.notional_usd);
+                let collateral_cap = |rm: &RiskManager| {
+                    let shared = canonical_pool_venue(q.short_venue) == canonical_pool_venue(q.long_venue);
+                    let mut cap = f64::INFINITY;
+                    for (v, im) in [(q.short_venue, short_im_rate), (q.long_venue, long_im_rate)] {
+                        let pool = canonical_pool_venue(v);
+                        let mut largest_other = 0.0_f64;
+                        for p in &active {
+                            if p.symbol != q.symbol && [p.short_venue, p.long_venue].into_iter().any(|leg| {
+                                canonical_pool_venue(leg) == pool && rm.liq_price(leg, &p.symbol).is_none()
+                            }) {
+                                largest_other = largest_other.max(p.notional_usd.max(10.0));
+                            }
+                        }
+                        let pool_im = if shared { short_im_rate + long_im_rate } else { im };
+                        cap = cap.min(incremental_collateral_cap(
+                            rm.effective_free_collateral(v).unwrap_or(0.0),
+                            pool_im,
+                            existing_usd,
+                            largest_other,
+                            self.cfg.min_liq_distance_pct,
+                        ));
+                    }
+                    cap
+                };
+                let check_liq_pair = |rm: &RiskManager, ntl: f64, cap: f64| -> Result<(), &'static str> {
+                    if ntl > cap {
+                        return Err("low_post_open_liq_headroom");
+                    }
                     for (v, is_short, im_r) in [
                         (q.short_venue, true, short_im_rate),
                         (q.long_venue, false, long_im_rate),
@@ -4596,6 +4653,13 @@ impl FundingCarryEngine {
                 };
                 let gate = {
                     let rm = self.risk.lock();
+                    let cap = collateral_cap(&rm);
+                    if is_topup && target_notional > cap {
+                        info!(
+                            "[CARRY-TOPUP-LIMIT] {} ({} S / {} L) existing=${:.2} requested=${:.2} collateral_cap=${:.2}",
+                            q.symbol, q.short_venue, q.long_venue, existing_usd, target_notional, cap
+                        );
+                    }
                     let base_gate = rm
                         .can_open_carry_with_imr(
                             q.short_venue,
@@ -4606,7 +4670,7 @@ impl FundingCarryEngine {
                             short_im_rate,
                             long_im_rate,
                         )
-                        .and_then(|()| check_liq_pair(&rm, target_notional));
+                        .and_then(|()| check_liq_pair(&rm, target_notional, cap));
                     match base_gate {
                         Ok(()) => Ok(()),
                         Err(
@@ -4627,7 +4691,7 @@ impl FundingCarryEngine {
                             );
                             let scaled = max_liq_pair_ntl(
                                 &rm,
-                                scaled_margin,
+                                scaled_margin.min(cap),
                                 self.cfg.min_scaled_notional_usd,
                             );
                             if scaled >= self.cfg.min_scaled_notional_usd {
@@ -4641,7 +4705,7 @@ impl FundingCarryEngine {
                                     short_im_rate,
                                     long_im_rate,
                                 )
-                                .and_then(|()| check_liq_pair(&rm, target_notional))
+                                .and_then(|()| check_liq_pair(&rm, target_notional, cap))
                             } else {
                                 Err(why)
                             }
@@ -10316,6 +10380,41 @@ mod tests {
         assert_eq!(act_noise, LeaderMakerAction::Hold);
         let (act_dis, _) = eval_carry_maker_leader_action(Side::Sell, 100.0, 100.10, 3000, 0.0, 0.0, 5);
         assert_eq!(act_dis, LeaderMakerAction::Hold);
+    }
+
+    #[test]
+    fn topup_headroom_uses_merged_leg_but_only_charges_incremental_im() {
+        // Recorded leg amounts and rounded guard readings. Reconstruct the collateral
+        // consistent with a synthetic reading, not an exchange account snapshot.
+        for (held, add, distance, gross, longs) in [
+            (139.8, 129.6, 29.9, 429.6, 239.6), // PENGU
+            (99.8, 169.8, 27.8, 289.8, 99.8),   // PUMP
+        ] {
+            let after = (held + add) * distance / 100.0;
+            let free = after + 0.20 * add;
+            // The old incremental-only gate allowed both fills.
+            assert!(check_post_open_liq_headroom(
+                VenueId::Backpack, 162.0, free, gross, longs, add, 30.0,
+            ).is_ok());
+            let cap = incremental_collateral_cap(free, 0.20, held, 0.0, 30.0);
+            assert!(cap < add);
+            assert!(((free - 0.20 * cap) / (held + cap) - 0.40).abs() < 1e-9);
+            let scaled = max_notional_for_liq_headroom(
+                VenueId::Backpack, 162.0, free, gross, longs, cap, 100.0, 30.0,
+            );
+            assert!(scaled == 0.0 || (scaled >= 100.0 && (free - 0.20 * scaled) / (held + scaled) >= 0.40));
+        }
+    }
+
+    #[test]
+    fn collateral_cap_protects_pool_neighbors_and_shared_margin() {
+        let cap = incremental_collateral_cap;
+        assert!((cap(120.0, 0.2, 0.0, 0.0, 30.0) - 200.0).abs() < 1e-9);
+        assert!((cap(120.0, 0.2, 0.0, 275.0, 30.0) - 50.0).abs() < 1e-9);
+        assert!((cap(120.0, 0.4 + 0.4, 60.0, 0.0, 30.0) - 80.0).abs() < 1e-9);
+        assert_eq!(cap(40.0, 0.2, 100.0, 0.0, 30.0), 0.0);
+        assert_eq!(cap(f64::NAN, 0.2, 100.0, 0.0, 30.0), 0.0);
+        assert!(cap(40.0, 0.2, 100.0, 0.0, 0.0).is_infinite());
     }
 
     #[test]
