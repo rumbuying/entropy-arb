@@ -43,11 +43,24 @@ pub fn is_lighter_venue(v: VenueId) -> bool {
     matches!(v, VenueId::LighterMain | VenueId::LighterRh)
 }
 
+/// Extra implicit latency-slippage penalty (bps) incurred when using a slow venue as the Taker hedge leg.
+/// Measured live Tokyo median hedge latencies: Arcus ~766ms (-6.7bp RT basis), HIP-3 (`hl:io`/`hl:xyz`) ~750ms.
+/// Adding this to the venue's Maker savings biases `choose_maker_leg_with_impact` to rest slow venues
+/// passively as Maker and send instant Taker hedges to faster venues.
+#[inline]
+fn slow_hedge_latency_penalty_bps(v: VenueId) -> f64 {
+    match v {
+        VenueId::Arcus => 2.5,
+        VenueId::EntropyIo | VenueId::HlXyz => 2.0,
+        _ => 0.0,
+    }
+}
+
 /// Choose which leg should execute as passive Maker ALO (`Some(true)` = short leg, `Some(false)` = long leg),
-/// optimizing for total avoided execution cost = `(taker_fee - maker_fee) + taker_vwap_impact + 0.5 * spread`.
-/// This ensures thin books (e.g. PopDEX / Arcus with multi-level sweep impact) are ALWAYS the passive Maker leg
-/// while deep books (e.g. Hyperliquid / Lighter) absorb the instant Taker hedge!
-/// NEVER picks Lighter (`LighterMain` / `LighterRh`) so shared Lighter Nonce/RPM with `perp-vol-rs` stays clean.
+/// optimizing for total avoided execution cost = `(taker_fee - maker_fee) + taker_vwap_impact + 0.5 * spread + slow_hedge_penalty`.
+/// This ensures thin/slow books (e.g. PopDEX / Arcus / HIP-3) are ALWAYS the passive Maker leg
+/// while deep fast books (e.g. Hyperliquid / Lighter / Bulk) absorb the instant Taker hedge!
+/// NEVER picks Lighter (`LighterMain` / `LighterRh`) since Lighter adapters are dedicated Taker hedges.
 #[allow(clippy::too_many_arguments)]
 pub fn choose_maker_leg_with_impact(
     short_venue: VenueId,
@@ -70,10 +83,12 @@ pub fn choose_maker_leg_with_impact(
         (true, true) => {
             let s_save = (short_taker_fee_bps - short_maker_fee_bps).max(0.0)
                 + short_taker_impact_bps.max(0.0)
-                + 0.5 * short_spread_bps.max(0.0);
+                + 0.5 * short_spread_bps.max(0.0)
+                + slow_hedge_latency_penalty_bps(short_venue);
             let l_save = (long_taker_fee_bps - long_maker_fee_bps).max(0.0)
                 + long_taker_impact_bps.max(0.0)
-                + 0.5 * long_spread_bps.max(0.0);
+                + 0.5 * long_spread_bps.max(0.0)
+                + slow_hedge_latency_penalty_bps(long_venue);
             if (s_save - l_save).abs() > 0.25 {
                 Some(s_save > l_save)
             } else {
@@ -2120,6 +2135,15 @@ pub fn score_carry_pair_with_exec_impact_and_pool(
     } else if !basis_hybrid_ok && hist_apr < cfg.min_hist_apr_pct {
         eligible = false;
         reason = format!("hist_apr<{:.0}%", cfg.min_hist_apr_pct);
+    } else if !basis_hybrid_ok
+        && cfg.min_hist72_apr_pct > 0.0
+        && short_f.has_hist
+        && long_f.has_hist
+        && hist72 < cfg.min_hist72_apr_pct
+        && !(hist24 >= 80.0 && hist72 >= 0.0)
+    {
+        eligible = false;
+        reason = format!("hist72<{:.0}%", cfg.min_hist72_apr_pct);
     } else if hard_bleed_breach {
         eligible = false;
         reason = format!(
@@ -2148,6 +2172,13 @@ pub fn score_carry_pair_with_exec_impact_and_pool(
     {
         eligible = false;
         reason = format!("high_fee({:.1}bp)", roundtrip_fee_bps);
+    } else if !basis_hybrid_ok
+        && cfg.min_hist72_apr_pct > 0.0
+        && roundtrip_fee_bps > MAX_DEFAULT_RT_FEE_BPS
+        && payback_hours > eff_max_payback_h.min(18.0)
+    {
+        eligible = false;
+        reason = format!("high_fee_pb>{:.0}h", eff_max_payback_h.min(18.0));
     } else if payback_hours > eff_max_payback_h {
         eligible = false;
         reason = format!("payback>{:.0}h", eff_max_payback_h);
@@ -2407,9 +2438,21 @@ pub fn evaluate_carry_exit(
         }
     }
 
+    // Structural positive entry-basis offset & long-stuck zombie relaxation:
+    // If a position captured a wide structural positive basis at entry (e.g. ZRO +15.3bp, PUMP +24.1bp),
+    // evaluating raw single-leg `exit_basis >= -4bp` falsely demands an extra +15..20bp windfall just to exit!
+    let entry_credit = pos.entry_basis_bps.clamp(0.0, 20.0);
+    let stale_zombie_relax_bps =
+        if held_hours > 84.0 && live_spread_apr <= 1.5 && hist24_spread_apr <= 3.0 {
+            ((held_hours - 84.0) / 24.0 * 3.0).clamp(0.0, 15.0)
+        } else {
+            0.0
+        };
+
     // 3. Soft decay exit: respects minimum hold period (1.5x for high-fee >= 10bp RT pairs like
     //    hl-main<->arcus to prevent premature fee churn) AND refuses to lock in a net loss
-    //    (< -2bp total_exit_net_bps) or dump into a hostile exit basis (< -6bp) while funding is
+    //    (< -2bp total_exit_net_bps) or dump into a hostile exit basis (< -4bp, unless strong >=10bp
+    //    positive entry basis already keeps round-trip gross basis >= 0bp) while funding is
     //    NOT meaningfully inverted (>= -5% APR, capped at 72h so zombie capital is eventually freed).
     let eff_min_hold = if pos.roundtrip_fee_bps >= 10.0 {
         cfg.min_hold_hours * 1.5
@@ -2420,8 +2463,10 @@ pub fn evaluate_carry_exit(
         && live_spread_apr < cfg.exit_apr_pct
         && hist24_spread_apr < cfg.exit_apr_pct
     {
+        let hostile_exit =
+            exit_basis_bps < -4.0 && !(pos.entry_basis_bps >= 10.0 && gross_basis_mtm_bps >= 0.0);
         let loss_guard_block = live_spread_apr >= -5.0
-            && (total_exit_net_bps < -2.0 || exit_basis_bps < -4.0)
+            && (total_exit_net_bps < -2.0 || hostile_exit)
             && held_hours < 72.0;
         if !loss_guard_block {
             return ExitDecision::Exit("apr_decay");
@@ -2439,7 +2484,8 @@ pub fn evaluate_carry_exit(
         && hist24_spread_apr < STALE_LIVE_MAX_HIST24_APR
         && pos.stale_live_streak >= STALE_LIVE_REQUIRED_STREAK
         && (exit_basis_bps >= STALE_LIVE_MIN_EXIT_BASIS_BPS
-            || net_basis_pnl_bps >= STALE_LIVE_MIN_NET_BASIS_BPS)
+            || net_basis_pnl_bps >= STALE_LIVE_MIN_NET_BASIS_BPS
+            || (pos.entry_basis_bps >= 10.0 && gross_basis_mtm_bps >= 0.0))
     {
         let deep_loss_block =
             live_spread_apr >= -5.0 && total_exit_net_bps < -2.0 && held_hours < 72.0;
@@ -2449,14 +2495,20 @@ pub fn evaluate_carry_exit(
     }
 
     // 3c. Long-stale zombie escape: frees dead zero-APR capital trapped by `loss_guard_block`
-    //     (e.g. ZRO 0.0% APR for 39h+ with streak >= 72) instead of locking slots/margin until 72h.
-    //     Requires tight Maker-assisted exit basis (>= -6bp) — 0% APR costs 0bp/hr to wait patiently!
+    //     (e.g. ZRO 0.0% APR for 39h+ with streak >= 72) instead of locking slots/margin indefinitely.
+    //     For >= 48h zombies, accounts for positive structural `entry_credit` and gradual >84h
+    //     opportunity-cost relaxation (3bp/day, max 15bp) so structural spread offsets can't trap a slot forever!
+    let zombie_min_exit = if held_hours >= 48.0 {
+        (-6.0 - entry_credit - stale_zombie_relax_bps).max(-30.0)
+    } else {
+        -6.0
+    };
     if cfg.zombie_exit_min_streak > 0
         && held_hours >= cfg.zombie_exit_min_hours
         && live_spread_apr <= 1.5
         && hist24_spread_apr <= 2.0
         && pos.stale_live_streak >= cfg.zombie_exit_min_streak
-        && exit_basis_bps >= -6.0
+        && exit_basis_bps >= zombie_min_exit
     {
         let has_strong_alt = best_alt
             .map(|a| a.score_apr_pct >= 30.0 && a.hist_apr_pct >= 25.0)
@@ -2466,21 +2518,45 @@ pub fn evaluate_carry_exit(
         }
     }
 
-    // 4. Cost-aware smart rotation: ONLY rotate when portfolio is full, current position has
-    //    decayed (< 10% APR), closing now is strictly net-profitable (accrued funding + round-trip
-    //    net basis > 0bp — never realize a loss just to chase another pair!), exit basis is clean
-    //    (>= -4bp), replacement has durable historical APR (>= 25%), AND switching cost pays back
-    //    <= max_payback_hours.
-    if portfolio_full && held_hours >= (cfg.min_hold_hours * 2.0).max(16.0) {
-        let cur_eff_apr = live_spread_apr.max(hist24_spread_apr);
-        if cur_eff_apr < SMART_ROT_MAX_CUR_APR
-            && exit_basis_bps >= SMART_ROT_MIN_EXIT_BASIS_BPS
-            && total_exit_net_bps > SMART_ROT_MIN_NET_PROFIT_BPS
-        {
+    // 3d. Tiny dust stub cleanup (e.g. $28 CRWV partial-fill stub stuck for days occupying a full slot):
+    //     Once held >= 24h and live APR cooled below entry bar, cleanly unwind tiny stubs (<50% of min_scaled)
+    //     via patient Maker close to reclaim the full slot for $450+ candidates.
+    let stub_cap = (cfg.min_scaled_notional_usd * 0.5).clamp(35.0, 60.0);
+    if pos.notional_usd > 0.0
+        && pos.notional_usd < stub_cap
+        && held_hours >= 24.0
+        && live_spread_apr < cfg.min_entry_apr_pct
+        && (total_exit_net_bps >= -5.0 || held_hours >= 72.0)
+    {
+        return ExitDecision::Exit("dust_stub_cleanup");
+    }
+
+    // 4. Cost-aware smart rotation: rotate when slots OR shared margin pools are full, current position has
+    //    decayed (< 10% effective APR; weights live heavily after >= 60m continuous collapse so lagging 24h avg
+    //    doesn't lock dead 0%/negative positions!), closing is net-profitable (or cutting sustained <= -10% bleed),
+    //    exit basis is clean (accounting for >=10bp structural positive entry basis), replacement has durable
+    //    historical APR (>= 25%), AND switching cost pays back <= max_payback_hours.
+    let rot_min_hold = cfg.min_hold_hours.max(16.0);
+    if portfolio_full && held_hours >= rot_min_hold {
+        let cur_eff_apr = if live_spread_apr < stale_live_apr && pos.stale_live_streak >= 12 {
+            0.75 * live_spread_apr + 0.25 * hist24_spread_apr
+        } else {
+            live_spread_apr.max(hist24_spread_apr)
+        };
+        let rot_basis_ok = exit_basis_bps >= SMART_ROT_MIN_EXIT_BASIS_BPS
+            || (pos.entry_basis_bps >= 10.0 && gross_basis_mtm_bps >= 0.0);
+        let rot_net_ok = total_exit_net_bps > SMART_ROT_MIN_NET_PROFIT_BPS
+            || (live_spread_apr <= -10.0 && pos.stale_live_streak >= 12 && total_exit_net_bps >= -3.0);
+        if cur_eff_apr < SMART_ROT_MAX_CUR_APR && rot_basis_ok && rot_net_ok {
             if let Some(alt) = best_alt {
                 let apr_gain = alt.score_apr_pct - cur_eff_apr;
                 if apr_gain >= 35.0 && alt.hist_apr_pct >= 25.0 {
-                    let exit_cost_bps = (0.5 * pos.roundtrip_fee_bps - exit_basis_bps).max(0.0);
+                    let eff_exit_basis = if pos.entry_basis_bps >= 10.0 {
+                        (exit_basis_bps + entry_credit).min(exit_basis_bps.max(0.0))
+                    } else {
+                        exit_basis_bps
+                    };
+                    let exit_cost_bps = (0.5 * pos.roundtrip_fee_bps - eff_exit_basis).max(0.0);
                     let enter_cost_bps = (alt.roundtrip_fee_bps - alt.entry_basis_bps).max(0.0);
                     let switch_cost_bps = exit_cost_bps + enter_cost_bps;
                     let hourly_gain_bps = apr_gain * 100.0 / HOURS_PER_YEAR;
@@ -2592,6 +2668,36 @@ pub const SOFT_CLOSE_MAX_HEDGE_IMPACT_BPS: f64 = 4.0;
 pub fn should_defer_soft_close_thin_book(reason: &str, hedge_impact_bps: f64) -> bool {
     !is_emergency_exit_reason(reason)
         && (!hedge_impact_bps.is_finite() || hedge_impact_bps > SOFT_CLOSE_MAX_HEDGE_IMPACT_BPS)
+}
+
+/// Profit- and staleness-aware thin-book close gate:
+/// - `basis_take_profit` whose L2-VWAP-adjusted `net_basis_pnl_bps` STILL clears `take_profit_basis_bps`
+///   allows up to `12.0bp` L2 impact (prevents KIOXIA +33bp TP from being blocked 431x by a 5.9bp book!).
+/// - `low_apr_take_profit` with `>= +4bp` net basis allows up to `8.0bp`.
+/// - `dust_stub_cleanup` allows up to `10.0bp`; `apr_decay_zombie` and `>= 96h` decayed zombies allow `8.0bp`.
+/// - Ordinary soft exits remain strictly capped at `SOFT_CLOSE_MAX_HEDGE_IMPACT_BPS` (`4.0bp`).
+pub fn should_defer_soft_close_thin_book_with_edge(
+    reason: &str,
+    hedge_impact_bps: f64,
+    net_basis_pnl_bps: f64,
+    take_profit_basis_bps: f64,
+    held_hours: f64,
+) -> bool {
+    if is_emergency_exit_reason(reason) {
+        return false;
+    }
+    if !hedge_impact_bps.is_finite() {
+        return true;
+    }
+    let max_imp = match reason {
+        "basis_take_profit" if net_basis_pnl_bps >= take_profit_basis_bps => 12.0,
+        "low_apr_take_profit" if net_basis_pnl_bps >= 4.0 => 8.0,
+        "dust_stub_cleanup" => 10.0,
+        "apr_decay_zombie" => 8.0,
+        "apr_decay" | "apr_decay_live" if held_hours >= 96.0 => 8.0,
+        _ => SOFT_CLOSE_MAX_HEDGE_IMPACT_BPS,
+    };
+    hedge_impact_bps > max_imp
 }
 
 /// Returns `true` when a partial Maker fill is still too small to hedge immediately
@@ -2834,6 +2940,14 @@ pub fn soft_close_min_basis_bps(
     held_hours: f64,
     est_cum_funding_bps: f64,
 ) -> f64 {
+    let entry_credit = pos.entry_basis_bps.clamp(0.0, 20.0);
+    let stale_zombie_relax =
+        if held_hours > 84.0 && pos.last_live_apr_pct <= 1.5 && pos.last_hist24_apr_pct <= 3.0 {
+            ((held_hours - 84.0) / 24.0 * 3.0).clamp(0.0, 15.0)
+        } else {
+            0.0
+        };
+
     if reason == "basis_take_profit" {
         return (cfg.take_profit_basis_bps - 3.0) + pos.roundtrip_fee_bps - pos.entry_basis_bps;
     }
@@ -2846,45 +2960,67 @@ pub fn soft_close_min_basis_bps(
         let mtm_floor = -pos.entry_basis_bps - 2.5;
         return profit_floor.max(mtm_floor).max(-2.5);
     }
+    if reason == "dust_stub_cleanup" {
+        return (-6.0 - entry_credit).max(-20.0);
+    }
     if reason == "smart_rotation" {
         let breakeven_basis = pos.roundtrip_fee_bps - pos.entry_basis_bps - est_cum_funding_bps;
-        return breakeven_basis.max(SMART_ROT_MIN_EXIT_BASIS_BPS - 1.0);
+        let struct_floor = if pos.entry_basis_bps >= 10.0 {
+            (SMART_ROT_MIN_EXIT_BASIS_BPS - 1.0 - entry_credit).max(-25.0)
+        } else {
+            SMART_ROT_MIN_EXIT_BASIS_BPS - 1.0
+        };
+        return breakeven_basis.max(struct_floor);
     }
     // Funding flips are NOT liquidation emergencies: paying 0.1–0.6 bp/hr while waiting for basis
-    // convergence beats dumping at -15..-30bp! Scale floor gently with negative bleed severity:
+    // convergence beats dumping at -15..-30bp! Scale floor gently with negative bleed severity
+    // while crediting 75% of any positive structural entry basis so inverted positions don't stall:
     if matches!(reason, "funding_flip" | "funding_flip_severe") {
-        return if pos.last_live_apr_pct > -25.0 {
+        let base = if pos.last_live_apr_pct > -25.0 {
             -2.5
         } else if pos.last_live_apr_pct > -60.0 {
             -4.5
         } else {
             -7.0
         };
+        return (base - 0.75 * entry_credit).max(-25.0);
     }
-    // Zero-APR zombie costs ~0bp/hr to wait -> never dump wider than -5bp (targets -2bp)
+    // Zero-APR zombie costs ~0bp/hr initially -> never dump wider than -5bp before 48h;
+    // after >=48h credit positive structural entry basis & gradual >84h opportunity-cost relaxation
+    // so structural cross-venue spread offsets (e.g. ZRO +15.3bp entry / -24.7bp exit) never lock a slot forever!
     if reason == "apr_decay_zombie" {
-        return -5.0;
+        let extra = if held_hours >= 48.0 {
+            entry_credit + stale_zombie_relax
+        } else {
+            0.0
+        };
+        return (-5.0 - extra).max(-30.0);
     }
     // apr_decay / apr_decay_live patient stepped floor by bleeding severity:
-    // - Non-inverted (>= -5% APR) & < 72h: net exit >= -2bp, floor capped at -2.0bp (targets 0bp!);
-    // - Non-inverted (>= -5% APR) & >= 72h: -4.0bp (never dump a non-bleeding old leg at -11bp!);
-    // - Mildly negative (-15% <= APR < -5%): -3.0bp (targets 0.0bp);
-    // - Moderately negative (-30% < APR < -15%): -5.0bp (targets -2.0bp);
-    // - Deeply negative (<= -30% APR): -7.0bp (targets -4.0bp).
+    // - Non-inverted (>= -5% APR) & < 72h: net exit >= -2bp, floor capped at -2.0bp (or -2 - entry_credit for >=10bp structural entry);
+    // - Non-inverted (>= -5% APR) & >= 72h: -4.0bp minus positive entry credit & >84h zombie relaxation (capped at -30bp);
+    // - Mildly negative (-15% <= APR < -5%): -3.0bp (minus 75% positive entry credit);
+    // - Moderately negative (-30% < APR < -15%): -5.0bp (minus 75% positive entry credit);
+    // - Deeply negative (<= -30% APR): -7.0bp (minus 75% positive entry credit).
     if pos.last_live_apr_pct >= -5.0 {
         if held_hours < 72.0 {
             let net_floor_basis =
                 -2.0 + pos.roundtrip_fee_bps - pos.entry_basis_bps - est_cum_funding_bps;
-            net_floor_basis.max(-2.0)
+            let struct_floor = if pos.entry_basis_bps >= 10.0 {
+                (-2.0 - entry_credit).max(-25.0)
+            } else {
+                -2.0
+            };
+            net_floor_basis.max(struct_floor)
         } else {
-            -4.0
+            (-4.0 - entry_credit - stale_zombie_relax).max(-30.0)
         }
     } else if pos.last_live_apr_pct >= -15.0 {
-        -3.0
+        (-3.0 - 0.75 * entry_credit).max(-25.0)
     } else if pos.last_live_apr_pct > -30.0 {
-        -5.0
+        (-5.0 - 0.75 * entry_credit).max(-25.0)
     } else {
-        -7.0
+        (-7.0 - 0.75 * entry_credit).max(-25.0)
     }
 }
 
@@ -3090,7 +3226,7 @@ pub struct FundingCarryEngine {
     shutdown_rx: Mutex<Option<watch::Receiver<bool>>>,
 }
 
-const CARRY_MAKER_MAX_LEADER_REQUOTES: u32 = 5;
+const CARRY_MAKER_MAX_LEADER_REQUOTES: u32 = 8;
 const CARRY_MAKER_FAST_CHASE_MIN_AGE_MS: u64 = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4134,15 +4270,14 @@ impl FundingCarryEngine {
         // Populate 24h/72h history for needed (venue, symbol) pairs (cached 15 min)
         let enriched = self.enrich_with_history(live_map, &need_hist, now).await;
 
-        // Score all candidate pairs across live WS orderbooks (USD-normalized for PopDEX USDT FX)
+        // Score ALL eligible venue pairs per candidate (or best ineligible pair for dashboard visibility)
+        // so congested pools (e.g. HL/Backpack/Bulk) never starve idle pools (PopDEX/Arcus/Lighter)!
         let mut all_quotes: Vec<CarryCandidateQuote> = Vec::new();
         for c in &self.cfg.candidates {
             if self.excluded_symbols.contains(&c.symbol.to_uppercase()) {
                 continue;
             }
-            if let Some(best) = self.best_pair_for_candidate(c, &enriched, usdt_fx) {
-                all_quotes.push(best);
-            }
+            all_quotes.extend(self.all_pairs_for_candidate(c, &enriched, usdt_fx));
         }
         // Rank candidates with dynamic capital-pool balance bonus (favouring idle pools over congested ones)
         let pool_free_map: HashMap<VenueId, f64> = {
@@ -4528,9 +4663,15 @@ impl FundingCarryEngine {
             }
         }
 
-        // 3. Recompute portfolio KPIs & persist `logs/carry_state.json`
+        // 3. Recompute portfolio KPIs & persist `logs/carry_state.json` (dedup top_candidates per symbol for clean UI)
+        let mut seen_top_syms: HashSet<String> = HashSet::new();
+        let top_dedup: Vec<CarryCandidateQuote> = all_quotes
+            .iter()
+            .filter(|q| seen_top_syms.insert(q.symbol.clone()))
+            .cloned()
+            .collect();
         let _action = self.action.lock().await;
-        self.refresh_kpis_and_persist(&all_quotes, now_us(), usdt_fx);
+        self.refresh_kpis_and_persist(&top_dedup, now_us(), usdt_fx);
         Ok(())
     }
 
@@ -5335,13 +5476,18 @@ impl FundingCarryEngine {
         Some(q)
     }
 
-    fn best_pair_for_candidate(
+    /// Score ALL valid venue pairs for a candidate: returns every `eligible == true` pair sorted by
+    /// `score_apr_pct` descending so that when the top-1 pair hits a congested margin pool (e.g. HL/Backpack/Bulk),
+    /// `step_once` seamlessly falls through to secondary eligible pairs on idle pools (PopDEX/Arcus/Lighter).
+    /// If no pair is eligible, returns the single highest-scoring ineligible pair for dashboard transparency.
+    fn all_pairs_for_candidate(
         &self,
         cand: &CarryCandidateConfig,
         funding: &HashMap<(VenueId, String), VenueFundingData>,
         usdt_usd_rate: f64,
-    ) -> Option<CarryCandidateQuote> {
-        let mut best: Option<CarryCandidateQuote> = None;
+    ) -> Vec<CarryCandidateQuote> {
+        let mut eligible_pairs: Vec<CarryCandidateQuote> = Vec::new();
+        let mut best_ineligible: Option<CarryCandidateQuote> = None;
 
         for i in 0..cand.venues.len() {
             for j in (i + 1)..cand.venues.len() {
@@ -5370,18 +5516,29 @@ impl FundingCarryEngine {
                     continue;
                 };
 
-                let better = match &best {
-                    None => true,
-                    Some(prev) => {
-                        (q.eligible, q.score_apr_pct) > (prev.eligible, prev.score_apr_pct)
+                if q.eligible {
+                    eligible_pairs.push(q);
+                } else {
+                    let better = match &best_ineligible {
+                        None => true,
+                        Some(prev) => q.score_apr_pct > prev.score_apr_pct,
+                    };
+                    if better {
+                        best_ineligible = Some(q);
                     }
-                };
-                if better {
-                    best = Some(q);
                 }
             }
         }
-        best
+        if !eligible_pairs.is_empty() {
+            eligible_pairs.sort_by(|a, b| {
+                b.score_apr_pct
+                    .partial_cmp(&a.score_apr_pct)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            eligible_pairs
+        } else {
+            best_ineligible.into_iter().collect()
+        }
     }
 
     async fn reconcile_and_process_exits(
@@ -5552,20 +5709,41 @@ impl FundingCarryEngine {
         }
         let held_syms: HashSet<String> = active_snapshot.iter().map(|p| p.symbol.clone()).collect();
         let (crypto_cnt, equity_cnt) = self.slot_counts(&active_snapshot);
-        let best_alt_any = quotes
-            .iter()
-            .find(|q| q.eligible && !held_syms.contains(&q.symbol));
-        let best_alt_crypto = quotes.iter().find(|q| {
-            q.eligible && q.asset_class == AssetClass::Crypto && !held_syms.contains(&q.symbol)
-        });
-        let best_alt_equity = quotes.iter().find(|q| {
-            q.eligible && q.asset_class == AssetClass::UsEquity && !held_syms.contains(&q.symbol)
-        });
+
+        // Identify congested collateral pools (low free margin ratio, low absolute free collateral,
+        // or Bulk gross notional near its liq headroom ceiling) so `smart_rotation` can BOTH:
+        //   1) Avoid closing an idle-pool position for an un-deployable congested-pool candidate; and
+        //   2) Rotate out a dead position sitting on a congested pool (e.g. HL/Backpack/Bulk) even when
+        //      global slots aren't full, freeing margin directly for a high-APR candidate needing that pool!
+        let congested_pools: HashSet<VenueId> = {
+            let rm = self.risk.lock();
+            let mut gross_by_pool: HashMap<VenueId, f64> = HashMap::new();
+            for p in &active_snapshot {
+                *gross_by_pool.entry(canonical_pool_venue(p.short_venue)).or_insert(0.0) += p.notional_usd;
+                *gross_by_pool.entry(canonical_pool_venue(p.long_venue)).or_insert(0.0) += p.notional_usd;
+            }
+            let min_add = self.cfg.min_scaled_notional_usd.max(100.0);
+            let req_ratio = (self.cfg.min_liq_distance_pct + ENTRY_LIQ_HEADROOM_BUFFER_PCT) / 100.0;
+            let tight_ratio_thresh = (rm.cfg.min_free_margin_ratio + 0.06).min(0.42);
+            let mut out = HashSet::new();
+            for (pk, eq, free, ratio) in rm.pool_margin_snapshots() {
+                let tight_margin = ratio < tight_ratio_thresh || free < min_add * 0.85;
+                let tight_bulk = pk == VenueId::Bulk
+                    && self.cfg.min_liq_distance_pct > 0.0
+                    && gross_by_pool.get(&pk).copied().unwrap_or(0.0) + min_add
+                        > eq / (req_ratio + 0.08);
+                if tight_margin || tight_bulk {
+                    out.insert(pk);
+                }
+            }
+            out
+        };
 
         let mut to_prune: Vec<String> = Vec::new();
         let mut to_exit: Vec<(CarryPosition, &'static str, f64, f64)> = Vec::new();
-        // Track smart_rotation candidates separately so at most ONE weakest position rotates per cycle
-        let mut rot_candidates: Vec<(CarryPosition, f64, f64, f64)> = Vec::new();
+        // Track smart_rotation candidates separately so at most ONE weakest position rotates per asset class
+        // AFTER `to_exit` executes (unfilled `to_exit` retries can NEVER paralyze `smart_rotation`!).
+        let mut rot_candidates: Vec<(CarryPosition, f64, f64, f64, f64)> = Vec::new();
 
         for mut pos in active_snapshot {
             // 1. Safe on-chain flat prune: ONLY prune when BOTH legs have loaded specs, BOTH venues
@@ -5771,14 +5949,62 @@ impl FundingCarryEngine {
             }
 
             let is_eq = self.is_equity_symbol(&pos.symbol);
-            let (pos_best_alt, pos_pool_full) = if self.cfg.max_equity_positions > 0 {
+            let pos_s_pool = canonical_pool_venue(pos.short_venue);
+            let pos_l_pool = canonical_pool_venue(pos.long_venue);
+            let pos_on_congested =
+                congested_pools.contains(&pos_s_pool) || congested_pools.contains(&pos_l_pool);
+            let slot_full = if self.cfg.max_equity_positions > 0 {
                 if is_eq {
-                    (best_alt_equity, equity_cnt >= self.cfg.max_equity_positions)
+                    equity_cnt >= self.cfg.max_equity_positions
                 } else {
-                    (best_alt_crypto, crypto_cnt >= self.cfg.max_active_positions)
+                    crypto_cnt >= self.cfg.max_active_positions
                 }
             } else {
-                (best_alt_any, crypto_cnt + equity_cnt >= self.cfg.max_active_positions)
+                crypto_cnt + equity_cnt >= self.cfg.max_active_positions
+            };
+            let matches_class = |q: &&CarryCandidateQuote| -> bool {
+                if self.cfg.max_equity_positions == 0 {
+                    true
+                } else if is_eq {
+                    q.asset_class == AssetClass::UsEquity
+                } else {
+                    q.asset_class == AssetClass::Crypto
+                }
+            };
+            // Only consider a replacement candidate deployable after closing `pos` if every congested
+            // pool it requires is freed by `pos` itself (never close an idle-pool leg to chase a blocked pool!).
+            let deployable_after_pos = |q: &&CarryCandidateQuote| -> bool {
+                [q.short_venue, q.long_venue].into_iter().all(|v| {
+                    let pk = canonical_pool_venue(v);
+                    !congested_pools.contains(&pk) || pk == pos_s_pool || pk == pos_l_pool
+                })
+            };
+            let needs_pos_congested_pool = |q: &&CarryCandidateQuote| -> bool {
+                [q.short_venue, q.long_venue].into_iter().any(|v| {
+                    let pk = canonical_pool_venue(v);
+                    congested_pools.contains(&pk) && (pk == pos_s_pool || pk == pos_l_pool)
+                })
+            };
+            let (pos_best_alt, pos_pool_full) = if slot_full {
+                let alt = quotes.iter().find(|q| {
+                    q.eligible
+                        && !held_syms.contains(&q.symbol)
+                        && matches_class(q)
+                        && deployable_after_pos(q)
+                });
+                (alt, true)
+            } else if pos_on_congested {
+                // Global slots have room, but this position ties up a congested pool needed by a strong alt:
+                let alt = quotes.iter().find(|q| {
+                    q.eligible
+                        && !held_syms.contains(&q.symbol)
+                        && matches_class(q)
+                        && deployable_after_pos(q)
+                        && needs_pos_congested_pool(q)
+                });
+                (alt, alt.is_some())
+            } else {
+                (None, false)
             };
 
             if let ExitDecision::Exit(reason) = evaluate_carry_exit(
@@ -5803,32 +6029,29 @@ impl FundingCarryEngine {
                     continue;
                 }
                 if reason == "smart_rotation" {
-                    rot_candidates.push((pos, live_spr, h24_spr, exit_basis_bps));
+                    let stale_live_apr = (self.cfg.exit_apr_pct * 0.5).min(3.0);
+                    let cur_eff = if live_spr < stale_live_apr && pos.stale_live_streak >= 12 {
+                        0.75 * live_spr + 0.25 * h24_spr
+                    } else {
+                        live_spr.max(h24_spr)
+                    };
+                    rot_candidates.push((pos, live_spr, h24_spr, exit_basis_bps, cur_eff));
                 } else {
                     to_exit.push((pos, reason, live_spr, h24_spr));
                 }
             }
         }
 
-        // Only perform smart_rotation if NO slot is already freeing up via prune/hard/decay exit,
-        // and rotate AT MOST ONE weakest position per cycle (never close 2 positions for 1 candidate!).
-        if to_prune.is_empty() && to_exit.is_empty() && !rot_candidates.is_empty() {
-            rot_candidates.sort_by(|a, b| {
-                let eff_a = a.1.max(a.2);
-                let eff_b = b.1.max(b.2);
-                eff_a
-                    .partial_cmp(&eff_b)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| {
-                        b.3.partial_cmp(&a.3)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-            });
-            let (pos, live_spr, h24_spr, _) = rot_candidates.remove(0);
-            to_exit.push((pos, "smart_rotation", live_spr, h24_spr));
-        }
-
+        let mut freed_crypto: usize = 0;
+        let mut freed_equity: usize = 0;
         if !to_prune.is_empty() {
+            for sym in &to_prune {
+                if self.is_equity_symbol(sym) {
+                    freed_equity += 1;
+                } else {
+                    freed_crypto += 1;
+                }
+            }
             let mut st = self.state.lock();
             st.active_positions
                 .retain(|p| !to_prune.contains(&p.symbol));
@@ -5856,7 +6079,58 @@ impl FundingCarryEngine {
                 "[CARRY-EXIT-TRIG] {} ({} S / {} L) reason={} live={:+.1}% h24={:+.1}% accrued=${:+.3}",
                 pos.symbol, pos.short_venue, pos.long_venue, reason, live_spr, h24_spr, pos.est_cum_funding_usd
             );
-            self.close_carry_position(&pos, reason).await;
+            if self.close_carry_position(&pos, reason).await {
+                if self.is_equity_symbol(&pos.symbol) {
+                    freed_equity += 1;
+                } else {
+                    freed_crypto += 1;
+                }
+            }
+        }
+
+        // Execute smart_rotation AFTER `to_exit` so an unfilled zombie retry (e.g. ZRO/KIOXIA) NEVER
+        // blocks rotating out another decayed position! At most ONE rotation per asset class if no slot
+        // actually freed up in that class during this cycle.
+        if !rot_candidates.is_empty() && !self.is_shutdown() {
+            rot_candidates.sort_by(|a, b| {
+                a.4.partial_cmp(&b.4)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| {
+                        b.3.partial_cmp(&a.3)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            });
+            let mut rot_cr_done = freed_crypto > 0;
+            let mut rot_eq_done = freed_equity > 0;
+            for (pos, live_spr, h24_spr, _, _) in rot_candidates {
+                let is_eq = self.is_equity_symbol(&pos.symbol);
+                if (is_eq && rot_eq_done) || (!is_eq && rot_cr_done) {
+                    continue;
+                }
+                let _action = self.action.lock().await;
+                if self.is_shutdown() { return; }
+                if !self.state.lock().active_positions.iter().any(|p| {
+                    p.symbol == pos.symbol && p.opened_ts_us == pos.opened_ts_us
+                        && p.last_trade_ts_us == pos.last_trade_ts_us && p.qty == pos.qty
+                }) {
+                    continue;
+                }
+                if self.shadow_mode {
+                    info!(
+                        "[CARRY-SHADOW-EXIT] {} reason=smart_rotation live={:+.1}% h24={:+.1}%",
+                        pos.symbol, live_spr, h24_spr
+                    );
+                    if is_eq { rot_eq_done = true; } else { rot_cr_done = true; }
+                    continue;
+                }
+                info!(
+                    "[CARRY-EXIT-TRIG] {} ({} S / {} L) reason=smart_rotation live={:+.1}% h24={:+.1}% accrued=${:+.3}",
+                    pos.symbol, pos.short_venue, pos.long_venue, live_spr, h24_spr, pos.est_cum_funding_usd
+                );
+                if self.close_carry_position(&pos, "smart_rotation").await {
+                    if is_eq { rot_eq_done = true; } else { rot_cr_done = true; }
+                }
+            }
         }
     }
 
@@ -7224,18 +7498,19 @@ impl FundingCarryEngine {
         true
     }
 
-    async fn close_carry_position(&self, pos: &CarryPosition, reason: &str) {
+    /// Returns `true` when `pos` was fully closed/removed from `active_positions` (freeing its slot).
+    async fn close_carry_position(&self, pos: &CarryPosition, reason: &str) -> bool {
         let (Some(adp_s), Some(adp_l)) = (
             self.adapters.get(&pos.short_venue).cloned(),
             self.adapters.get(&pos.long_venue).cloned(),
         ) else {
-            return;
+            return false;
         };
         let (Some(spec_s), Some(spec_l)) = (
             self.specs.read().get(&(pos.short_venue, pos.symbol.clone())).cloned(),
             self.specs.read().get(&(pos.long_venue, pos.symbol.clone())).cloned(),
         ) else {
-            return;
+            return false;
         };
         let (bbo_s, bbo_l, s_close_impact, l_close_impact) = {
             let books = self.books.read();
@@ -7244,11 +7519,11 @@ impl FundingCarryEngine {
                 books.get(&(pos.long_venue, pos.symbol.clone())),
             ) else {
                 warn!("[CARRY-CLOSE] {} book blind — deferring exit", pos.symbol);
-                return;
+                return false;
             };
             let (Some(bs), Some(bl)) = (sb.bbo(), lb.bbo()) else {
                 warn!("[CARRY-CLOSE] {} book blind — deferring exit", pos.symbol);
-                return;
+                return false;
             };
             let est_ntl = pos.notional_usd.max(50.0);
             // Closing short = Buy asks; closing long = Sell bids
@@ -7325,14 +7600,16 @@ impl FundingCarryEngine {
                         .lock()
                         .active_positions
                         .retain(|p| p.symbol != pos.symbol);
+                    return true;
                 }
+                return false;
             } else {
                 self.state
                     .lock()
                     .active_positions
                     .retain(|p| p.symbol != pos.symbol);
+                return true;
             }
-            return;
         }
 
         let target_qty = if s_has_pos && l_has_pos {
@@ -7346,7 +7623,7 @@ impl FundingCarryEngine {
                 .lock()
                 .active_positions
                 .retain(|p| p.symbol != pos.symbol);
-            return;
+            return true;
         }
 
         // Emergency safety/flip exits ALWAYS use immediate dual-Taker IOC (never wait on Maker!).
@@ -7407,12 +7684,20 @@ impl FundingCarryEngine {
         };
 
         let hedge_impact_bps = if short_first { l_close_impact } else { s_close_impact };
-        if should_defer_soft_close_thin_book(reason, hedge_impact_bps) {
+        let held_hours_now = ((now_us() - pos.opened_ts_us).max(0) as f64) / 3_600_000_000.0;
+        let est_net_basis_bps = (pos.entry_basis_bps + pos.last_exit_basis_bps) - pos.roundtrip_fee_bps;
+        if should_defer_soft_close_thin_book_with_edge(
+            reason,
+            hedge_impact_bps,
+            est_net_basis_bps,
+            self.cfg.take_profit_basis_bps,
+            held_hours_now,
+        ) {
             info!(
-                "[CARRY-CLOSE-DEFER-THIN] {} reason={} hedge_v={} l2_impact={:.1}bp > {:.1}bp — deferring soft close",
-                pos.symbol, reason, v2, hedge_impact_bps, SOFT_CLOSE_MAX_HEDGE_IMPACT_BPS
+                "[CARRY-CLOSE-DEFER-THIN] {} reason={} hedge_v={} l2_impact={:.1}bp net_basis={:+.1}bp — deferring soft close",
+                pos.symbol, reason, v2, hedge_impact_bps, est_net_basis_bps
             );
-            return;
+            return false;
         }
 
         let slip = (self.cfg.slippage_bps * 1.5) / 1e4;
@@ -7489,7 +7774,7 @@ impl FundingCarryEngine {
                         "[CARRY-MAKER-CLOSE-RETRY] {} reason={} leg1 {} unfilled on Maker (non-liquidation exit waits for tight basis) — will retry next scan",
                         pos.symbol, reason, v1
                     );
-                    return;
+                    return false;
                 }
                 // Even for Taker-only pairs (maker_choice == None), non-liquidation exits MUST wait
                 // for live exit basis to converge within `soft_min_close_bps` instead of dumping wide!
@@ -7510,7 +7795,7 @@ impl FundingCarryEngine {
                             "[CARRY-CLOSE-DEFER-BASIS] {} reason={} live_taker_exit_basis={:+.2}bp < floor={:+.2}bp — waiting for basis to narrow",
                             pos.symbol, reason, live_taker_exit_basis, soft_min_close_bps
                         );
-                        return;
+                        return false;
                     }
                 }
                 let px1_live = self
@@ -7545,7 +7830,7 @@ impl FundingCarryEngine {
                         "[CARRY-CLOSE-RETRY] {} leg1 {} {} unfilled (err={:?}) — will retry next scan",
                         pos.symbol, v1, side1, out1.err
                     );
-                    return;
+                    return false;
                 }
                 (
                     out1.filled_qty,
@@ -7752,7 +8037,7 @@ impl FundingCarryEngine {
         let rem_qty = (qty - closed_matched).max(0.0);
         let min_track = spec1.min_base.max(spec2.min_base) * 1.5;
         let rem_notional = rem_qty * 0.5 * (short_close_usd + long_close_usd);
-        {
+        let removed_from_state = {
             let mut st = self.state.lock();
             if rem_qty > min_track && rem_notional >= 15.0 {
                 if let Some(p) = st.active_positions.iter_mut().find(|p| p.symbol == pos.symbol) {
@@ -7761,10 +8046,12 @@ impl FundingCarryEngine {
                     p.notional_usd = rem_notional;
                     p.est_cum_funding_usd *= frac;
                 }
+                false
             } else {
                 st.active_positions.retain(|p| p.symbol != pos.symbol);
+                true
             }
-        }
+        };
         if !matched_legs || rem_qty > tolerance {
             warn!(
                 "[CARRY-CLOSE-PARTIAL] {} reason={} requested={} leg1={} leg2={} remaining={}",
@@ -7777,7 +8064,7 @@ impl FundingCarryEngine {
                     pos.symbol, reason, qty, v1, filled1, v2, total_filled2, (filled1 - total_filled2).abs()
                 ),
             );
-            return;
+            return removed_from_state;
         }
         info!(
             "[CARRY-CLOSE-OK] {} mode={} reason={} qty={:.6}/{:.6} (rem={:.6}) | rt_basis_net={:+.2}bp | est_funding=${:+.3}",
@@ -7806,6 +8093,7 @@ impl FundingCarryEngine {
                 net_rt_bps
             ),
         );
+        removed_from_state
     }
 
     fn refresh_kpis_and_persist(
@@ -10471,6 +10759,199 @@ mod tests {
         assert_eq!(
             detect_untracked_naked_single_leg(&[(VenueId::Arcus, 0.7)], 0.14, 15.0),
             None
+        );
+    }
+
+    #[test]
+    fn test_p0_zombie_entry_credit_dust_stub_thin_tp_and_hist72_upgrades() {
+        let mut cfg = test_cfg();
+        cfg.min_hold_hours = 16.0;
+        cfg.min_scaled_notional_usd = 100.0;
+        cfg.min_hist72_apr_pct = 10.0;
+        cfg.max_payback_hours = 24.0;
+        let opened: i64 = 1_797_804_000_000_000;
+
+        // 1. ZRO live regression: entered at +15.3bp structural basis, stuck 207h at 0% live / 0% h24
+        //    with single-leg exit_basis = -24.7bp. Must unlock both evaluate_carry_exit & soft_close_min_basis_bps!
+        let zro_stuck = CarryPosition {
+            symbol: "ZRO".into(),
+            short_venue: VenueId::HlMain,
+            long_venue: VenueId::PopDex,
+            qty: 304.4,
+            notional_usd: 220.0,
+            short_entry_px: 0.72323,
+            long_entry_px: 0.7228,
+            entry_basis_bps: 15.3,
+            roundtrip_fee_bps: 9.4,
+            opened_ts_us: opened,
+            last_update_ts_us: opened,
+            last_live_apr_pct: 0.0,
+            last_hist24_apr_pct: 0.0,
+            last_hist72_apr_pct: 0.0,
+            last_exit_basis_bps: -24.7,
+            est_cum_funding_usd: 0.02,
+            short_move_pct: -22.0,
+            min_liq_dist_pct: Some(340.0),
+            min_venue_free_ratio: Some(0.31),
+            stale_live_streak: 90,
+            severe_flip_streak: 0,
+            last_trade_ts_us: opened,
+        };
+        let t_207h = opened + 207 * 3_600_000_000 + 15 * 60 * 1_000_000;
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &zro_stuck, t_207h, 0.0, 0.0, -24.7, None, true),
+            ExitDecision::Exit("apr_decay")
+        );
+        let zro_floor = soft_close_min_basis_bps(&cfg, &zro_stuck, "apr_decay", 207.0, 0.9);
+        assert!(
+            zro_floor <= -25.0,
+            "expected ZRO 207h structural+stale floor <= -25bp, got {zro_floor}"
+        );
+
+        // 2. CRWV tiny dust stub regression: $28 notional held 254h with 1.4% live APR -> dust_stub_cleanup!
+        let mut crwv = zro_stuck.clone();
+        crwv.symbol = "CRWV".into();
+        crwv.notional_usd = 28.0;
+        crwv.entry_basis_bps = 7.4;
+        crwv.last_live_apr_pct = 1.4;
+        crwv.last_hist24_apr_pct = 38.0;
+        crwv.est_cum_funding_usd = 0.04;
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &crwv, t_207h, 1.4, 38.0, -11.1, None, true),
+            ExitDecision::Exit("dust_stub_cleanup")
+        );
+        assert!(!is_emergency_exit_reason("dust_stub_cleanup"));
+        assert!(!allow_taker_fallback_on_close("dust_stub_cleanup", true));
+
+        // 3. KIOXIA profit-aware thin-book gate: +25.7bp net basis TP with 5.9bp L2 impact MUST NOT defer,
+        //    while ordinary apr_decay at 30h STILL defers on 5.9bp impact!
+        assert!(!should_defer_soft_close_thin_book_with_edge(
+            "basis_take_profit",
+            5.9,
+            25.7,
+            15.0,
+            133.0
+        ));
+        assert!(should_defer_soft_close_thin_book_with_edge(
+            "basis_take_profit",
+            14.5,
+            25.7,
+            15.0,
+            133.0
+        ));
+        assert!(should_defer_soft_close_thin_book_with_edge(
+            "apr_decay",
+            5.9,
+            -2.0,
+            15.0,
+            30.0
+        ));
+        assert!(!should_defer_soft_close_thin_book_with_edge(
+            "apr_decay",
+            5.9,
+            -2.0,
+            15.0,
+            120.0
+        ));
+
+        // 4. Smart rotation with sustained 60m live collapse bypasses lagging 24h avg (TRUMP / LIT / SEI regression)
+        let mut trump = zro_stuck.clone();
+        trump.symbol = "TRUMP".into();
+        trump.notional_usd = 459.5;
+        trump.entry_basis_bps = -18.7;
+        trump.last_live_apr_pct = 0.0;
+        trump.last_hist24_apr_pct = 13.9;
+        trump.est_cum_funding_usd = 3.06; // +66.6bp accrued funding
+        trump.stale_live_streak = 23;
+        let strong_alt = CarryCandidateQuote {
+            symbol: "SKHYNIX".into(),
+            asset_class: AssetClass::Crypto,
+            short_venue: VenueId::PopDex,
+            long_venue: VenueId::Bulk,
+            maker_leg: Some(VenueId::Bulk),
+            target_notional_usd: 450.0,
+            live_apr_pct: 120.0,
+            hist24_apr_pct: 35.0,
+            hist72_apr_pct: 25.0,
+            hist_apr_pct: 31.5,
+            composite_apr_pct: 75.0,
+            score_apr_pct: 78.0,
+            entry_basis_bps: 9.0,
+            max_adverse_basis_bps: 0.0,
+            roundtrip_fee_bps: 6.4,
+            payback_hours: 0.0,
+            short_spread_bps: 2.0,
+            long_spread_bps: 1.0,
+            short_bid_depth_usd: 20_000.0,
+            long_ask_depth_usd: 10_000.0,
+            min_vol_usd: Some(500_000.0),
+            eligible: true,
+            reason: "ok".into(),
+        };
+        let t_20h = opened + 20 * 3_600_000_000 + 15 * 60 * 1_000_000;
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &trump, t_20h, 0.0, 13.9, 12.1, Some(&strong_alt), true),
+            ExitDecision::Exit("smart_rotation")
+        );
+
+        // 5. 1-day spike filter (`min_hist72_apr_pct = 10%`): blocks AAVE-like h24=+49%, h72=+7% spike,
+        //    while allowing durable h72=+25% spreads!
+        let spike_s = VenueFundingData {
+            live_apr_pct: 60.0,
+            avg24_apr_pct: 49.0,
+            avg72_apr_pct: 7.0,
+            vol_24h_usd: Some(1_000_000.0),
+            has_hist: true,
+        };
+        let flat_l = VenueFundingData {
+            live_apr_pct: 0.0,
+            avg24_apr_pct: 0.0,
+            avg72_apr_pct: 0.0,
+            vol_24h_usd: Some(1_000_000.0),
+            has_hist: true,
+        };
+        let q_spike72 = score_carry_pair_with_exec_impact_and_pool(
+            &cfg,
+            "AAVE",
+            AssetClass::Crypto,
+            VenueId::LighterMain,
+            VenueId::PopDex,
+            &spike_s,
+            &flat_l,
+            100.02,
+            100.03,
+            99.99,
+            100.00,
+            2.0,
+            2.0,
+            5000.0,
+            5000.0,
+            0.4,
+            2.8,
+            1.0,
+            3.2,
+            0.0,
+            0.0,
+            false,
+        );
+        assert!(!q_spike72.eligible);
+        assert!(q_spike72.reason.contains("hist72"), "got {}", q_spike72.reason);
+
+        // 6. Slow-hedge latency penalty keeps Arcus (766ms) as passive Maker over HlMain (even with same fees!)
+        assert_eq!(
+            choose_maker_leg_with_impact(
+                VenueId::HlMain,
+                VenueId::Arcus,
+                1.5,
+                4.5,
+                1.5,
+                4.5,
+                2.0,
+                2.0,
+                0.0,
+                0.0,
+            ),
+            Some(false)
         );
     }
 }

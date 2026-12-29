@@ -9,18 +9,13 @@ reconcile_sec = 15
 reconcile_grace_sec = 5
 funding_poll_sec = 30
 book_stale_ms = 20000
-# Software isolation with perp-vol-rs on shared Arcus/Lighter/Lighter-RH/PopDEX accounts:
-# 1) Global ban ONLY for symbols unused by Bulk/HL Carry; shared-account vol symbols (BTC/ETH/SOL/XRP/BNB/HYPE)
-#    are isolated strictly per-venue on PopDEX/Lighter/Arcus so Bulk-Arb (dedicated wallet) <-> HL-Arb is UNLOCKED!
-# 2) vol_ledger_path: subtract perp-vol-rs cumulative per-venue realized cashflow so arb PnL & Level-4 daily_loss_limit stay 100% isolated
-ignored_symbols = ["XAU", "SPY", "QQQ", "META", "TSLA", "AMZN", "MSFT"]
+# perp-vol-rs is long-term paused and will use dedicated wallets when re-enabled (no shared-account symbol collision!).
+# Keep `vol_ledger_path` strictly intact so historical cumulative -$42.07 shared-account vol cashflow stays accounted for.
+# Keep global ignore list limited to commodities & broad indices (`XAU/SPY/QQQ`).
+ignored_symbols = ["XAU", "SPY", "QQQ"]
 vol_ledger_path = "/root/code/entropy/perp-vol-rs/data/venue-ledger.json"
 
 [general.ignored_venue_symbols]
-popdex = ["BTC", "ETH", "SOL", "XRP", "BNB", "HYPE"]
-lighter-main = ["BTC", "ETH", "SOL", "XRP", "BNB", "HYPE"]
-lighter-rh = ["BTC", "ETH", "SOL", "XRP", "BNB", "HYPE"]
-arcus = ["BTC", "ETH", "SOL", "XRP", "BNB", "HYPE"]
 
 [risk]
 # Plan A (with real per-venue/symbol IMR modeling): 0.30 open gate (0.25 post-open floor)
@@ -60,8 +55,8 @@ auto_discover_min_24h_vol_usd = 100000.0
 basis_entry_min_net_bps = 12.0
 basis_entry_min_live_apr_pct = 15.0
 basis_entry_min_hist_apr_pct = 12.0
-# Tilt ranking toward idle margin pools (e.g. Bulk / PopDEX / Arcus) & dynamically scale down size on tight pools
-capital_balance_bonus_apr = 8.0
+# Tilt ranking strongly toward idle margin pools (e.g. PopDEX / Arcus / Lighter) & dynamically scale down size on tight pools
+capital_balance_bonus_apr = 12.0
 min_scaled_notional_usd = 100.0
 # Extreme two-sided funding risk penalty: discount & gate fragile pairs where our paying leg bleeds deeply
 # (e.g. short leg < -50% or long leg > +50%) or gross two-sided absolute funding (`|short| + |long|`) is extreme.
@@ -69,7 +64,7 @@ bleeding_leg_warn_apr_pct = 40.0
 deep_bleeding_leg_apr_pct = 50.0
 bleeding_leg_min_spread_ratio = 0.60
 max_bleeding_leg_apr_pct = 120.0
-gross_funding_warn_apr_pct = 160.0
+gross_funding_warn_apr_pct = 120.0
 # Severe persistent funding-flip stop (bypasses hist24<0 after 60m) & zombie 0%-APR escape (after 24h + 6h dead)
 severe_flip_exit_apr_pct = -30.0
 severe_flip_min_streak = 12
@@ -94,16 +89,17 @@ maker_exec_enabled = true
 maker_wait_secs = 55
 maker_requote_interval_secs = 10
 # Real-time Binance Futures bookTicker protection on resting Carry Maker ALO orders:
-# - toxic_pull_bps: instant cancel if Binance jumps >= 3.0bp against our resting quote (uses HL Cancel-First!)
+# - toxic_pull_bps: instant cancel if Binance jumps >= 2.2bp against our resting quote (uses HL Cancel-First!)
 # - chase_bps: fast requote after >=2s if Binance runs >= 5.0bp away favorably
 # - toxic_settle_ms: let slow DEX BBO absorb the Binance move before reposting
-maker_leader_toxic_pull_bps = 3.0
+maker_leader_toxic_pull_bps = 2.2
 maker_leader_chase_bps = 5.0
 maker_toxic_settle_ms = 800
 maker_fallback_to_taker_on_close = false
 maker_open_taker_fallback_buffer_bps = 3.0
 min_entry_apr_pct = 25.0
-min_hist_apr_pct = 15.0
+min_hist_apr_pct = 18.0
+min_hist72_apr_pct = 10.0
 exit_apr_pct = 6.0
 flip_exit_apr_pct = -10.0
 min_hold_hours = 16.0
@@ -233,30 +229,30 @@ venues = ["hl-main", "lighter-main", "arcus", "popdex"]
 symbol = "WLFI"
 venues = ["hl-main", "lighter-main", "arcus", "popdex"]
 
-# Dedicated Bulk-Arb / HL-Arb / Backpack / Ondo liquid majors (100% isolated from PopDEX/Lighter/Arcus vol tasks & Bulk-Grid wallet!)
+# Full cross-venue liquid majors unlocked (perp-vol-rs decoupled onto future dedicated wallets)
 [[carry.candidates]]
 symbol = "BTC"
-venues = ["hl-main", "bulk", "backpack", "ondo"]
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex", "bulk", "backpack", "ondo"]
 
 [[carry.candidates]]
 symbol = "ETH"
-venues = ["hl-main", "bulk", "backpack", "ondo"]
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex", "bulk", "backpack", "ondo"]
 
 [[carry.candidates]]
 symbol = "SOL"
-venues = ["hl-main", "bulk", "backpack", "ondo"]
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex", "bulk", "backpack", "ondo"]
 
 [[carry.candidates]]
 symbol = "XRP"
-venues = ["hl-main", "bulk", "backpack", "ondo"]
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex", "bulk", "backpack", "ondo"]
 
 [[carry.candidates]]
 symbol = "BNB"
-venues = ["hl-main", "bulk", "backpack", "ondo"]
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex", "bulk", "backpack", "ondo"]
 
 [[carry.candidates]]
 symbol = "HYPE"
-venues = ["hl-main", "bulk", "backpack", "ondo"]
+venues = ["hl-main", "lighter-main", "lighter-rh", "arcus", "popdex", "bulk", "backpack", "ondo"]
 
 [[carry.candidates]]
 symbol = "PAXG"
@@ -323,7 +319,25 @@ symbol = "AMD"
 asset_class = "us-equity"
 venues = ["entropy-io", "hl-xyz", "lighter-rh", "arcus", "popdex", "backpack", "ondo"]
 
-# META reserved for perp-vol-rs arcus-rwa-0bp (100% disjoint on shared accounts)
+[[carry.candidates]]
+symbol = "META"
+asset_class = "us-equity"
+venues = ["entropy-io", "hl-xyz", "lighter-rh", "arcus", "popdex", "bulk", "backpack", "ondo"]
+
+[[carry.candidates]]
+symbol = "TSLA"
+asset_class = "us-equity"
+venues = ["entropy-io", "hl-xyz", "lighter-rh", "arcus", "popdex", "bulk", "backpack", "ondo"]
+
+[[carry.candidates]]
+symbol = "AMZN"
+asset_class = "us-equity"
+venues = ["entropy-io", "hl-xyz", "lighter-rh", "arcus", "popdex", "bulk", "backpack", "ondo"]
+
+[[carry.candidates]]
+symbol = "MSFT"
+asset_class = "us-equity"
+venues = ["entropy-io", "hl-xyz", "lighter-rh", "arcus", "popdex", "bulk", "backpack", "ondo"]
 
 # ==================== MODE B: MON-FRI US REGULAR (09:30-15:50 ET) 20ms USDC-USDC SNIPER ====================
 [maker]

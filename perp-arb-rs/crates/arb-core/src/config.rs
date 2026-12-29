@@ -83,6 +83,9 @@ pub struct CarryStrategyConfig {
     /// Minimum 24h/72h persistent annualized funding spread (%) to filter fleeting 1h spikes
     #[serde(default = "default_carry_min_hist_apr")]
     pub min_hist_apr_pct: f64,
+    /// Minimum 72h annualized funding spread (%) to filter 1-day spikes (0 = disabled; bypassed by basis-hybrid or >= 80% hist24)
+    #[serde(default)]
+    pub min_hist72_apr_pct: f64,
     /// Exit when BOTH live and historical APR decay below this threshold (after min_hold_hours)
     #[serde(default = "default_carry_exit_apr")]
     pub exit_apr_pct: f64,
@@ -222,6 +225,7 @@ impl Default for CarryStrategyConfig {
             maker_open_taker_fallback_buffer_bps: default_carry_maker_open_fallback_buf(),
             min_entry_apr_pct: default_carry_min_entry_apr(),
             min_hist_apr_pct: default_carry_min_hist_apr(),
+            min_hist72_apr_pct: 0.0,
             exit_apr_pct: default_carry_exit_apr(),
             flip_exit_apr_pct: default_carry_flip_exit_apr(),
             min_hold_hours: default_carry_min_hold_hours(),
