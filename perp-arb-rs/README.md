@@ -1,5 +1,7 @@
 # perp-arb-rs
 
+[Mode A 开发计划 · 资金费与跨所价差收敛](CARRY_BASIS_PLAN.md)
+
 Lean, single-process, event-driven Rust multi-perp **Dual-Mode arbitrage engine** with a zero-dependency read-only web monitoring dashboard:
 - **Mode A (Primary · 24/7)**: Cross-Venue **Funding-Rate + Basis Carry Allocator** (`FundingCarryEngine`) across **Hyperliquid Main (`hl-main`)**, **Lighter Mainnet (`lighter-main`, 0 bp taker, chain 304)**, **Lighter-RH (`lighter-rh`, 0 bp taker, chain 466324, `v1.0.16` `int64` `market_id >= 4095`)**, and **Arcus**, capturing persistent 24h/72h annualized funding spreads (`>= 20%` live / `>= 15%` hist APR) with fee-payback, basis, and 15s single-leg anti-liquidation escape guards.
 - **Mode B (Weekday Booster · Mon–Fri `09:30–15:50 ET`)**: Low-latency **20 ms USDC–USDC US Equity Sniper** (`Arcus 0.00 bp Maker → Entropy hl:io 0.90 bp Taker`) across the 5 deepest overlapping equities (`NVDA`, `AAPL`, `GOOGL`, `SNDK`, `MU`), strictly disjoint from Mode A symbols with a 10-minute pre-close MOC auction guard (`15:50–16:00 ET` reduce-only).
