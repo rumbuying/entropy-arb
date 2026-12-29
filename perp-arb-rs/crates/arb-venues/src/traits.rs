@@ -104,6 +104,11 @@ pub struct TakerOutcome {
 #[async_trait]
 pub trait ExchangeAdapter: Send + Sync {
     fn venue_id(&self) -> VenueId;
+
+    /// Leverage used to budget initial margin when the adapter enforces a lower limit.
+    fn opening_leverage(&self, _symbol: &str, market_max: f64) -> f64 {
+        market_max
+    }
     fn supports_maker(&self) -> bool;
     fn is_ready_to_trade(&self) -> bool;
     fn rate_limit_remaining(&self) -> usize {

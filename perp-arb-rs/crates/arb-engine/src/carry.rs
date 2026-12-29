@@ -4555,16 +4555,17 @@ impl FundingCarryEngine {
                 // Look up each leg's real effective initial margin rate (e.g. Lighter-RH 50%, HL 33%, CASHCAT 33%+)
                 let (short_im_rate, long_im_rate) = {
                     let specs = self.specs.read();
-                    let s_lev = specs
-                        .get(&(q.short_venue, q.symbol.clone()))
-                        .map(|s| s.max_leverage);
-                    let l_lev = specs
-                        .get(&(q.long_venue, q.symbol.clone()))
-                        .map(|s| s.max_leverage);
-                    (
-                        effective_initial_margin_rate(q.short_venue, s_lev),
-                        effective_initial_margin_rate(q.long_venue, l_lev),
-                    )
+                    let leg_im = |v| {
+                        let Some(spec) = specs.get(&(v, q.symbol.clone())) else {
+                            return 1.0;
+                        };
+                        let Some(adapter) = self.adapters.get(&v) else {
+                            return 1.0;
+                        };
+                        let leverage = adapter.opening_leverage(&q.symbol, spec.max_leverage);
+                        effective_initial_margin_rate(v, Some(leverage))
+                    };
+                    (leg_im(q.short_venue), leg_im(q.long_venue))
                 };
                 let existing_usd = existing_same_pair.as_ref().map_or(0.0, |p| p.notional_usd);
                 let collateral_cap = |rm: &RiskManager| {

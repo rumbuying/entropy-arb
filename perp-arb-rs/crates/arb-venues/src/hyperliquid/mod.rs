@@ -74,6 +74,10 @@ pub struct HlOpenOrder {
     pub reduce_only: bool,
 }
 
+fn isolated_target_leverage(market_max: f64) -> u32 {
+    if market_max <= 4.0 { 1 } else { 2 }
+}
+
 impl HyperliquidAdapter {
     pub fn new(
         venue: VenueId,
@@ -275,7 +279,7 @@ impl HyperliquidAdapter {
                     self.only_iso_syms.write().insert(sym.clone());
                 }
                 if allow_boot_leverage && only_iso {
-                    let target_lev: u32 = if max_lev <= 4.0 { 1 } else { 2 };
+                    let target_lev = isolated_target_leverage(max_lev);
                     let act = HlUpdateLeverageAction {
                         kind: "updateLeverage",
                         asset: asset_id as u32,
@@ -1558,7 +1562,7 @@ impl HyperliquidAdapter {
         let Some(spec) = spec_opt else {
             return Err(format!("spec missing for onlyIsolated symbol {}", sym));
         };
-        let target_lev: u32 = if spec.max_leverage <= 4.0 { 1 } else { 2 };
+        let target_lev = isolated_target_leverage(spec.max_leverage);
         let act = HlUpdateLeverageAction {
             kind: "updateLeverage",
             asset: spec.market_id as u32,
@@ -1598,6 +1602,14 @@ impl HyperliquidAdapter {
 impl ExchangeAdapter for HyperliquidAdapter {
     fn venue_id(&self) -> VenueId {
         self.venue
+    }
+
+    fn opening_leverage(&self, symbol: &str, market_max: f64) -> f64 {
+        if self.only_iso_syms.read().contains(symbol) {
+            f64::from(isolated_target_leverage(market_max))
+        } else {
+            market_max
+        }
     }
 
     fn supports_maker(&self) -> bool {
@@ -2106,6 +2118,22 @@ mod tests {
         assert!((io_eq + main_eq - 762.754113).abs() < 1e-6);
         assert!((io_free - (762.754113 - 36.43542)).abs() < 1e-6);
         assert!((main_free - io_free).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn isolated_margin_budget_matches_order_leverage() {
+        let adp = HyperliquidAdapter::new(
+            VenueId::HlXyz,
+            "xyz".to_string(),
+            None,
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(RwLock::new(HashMap::new())),
+        );
+        adp.only_iso_syms.write().insert("SOXL".to_string());
+        assert_eq!(adp.opening_leverage("SOXL", 10.0), 2.0);
+        assert_eq!(adp.opening_leverage("SOXL", 15.0), 2.0);
+        assert_eq!(adp.opening_leverage("SOXL", 4.0), 1.0);
+        assert_eq!(adp.opening_leverage("CROSS", 10.0), 10.0);
     }
 
     #[tokio::test]

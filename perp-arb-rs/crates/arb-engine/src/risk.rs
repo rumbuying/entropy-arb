@@ -27,7 +27,7 @@ impl VenueAccountState {
 
 /// Conservative effective initial margin rate (`im_rate` in `[0.20, 1.0]`) for a Carry leg,
 /// combining the exchange's per-symbol `max_leverage` with known venue-level margin floors:
-/// - `HlMain` / `EntropyIo`: adapter configures `target_lev = min(3, max_lev)` => `>= 33.3%` IMR
+/// - HL pools reserve at least 33.3%. Pass the adapter's 1x/2x target for isolated legs.
 /// - `LighterRh`: exchange defaults all markets to `default_initial_margin_fraction = 5000` (`50%` IMR / 2x)
 /// - Other venues (`LighterMain`, `Arcus`, `PopDex`, `Bulk`): `max(0.20, 1.0 / max_leverage)`
 #[inline]
@@ -1292,5 +1292,15 @@ mod tests {
         assert!(rm
             .can_open_carry_with_imr(VenueId::EntropyIo, VenueId::HlXyz, "NVDA", safe, true, im, im)
             .is_ok());
+
+        // Both SOXL legs use 2x isolated margin in one pool. A $220 top-up
+        // requires $220, exceeding the $180 budget despite fitting at 3x.
+        let iso_im = effective_initial_margin_rate(VenueId::HlXyz, Some(2.0));
+        assert_eq!(
+            rm.can_open_carry_with_imr(
+                VenueId::EntropyIo, VenueId::HlXyz, "SOXL", 220.0, true, iso_im, iso_im,
+            ),
+            Err("low_post_open_free_margin")
+        );
     }
 }
