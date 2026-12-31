@@ -226,7 +226,7 @@ struct ListQuery {
 async fn list_cycles(State(h): State<EngineHandle>, Query(q): Query<ListQuery>) -> Json<Value> {
     let cycles = h
         .store
-        .load_recent_cycles(q.task_id.as_deref(), None, q.limit.unwrap_or(100))
+        .load_recent_filled_cycles(q.task_id.as_deref(), None, q.limit.unwrap_or(100))
         .unwrap_or_default();
     Json(json!({ "cycles": cycles }))
 }

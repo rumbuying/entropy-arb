@@ -156,7 +156,9 @@ impl VolStore {
     /// Load ALL cycles (no 5000 limit) that had any actual fills/fees, for exact cumulative venue ledger.
     pub fn load_all_cycles(&self) -> Result<Vec<CycleRecord>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT record_json FROM cycles ORDER BY started_ts_ms ASC")?;
+        let mut stmt = conn.prepare(
+            "SELECT record_json FROM cycles WHERE (target_volume_usd > 0.0 OR net_pnl_usd != 0.0 OR phase != 'SETTLED') ORDER BY started_ts_ms ASC",
+        )?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for r in rows {
@@ -318,6 +320,66 @@ impl VolStore {
             if let Ok(rec) = serde_json::from_str::<CycleRecord>(&r?) {
                 if rec.phase != CyclePhase::Settled {
                     out.push(rec);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Load recent non-empty cycles (`target_volume_usd > 0` or still open) so hundreds of unfilled
+    /// entry-cancel rows NEVER drown out rolling-wear calculations or UI cycle tables.
+    pub fn load_recent_filled_cycles(
+        &self,
+        task_id: Option<&str>,
+        since_ts_ms: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<CycleRecord>> {
+        let conn = self.conn.lock();
+        let lim = limit.clamp(1, 5000) as i64;
+        let mut out = Vec::new();
+        match (task_id, since_ts_ms) {
+            (Some(tid), Some(since)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT record_json FROM cycles WHERE task_id = ?1 AND started_ts_ms >= ?2 AND (target_volume_usd > 0.0 OR phase != 'SETTLED') ORDER BY started_ts_ms DESC LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![tid, since, lim], |row| row.get::<_, String>(0))?;
+                for r in rows {
+                    if let Ok(rec) = serde_json::from_str::<CycleRecord>(&r?) {
+                        out.push(rec);
+                    }
+                }
+            }
+            (Some(tid), None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT record_json FROM cycles WHERE task_id = ?1 AND (target_volume_usd > 0.0 OR phase != 'SETTLED') ORDER BY started_ts_ms DESC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![tid, lim], |row| row.get::<_, String>(0))?;
+                for r in rows {
+                    if let Ok(rec) = serde_json::from_str::<CycleRecord>(&r?) {
+                        out.push(rec);
+                    }
+                }
+            }
+            (None, Some(since)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT record_json FROM cycles WHERE started_ts_ms >= ?1 AND (target_volume_usd > 0.0 OR phase != 'SETTLED') ORDER BY started_ts_ms DESC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![since, lim], |row| row.get::<_, String>(0))?;
+                for r in rows {
+                    if let Ok(rec) = serde_json::from_str::<CycleRecord>(&r?) {
+                        out.push(rec);
+                    }
+                }
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT record_json FROM cycles WHERE (target_volume_usd > 0.0 OR phase != 'SETTLED') ORDER BY started_ts_ms DESC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![lim], |row| row.get::<_, String>(0))?;
+                for r in rows {
+                    if let Ok(rec) = serde_json::from_str::<CycleRecord>(&r?) {
+                        out.push(rec);
+                    }
                 }
             }
         }
@@ -602,6 +664,19 @@ mod tests {
             min_funding_carry_apr_pct: 0.0,
             carry_extend_hold_max_secs: 0,
             leverage: 4,
+            max_concurrent_cycles: 1,
+            require_zero_fee_hedge: false,
+            entry_fair_pull_bps: 0.0,
+            entry_requote_ms: 3500,
+            mm_max_pos_notional_usd: 600.0,
+            mm_min_spread_bps: 0.8,
+            mm_edge_bps: 0.35,
+            mm_inv_skew_bps: 4.0,
+            mm_lag_arm_bps: 0.0,
+            mm_min_requote_ms: 2000,
+            mm_deadband_bps: 0.8,
+            mm_hard_stop_bps: 45.0,
+            mm_exit_tighten_secs: 60,
         };
         store
             .upsert_task(&StoredTask {

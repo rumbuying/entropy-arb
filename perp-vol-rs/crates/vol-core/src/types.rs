@@ -136,6 +136,8 @@ pub enum VolMode {
     CrossMakerTaker,
     /// M4: OI-first funding/basis-gated pair with longer hold & time-decaying exit basis
     BasisHoldPair,
+    /// M5 (Route B): Single-venue 0bp Pure-Maker MM anchored to Binance-F fair value
+    SingleVenueMm,
 }
 
 impl Default for VolMode {
@@ -167,6 +169,8 @@ pub enum DirectionPolicy {
     Auto,
     /// Strictly trade in the positive cross-venue funding carry direction (never flips against carry)
     CarryAligned,
+    /// Pick whichever side (Buy vs Sell) offers higher positive executable Maker+IOC edge vs Hedge
+    BestEdge,
     /// Alternate Long / Short across cycles
     Alternate,
     PrimaryLong,
@@ -484,6 +488,49 @@ pub struct VolTaskConfig {
     pub carry_extend_hold_max_secs: u64,
     #[serde(default = "default_leverage")]
     pub leverage: u32,
+
+    // -------------------- Route C: High-Throughput Cross-Venue Upgrades --------------------
+    /// Number of concurrent symbol slots for cross-venue tasks (1 = legacy serial; 2..=6 = parallel symbols).
+    #[serde(default = "default_max_concurrent_cycles")]
+    pub max_concurrent_cycles: usize,
+    /// Hard-gate entries if hedge venue live taker_fee_bps > 0.05bp (prevents surprise Lighter Advanced fee bleed).
+    #[serde(default)]
+    pub require_zero_fee_hedge: bool,
+    /// Fast Binance-F fair-price pull threshold (bps) for resting entry/exit quotes (0.0 = disabled, use 0.5..0.8 for fast vol).
+    #[serde(default)]
+    pub entry_fair_pull_bps: f64,
+    /// Minimum ms between non-urgent entry BBO drift requotes (default 3500ms; 800..1500ms for fast vol).
+    #[serde(default = "default_entry_requote_ms")]
+    pub entry_requote_ms: u64,
+
+    // -------------------- Route B: Mode M5 Single-Venue Pure-Maker MM --------------------
+    /// Maximum single-symbol inventory notional (USD) for Mode M5.
+    #[serde(default = "default_mm_max_pos")]
+    pub mm_max_pos_notional_usd: f64,
+    /// Minimum maker venue book spread (bps) required to quote two-sided entries in Mode M5.
+    #[serde(default = "default_mm_min_spread")]
+    pub mm_min_spread_bps: f64,
+    /// Base half-spread edge (bps) around reservation price in Mode M5.
+    #[serde(default = "default_mm_edge")]
+    pub mm_edge_bps: f64,
+    /// Linear Avellaneda-Stoikov inventory skew (bps) at full max_pos in Mode M5.
+    #[serde(default = "default_mm_inv_skew")]
+    pub mm_inv_skew_bps: f64,
+    /// Lag-only arming threshold (bps) for ultra-tight books like Bulk BTC/ETH/SOL (0.0 = continuous two-sided).
+    #[serde(default)]
+    pub mm_lag_arm_bps: f64,
+    /// Minimum ms between non-urgent quote updates per symbol in Mode M5.
+    #[serde(default = "default_mm_min_requote_ms")]
+    pub mm_min_requote_ms: u64,
+    /// Minimum price drift (bps) before replacing a resting quote in Mode M5.
+    #[serde(default = "default_mm_deadband_bps")]
+    pub mm_deadband_bps: f64,
+    /// Extreme adverse unrealized loss stop-loss (bps) triggering emergency flatten in Mode M5.
+    #[serde(default = "default_mm_hard_stop_bps")]
+    pub mm_hard_stop_bps: f64,
+    /// Horizon (secs) over which reducing exit quote linearly tightens toward touch in Mode M5.
+    #[serde(default = "default_mm_exit_tighten_secs")]
+    pub mm_exit_tighten_secs: u64,
 }
 
 fn default_true() -> bool {
@@ -552,13 +599,43 @@ fn default_max_order_age() -> u64 {
 fn default_leverage() -> u32 {
     4
 }
+fn default_max_concurrent_cycles() -> usize {
+    1
+}
+fn default_entry_requote_ms() -> u64 {
+    3_500
+}
+fn default_mm_max_pos() -> f64 {
+    600.0
+}
+fn default_mm_min_spread() -> f64 {
+    0.8
+}
+fn default_mm_edge() -> f64 {
+    0.35
+}
+fn default_mm_inv_skew() -> f64 {
+    4.0
+}
+fn default_mm_min_requote_ms() -> u64 {
+    2_000
+}
+fn default_mm_deadband_bps() -> f64 {
+    0.8
+}
+fn default_mm_hard_stop_bps() -> f64 {
+    45.0
+}
+fn default_mm_exit_tighten_secs() -> u64 {
+    60
+}
 
 impl VolTaskConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.id.trim().is_empty() {
             anyhow::bail!("task id must not be empty");
         }
-        if self.primary_venue == self.hedge_venue {
+        if self.mode != VolMode::SingleVenueMm && self.primary_venue == self.hedge_venue {
             anyhow::bail!("primary_venue and hedge_venue must differ");
         }
         if self.symbols.is_empty() {
@@ -582,8 +659,11 @@ impl VolTaskConfig {
         if self.rolling_wear_halt_bps <= 0.0 {
             anyhow::bail!("rolling_wear_halt_bps must be > 0");
         }
-        if self.leverage == 0 || self.leverage > 10 {
-            anyhow::bail!("leverage must be in 1..=10");
+        if self.leverage == 0 || self.leverage > 20 {
+            anyhow::bail!("leverage must be in 1..=20");
+        }
+        if self.max_concurrent_cycles == 0 || self.max_concurrent_cycles > 6 {
+            anyhow::bail!("max_concurrent_cycles must be in 1..=6");
         }
         Ok(())
     }
@@ -1057,6 +1137,19 @@ mod venue_ledger_tests {
             min_funding_carry_apr_pct: 0.0,
             carry_extend_hold_max_secs: 0,
             leverage: 4,
+            max_concurrent_cycles: 1,
+            require_zero_fee_hedge: false,
+            entry_fair_pull_bps: 0.0,
+            entry_requote_ms: 3500,
+            mm_max_pos_notional_usd: 600.0,
+            mm_min_spread_bps: 0.8,
+            mm_edge_bps: 0.35,
+            mm_inv_skew_bps: 4.0,
+            mm_lag_arm_bps: 0.0,
+            mm_min_requote_ms: 2000,
+            mm_deadband_bps: 0.8,
+            mm_hard_stop_bps: 45.0,
+            mm_exit_tighten_secs: 60,
         };
         // Bulk Long 0.1 ETH @ 2000 -> closed @ 2100 (+$10, 0 fee, -$0.02 funding)
         // Arcus Short 0.1 ETH @ 2000 -> closed @ 2100 (-$10, $0.08 fee, +$0.03 funding)

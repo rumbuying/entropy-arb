@@ -67,8 +67,12 @@ impl BulkVenue {
             .user_agent("perp-vol-rs/0.1")
             .build()?;
 
-        let write_cap = max_writes_per_10s.clamp(1, 8);
-        let spacing_ms = (10_000 / write_cap as u64).max(1000);
+        let write_cap = max_writes_per_10s.clamp(1, 20);
+        let spacing_ms = if write_cap > 8 {
+            200
+        } else {
+            (10_000 / write_cap as u64).clamp(350, 1000)
+        };
 
         Ok(Self {
             http,

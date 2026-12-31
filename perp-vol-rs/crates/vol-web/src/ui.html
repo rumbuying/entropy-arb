@@ -93,30 +93,27 @@
     -webkit-backdrop-filter: blur(14px);
     position: sticky; top: 0; z-index: 30;
   }
-  .back {
-    font-size: 12px; color: var(--dim); padding: 4px 10px;
-    border: 1px solid var(--border); border-radius: 7px;
-    background: var(--panel); transition: all .15s ease;
-  }
-  .back:hover { border-color: var(--border-strong); color: var(--text); background: var(--panel-soft); }
-  .brand { display: inline-flex; align-items: center; gap: 8px; }
+  .brand { display: inline-flex; align-items: center; gap: 8px; margin-right: 4px; }
   .mark {
-    width: 10px; height: 10px; border-radius: 3px;
+    width: 11px; height: 11px; border-radius: 3px;
     background: linear-gradient(135deg, var(--accent), var(--blue));
     flex: 0 0 auto;
   }
-  header b { font-size: 14.5px; font-weight: 600; letter-spacing: -.2px; }
+  header b { font-size: 15px; font-weight: 600; letter-spacing: -.2px; }
   header .sub { color: var(--muted); font-size: 12px; }
   .spacer { flex: 1; }
 
   .pill {
-    display: inline-flex; align-items: center; gap: 6px;
+    display: inline-flex; align-items: center; gap: 5px;
     padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
     background: var(--panel-soft); border: 1px solid var(--border);
     font-family: var(--mono); font-variant-numeric: tabular-nums;
-    white-space: nowrap;
+    white-space: nowrap; transition: all .15s ease;
   }
-  .pill .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+  a.pill:hover { border-color: var(--border-strong); color: var(--text); }
+  .pill.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+  .pill.active .dot { background: currentColor; }
   .pill.on { background: var(--green-soft); border-color: transparent; color: var(--green); }
   .pill.on .dot { background: var(--green); }
   .pill.warn { background: var(--yellow-soft); border-color: transparent; color: var(--yellow); }
@@ -292,12 +289,19 @@
 </head>
 <body>
 <header>
-  <a class="back" href="/">← 门户</a>
-  <span class="brand">
+  <a href="/" class="brand">
     <span class="mark"></span>
-    <b>perp-vol-rs</b>
-    <span class="sub">低磨损多轨刷量与 OI 引擎</span>
-  </span>
+    <b>entropy</b>
+    <span class="sub">低磨损刷量</span>
+  </a>
+  <a href="/" class="pill">门户</a>
+  <a href="/ledger/" class="pill">总账本</a>
+  <a href="/arb/" class="pill">套利</a>
+  <a href="/grid/" class="pill">网格</a>
+  <a href="/vol/" class="pill active"><span class="dot"></span>刷量</a>
+  <a href="/mev/" class="pill">清算</a>
+  <a href="/ledger/notifications" class="pill" title="配置 Telegram 通知开关">🔔 通知设置</a>
+  <a href="/arb/ops" class="pill" title="查看熔断原因、启停与重启各策略服务">⚙️ 运维管理</a>
   <span id="modePill" class="pill warn"><span class="dot"></span>连接中</span>
   <span id="leaderPill" class="pill"><span class="dot"></span>Binance --</span>
   <span id="eqSessionPill" class="pill info"><span class="dot"></span>美股 --</span>
@@ -318,7 +322,7 @@
         <span id="kpiVolPct" class="card-meta">0%</span>
       </div>
       <div id="kpiTodayVol" class="big">$0</div>
-      <div id="kpiVenueSplit" class="subline"><span>PopDEX <b>$0</b></span><span>Bulk <b>$0</b></span><span>Arcus <b>$0</b></span></div>
+      <div id="kpiVenueSplit" class="subline"><span>Lighter <b>$0</b></span><span>Bulk <b>$0</b></span><span>PopDEX <b>$0</b></span><span>Arcus <b>$0</b></span></div>
       <div class="bar-wrap"><div id="barVol" class="bar-fill" style="width:0%"></div></div>
     </div>
 
@@ -369,16 +373,18 @@
         </select>
       </label>
       <label>执行模式
-        <select id="fMode" onchange="runPreview()">
-          <option value="cross_maker_maker">M2: 跨所 Maker-Maker 追单 (推荐)</option>
-          <option value="cross_maker_taker">M1: 跨所 Maker-Taker (0bp 对冲)</option>
+        <select id="fMode" onchange="onModeChange()">
+          <option value="single_venue_mm">M5: 单所 0bp 纯做市 (Route B · 极低磨损)</option>
+          <option value="cross_maker_taker">M1: 跨所 Maker-IOC 正边缘快刷 (Route C)</option>
+          <option value="cross_maker_maker">M2: 跨所 Maker-Maker 追单</option>
           <option value="basis_hold_pair">M4: 基差/OI 长持配对</option>
         </select>
       </label>
       <label>主目标所
-        <select id="fPrimary" onchange="runPreview()">
-          <option value="popdex">PopDEX (1.0bp Maker / MegaPop+TradingCup)</option>
+        <select id="fPrimary" onchange="onPrimaryChange()">
+          <option value="lighter">Lighter-Main (0/0bp Standard)</option>
           <option value="bulk">Bulk (0bp Maker)</option>
+          <option value="popdex">PopDEX (1.0bp Maker / MegaPop+TradingCup)</option>
           <option value="arcus">Arcus (RWA 0bp / Crypto 1.5bp)</option>
           <option value="sim_a">SimA (离线模拟)</option>
         </select>
@@ -569,6 +575,14 @@
       <label>追单超时 (ms)<input id="eChaseMs" type="number" /></label>
       <label>追单避让 (bp)<input id="eChaseAdv" type="number" step="0.1" /></label>
       <label>最大不利基差 (bp)<input id="eMaxBasis" type="number" step="0.1" /></label>
+      <label>Fair撤单阈值 (bp)<input id="eFairPull" type="number" step="0.1" /></label>
+      <label>锁死0bp对冲/做市
+        <select id="eZeroFee"><option value="false">否</option><option value="true">是 (防费率切换)</option></select>
+      </label>
+      <label>M5 基础边缘 (bp)<input id="eMmEdge" type="number" step="0.1" /></label>
+      <label>M5 单币库存上限 USD<input id="eMmMaxPos" type="number" /></label>
+      <label>M5 重挂最小间隔 (ms)<input id="eMmReqMs" type="number" /></label>
+      <label>M5 滞后触发 (bp,0=双边)<input id="eMmLag" type="number" step="0.1" /></label>
     </div>
     <div id="editEstimate" class="preview-box muted" style="margin:8px 0 12px;"></div>
     <div style="display:flex;gap:8px;justify-content:flex-end;">
@@ -652,6 +666,47 @@ function onAssetChange() {
   runPreview();
 }
 
+function onModeChange() {
+  const m = document.getElementById('fMode').value;
+  const p = document.getElementById('fPrimary').value;
+  if (m === 'single_venue_mm') {
+    document.getElementById('fHedge').value = p;
+    document.getElementById('fCountHedge').value = 'false';
+    document.getElementById('fHoldMin').value = '0';
+    document.getElementById('fHoldMax').value = '0';
+    document.getElementById('fWearHalt').value = '1.2';
+    document.getElementById('fLev').value = '10';
+    if (p === 'lighter') {
+      document.getElementById('fId').value = 'lighter-mm-0bp';
+      document.getElementById('fName').value = 'Lighter 0bp 单所纯做市 (Route B1)';
+      document.getElementById('fSymbols').value = 'SUI,HYPE,DOGE';
+      document.getElementById('fDailyVol').value = '500000';
+    } else if (p === 'bulk') {
+      document.getElementById('fId').value = 'bulk-mm-0bp';
+      document.getElementById('fName').value = 'Bulk 0bp 单所纯做市 (Route B2)';
+      document.getElementById('fSymbols').value = 'ANT,XRP';
+      document.getElementById('fDailyVol').value = '300000';
+    }
+  } else if (m === 'cross_maker_taker') {
+    document.getElementById('fPrimary').value = 'popdex';
+    document.getElementById('fHedge').value = 'lighter';
+    document.getElementById('fCountHedge').value = 'false';
+    document.getElementById('fHoldMin').value = '60';
+    document.getElementById('fHoldMax').value = '150';
+    document.getElementById('fWearHalt').value = '1.8';
+    document.getElementById('fLev').value = '8';
+    document.getElementById('fSymbols').value = 'XRP,DOGE,SOL,HYPE';
+  }
+  runPreview();
+}
+
+function onPrimaryChange() {
+  if (document.getElementById('fMode').value === 'single_venue_mm') {
+    document.getElementById('fHedge').value = document.getElementById('fPrimary').value;
+  }
+  runPreview();
+}
+
 function onHedgeChange() {
   const h = document.getElementById('fHedge').value;
   document.getElementById('fCountHedge').value = (h === 'arcus' || h === 'bulk') ? 'true' : 'false';
@@ -687,25 +742,36 @@ async function runPreview() {
 async function submitCreateTask() {
   const syms = document.getElementById('fSymbols').value.split(',').map(s=>s.trim().toUpperCase()).filter(Boolean);
   const wearHalt = Number(document.getElementById('fWearHalt').value) || 3.5;
+  const mode = document.getElementById('fMode').value;
+  const primary = document.getElementById('fPrimary').value;
+  const hedge = mode === 'single_venue_mm' ? primary : document.getElementById('fHedge').value;
   const payload = {
     auto_start: document.getElementById('fAutoStart').value === 'true',
     config: {
       id: document.getElementById('fId').value.trim(),
       name: document.getElementById('fName').value.trim(),
-      mode: document.getElementById('fMode').value,
+      mode,
       asset_class: document.getElementById('fAsset').value,
-      primary_venue: document.getElementById('fPrimary').value,
-      hedge_venue: document.getElementById('fHedge').value,
-      count_hedge_as_target: document.getElementById('fCountHedge').value === 'true',
+      primary_venue: primary,
+      hedge_venue: hedge,
+      count_hedge_as_target: mode === 'single_venue_mm' ? false : document.getElementById('fCountHedge').value === 'true',
       symbols: syms,
       notional_per_cycle_usd: Number(document.getElementById('fNotional').value) || 200,
       daily_target_volume_usd: Number(document.getElementById('fDailyVol').value) || 60000,
       daily_burn_cap_usd: Number(document.getElementById('fBurnCap').value) || 10,
-      rolling_wear_warn_bps: Math.max(0.8, wearHalt - 1.0),
+      rolling_wear_warn_bps: Math.max(0.4, wearHalt - 0.6),
       rolling_wear_halt_bps: wearHalt,
-      hold_min_secs: Number(document.getElementById('fHoldMin').value) || 900,
-      hold_max_secs: Number(document.getElementById('fHoldMax').value) || 2700,
+      hold_min_secs: Number(document.getElementById('fHoldMin').value) || 0,
+      hold_max_secs: Number(document.getElementById('fHoldMax').value) || 0,
       leverage: Number(document.getElementById('fLev').value) || 4,
+      require_zero_fee_hedge: mode === 'single_venue_mm' || hedge === 'lighter',
+      direction_policy: mode === 'cross_maker_taker' ? 'best_edge' : 'auto',
+      max_entry_adverse_basis_bps: mode === 'cross_maker_taker' ? -1.5 : 2.5,
+      entry_fair_pull_bps: mode === 'cross_maker_taker' ? 0.6 : 0.0,
+      entry_requote_ms: mode === 'cross_maker_taker' ? 1000 : 3500,
+      mm_edge_bps: primary === 'bulk' ? 1.8 : 1.5,
+      mm_max_pos_notional_usd: (Number(document.getElementById('fNotional').value) || 200) * 3,
+      mm_min_requote_ms: primary === 'bulk' ? 1500 : 2000,
     }
   };
   const resp = await fetch('./api/tasks', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)}).then(x=>x.json());
@@ -750,6 +816,12 @@ function openEdit(id) {
   document.getElementById('eChaseMs').value = c.chase_timeout_ms;
   document.getElementById('eChaseAdv').value = c.chase_adverse_bps;
   document.getElementById('eMaxBasis').value = c.max_entry_adverse_basis_bps;
+  document.getElementById('eFairPull').value = c.entry_fair_pull_bps || 0;
+  document.getElementById('eZeroFee').value = c.require_zero_fee_hedge ? 'true' : 'false';
+  document.getElementById('eMmEdge').value = c.mm_edge_bps ?? 1.5;
+  document.getElementById('eMmMaxPos').value = c.mm_max_pos_notional_usd ?? 600;
+  document.getElementById('eMmReqMs').value = c.mm_min_requote_ms ?? 2000;
+  document.getElementById('eMmLag').value = c.mm_lag_arm_bps ?? 0;
   updateEditEstimate();
   document.getElementById('editModal').style.display = 'flex';
 }
@@ -771,6 +843,12 @@ async function saveEdit() {
   cfg.chase_timeout_ms = Number(document.getElementById('eChaseMs').value);
   cfg.chase_adverse_bps = Number(document.getElementById('eChaseAdv').value);
   cfg.max_entry_adverse_basis_bps = Number(document.getElementById('eMaxBasis').value);
+  cfg.entry_fair_pull_bps = Number(document.getElementById('eFairPull').value) || 0;
+  cfg.require_zero_fee_hedge = document.getElementById('eZeroFee').value === 'true';
+  cfg.mm_edge_bps = Number(document.getElementById('eMmEdge').value);
+  cfg.mm_max_pos_notional_usd = Number(document.getElementById('eMmMaxPos').value);
+  cfg.mm_min_requote_ms = Number(document.getElementById('eMmReqMs').value);
+  cfg.mm_lag_arm_bps = Number(document.getElementById('eMmLag').value) || 0;
   const resp = await fetch(`./api/tasks/${editingTaskId}/update`, {
     method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(cfg)
   }).then(r=>r.json());
@@ -903,7 +981,7 @@ function renderStatus(st) {
 
     document.getElementById('kpiTodayVol').textContent = fmtUsd(ts.target_volume_usd, 0);
     document.getElementById('kpiVolPct').textContent = `${volPct.toFixed(1)}% / ${fmtUsd(totalTargetDaily, 0)}`;
-    document.getElementById('kpiVenueSplit').innerHTML = `<span>PopDEX <b class="pos">${fmtUsd(ts.popdex_volume_usd,0)}</b></span><span>Bulk <b>${fmtUsd(ts.bulk_volume_usd,0)}</b></span><span>Arcus <b>${fmtUsd(ts.arcus_volume_usd,0)}</b></span>`;
+    document.getElementById('kpiVenueSplit').innerHTML = `<span>Lighter <b class="pos">${fmtUsd(ts.lighter_volume_usd,0)}</b></span><span>Bulk <b>${fmtUsd(ts.bulk_volume_usd,0)}</b></span><span>PopDEX <b>${fmtUsd(ts.popdex_volume_usd,0)}</b></span><span>Arcus <b>${fmtUsd(ts.arcus_volume_usd,0)}</b></span>`;
     document.getElementById('barVol').style.width = volPct.toFixed(1) + '%';
 
     const totOi = (st.active_popdex_oi_usd || 0) + (st.active_bulk_oi_usd || 0) + (st.active_arcus_oi_usd || 0);
@@ -952,13 +1030,17 @@ function renderStatus(st) {
     document.getElementById('taskCount').textContent = `${tasks.length} 个任务`;
     document.getElementById('tasksBody').innerHTML = tasks.map(t => {
       const pCls = t.status === 'RUNNING' ? 'on' : (t.status.startsWith('HALT') ? 'bad' : 'warn');
-      const rwa = t.config.asset_class === 'us_equity' ? '<span class="pill rwa" style="margin-right:4px;">RWA 0bp</span>' : '';
+      const isMm = t.config.mode === 'single_venue_mm';
+      const badge = isMm
+        ? '<span class="pill info" style="margin-right:4px;">M5 做市</span>'
+        : (t.config.asset_class === 'us_equity' ? '<span class="pill rwa" style="margin-right:4px;">RWA 0bp</span>' : '');
+      const chan = isMm ? `${t.config.primary_venue} 单所 0bp MM` : `${t.config.primary_venue} ↔ ${t.config.hedge_venue}`;
       const c = t.active_cycle;
-      const phase = c ? `<span class="pill info">${c.phase}</span>` : `<span class="muted mono" style="font-size:11px;">IDLE</span>`;
+      const phase = c ? `<span class="pill info">${c.phase}</span>` : `<span class="muted mono" style="font-size:11px;">${isMm ? 'MM' : 'IDLE'}</span>`;
       const note = c ? `<b class="mono">${c.symbol}</b> <span class="muted">${c.primary_side==='buy'?'多':'空'} ${(c.primary_entry_qty||0).toFixed(4)}</span>`
-        : (t.last_note ? `<span class="muted" title="${t.last_note}">${t.last_note.slice(0,28)}</span>` : '<span class="muted">待启动</span>');
+        : (t.last_note ? `<span class="muted" title="${t.last_note}">${t.last_note.slice(0,36)}</span>` : '<span class="muted">待启动</span>');
       return `<tr>
-        <td>${rwa}<b>${t.config.name}</b><br/><span class="muted mono" style="font-size:11px;">${t.config.primary_venue} ↔ ${t.config.hedge_venue} · ${t.config.symbols.join(',')}</span></td>
+        <td>${badge}<b>${t.config.name}</b><br/><span class="muted mono" style="font-size:11px;">${chan} · ${t.config.symbols.join(',')}</span></td>
         <td><span class="pill ${pCls}"><span class="dot"></span>${t.status}</span><div style="margin-top:4px;">${phase}</div></td>
         <td>${note}</td>
         <td class="num">${fmtUsd(t.today_target_vol_usd,0)}<br/><span class="muted">/ ${fmtUsd(t.config.daily_target_volume_usd,0)}</span></td>
@@ -1020,14 +1102,14 @@ function renderCycles(cyc) {
     document.getElementById('cyclesBody').innerHTML = cycles.map(c => `
       <tr>
         <td class="mono">${fmtTime(c.started_ts_ms)} <b>${c.symbol}</b></td>
-        <td class="muted mono">${c.primary_venue}↔${c.hedge_venue}</td>
+        <td class="muted mono">${c.mode==='single_venue_mm' ? `${c.primary_venue}·M5` : `${c.primary_venue}↔${c.hedge_venue}`}</td>
         <td><span class="pill ${c.phase==='SETTLED'?'on':'info'}">${c.phase}</span></td>
         <td class="num">${fmtUsd(c.target_volume_usd, 1)}</td>
         <td class="num neg">-${fmtUsd(c.primary_fee_usd + c.hedge_fee_usd, 4)}</td>
         <td class="num ${c.gross_spread_pnl_usd>=0?'pos':'neg'}">${fmtUsd(c.gross_spread_pnl_usd, 4)}</td>
         <td class="num ${c.net_pnl_usd>=0?'pos':'neg'}">${fmtUsd(c.net_pnl_usd, 4)}</td>
         <td class="num ${c.wear_bps>2.5?'neg':c.wear_bps>1.5?'warn-c':'pos'}">${c.wear_bps.toFixed(2)}</td>
-        <td>${c.entry_hedge_was_maker && c.exit_hedge_was_maker ? '<span class="pill on">双Maker</span>' : (c.chase_escape_count > 0 ? `<span class="pill warn">IOC逃生(${c.chase_escape_count})</span>` : '<span class="pill info">混合</span>')}</td>
+        <td>${c.mode==='single_venue_mm' ? (c.close_reason==='mm_ioc_flatten' ? '<span class="pill warn">M5止损</span>' : '<span class="pill on">M5纯做市</span>') : (c.entry_hedge_was_maker && c.exit_hedge_was_maker ? '<span class="pill on">双Maker</span>' : (c.chase_escape_count > 0 ? `<span class="pill warn">IOC逃生(${c.chase_escape_count})</span>` : '<span class="pill info">混合</span>'))}</td>
       </tr>
     `).join('') || '<tr><td colspan="9" class="muted">暂无刷量记录</td></tr>';
 }

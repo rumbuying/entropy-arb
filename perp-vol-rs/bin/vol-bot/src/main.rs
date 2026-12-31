@@ -80,6 +80,10 @@ struct VenuesCfg {
     mainnet: bool,
     #[serde(default = "default_true")]
     shared_api_mode: bool,
+    /// When true (dedicated subaccount mode), ONLY read `VOL_*` credentials and NEVER fall back to
+    /// `perp-arb-rs` / `perp-grid-rs` keys! Guarantees 100% wallet isolation.
+    #[serde(default)]
+    strict_vol_env_only: bool,
     #[serde(default = "default_true")]
     bulk: bool,
     #[serde(default = "default_true")]
@@ -107,6 +111,7 @@ impl Default for VenuesCfg {
         Self {
             mainnet: true,
             shared_api_mode: true,
+            strict_vol_env_only: false,
             bulk: true,
             arcus: true,
             lighter: true,
@@ -322,9 +327,20 @@ async fn main() -> Result<()> {
         venues.insert(VenueId::SimB, sim_b);
     } else {
         let so_path = PathBuf::from(&cfg.server.lighter_so_path);
+        let strict_env = cfg.venues.strict_vol_env_only;
+        let pick_env = |vol_key: &str, fallbacks: &[&str]| -> Option<String> {
+            if strict_env {
+                env_first(&[vol_key])
+            } else {
+                let mut keys = Vec::with_capacity(1 + fallbacks.len());
+                keys.push(vol_key);
+                keys.extend_from_slice(fallbacks);
+                env_first(&keys)
+            }
+        };
         if cfg.venues.bulk {
-            let owner = env_first(&["VOL_BULK_OWNER", "GRID_BULK_OWNER", "BULK_OWNER"]);
-            let secret = env_first(&["VOL_BULK_SECRET", "GRID_BULK_SECRET", "BULK_SECRET"]);
+            let owner = pick_env("VOL_BULK_OWNER", &["GRID_BULK_OWNER", "BULK_OWNER"]);
+            let secret = pick_env("VOL_BULK_SECRET", &["GRID_BULK_SECRET", "BULK_SECRET"]);
             match BulkVenue::new(
                 cfg.venues.mainnet,
                 owner,
@@ -335,9 +351,10 @@ async fn main() -> Result<()> {
             ) {
                 Ok(v) => {
                     info!(
-                        "[vol-bot] Bulk venue ready (creds={}, cap={}/10s)",
+                        "[vol-bot] Bulk venue ready (creds={}, cap={}/10s, strict_vol_env={})",
                         v.has_credentials(),
-                        cfg.venues.bulk_max_writes_per_10s
+                        cfg.venues.bulk_max_writes_per_10s,
+                        strict_env
                     );
                     venues.insert(VenueId::Bulk, Arc::new(v));
                 }
@@ -345,18 +362,16 @@ async fn main() -> Result<()> {
             }
         }
         if cfg.venues.arcus {
-            let addr = env_first(&["VOL_ARCUS_ADDRESS", "GRID_ARCUS_ADDRESS", "ARCUS_ADDRESS"]);
-            let key = env_first(&["VOL_ARCUS_API_KEY", "GRID_ARCUS_API_KEY", "ARCUS_API_KEY"]);
-            let sec = env_first(&[
+            let addr = pick_env("VOL_ARCUS_ADDRESS", &["GRID_ARCUS_ADDRESS", "ARCUS_ADDRESS"]);
+            let key = pick_env("VOL_ARCUS_API_KEY", &["GRID_ARCUS_API_KEY", "ARCUS_API_KEY"]);
+            let sec = pick_env(
                 "VOL_ARCUS_SECRET_KEY",
-                "GRID_ARCUS_SECRET_KEY",
-                "ARCUS_SECRET_KEY",
-            ]);
-            let aidx = env_first(&[
+                &["GRID_ARCUS_SECRET_KEY", "ARCUS_SECRET_KEY"],
+            );
+            let aidx = pick_env(
                 "VOL_ARCUS_ACCOUNT_INDEX",
-                "GRID_ARCUS_ACCOUNT_INDEX",
-                "ARCUS_ACCOUNT_INDEX",
-            ])
+                &["GRID_ARCUS_ACCOUNT_INDEX", "ARCUS_ACCOUNT_INDEX"],
+            )
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
             match ArcusVenue::new(
@@ -380,23 +395,20 @@ async fn main() -> Result<()> {
             }
         }
         if cfg.venues.lighter {
-            let acct = env_first(&[
+            let acct = pick_env(
                 "VOL_LIGHTER_ACCOUNT_INDEX",
-                "GRID_LIGHTER_ACCOUNT_INDEX",
-                "LIGHTER_ACCOUNT_INDEX",
-            ])
+                &["GRID_LIGHTER_ACCOUNT_INDEX", "LIGHTER_ACCOUNT_INDEX"],
+            )
             .and_then(|s| s.parse::<i64>().ok());
-            let kidx = env_first(&[
+            let kidx = pick_env(
                 "VOL_LIGHTER_API_KEY_INDEX",
-                "GRID_LIGHTER_API_KEY_INDEX",
-                "LIGHTER_API_KEY_INDEX",
-            ])
+                &["GRID_LIGHTER_API_KEY_INDEX", "LIGHTER_API_KEY_INDEX"],
+            )
             .and_then(|s| s.parse::<i32>().ok());
-            let pk = env_first(&[
+            let pk = pick_env(
                 "VOL_LIGHTER_API_PRIVATE_KEY",
-                "GRID_LIGHTER_API_PRIVATE_KEY",
-                "LIGHTER_API_PRIVATE_KEY",
-            ]);
+                &["GRID_LIGHTER_API_PRIVATE_KEY", "LIGHTER_API_PRIVATE_KEY"],
+            );
             match LighterVenue::new(
                 VenueId::Lighter,
                 Some(&so_path),
@@ -421,14 +433,14 @@ async fn main() -> Result<()> {
             }
         }
         if cfg.venues.lighter_rh {
-            let acct = env_first(&["VOL_LIGHTER_RH_ACCOUNT_INDEX", "LIGHTER_RH_ACCOUNT_INDEX"])
+            let acct = pick_env("VOL_LIGHTER_RH_ACCOUNT_INDEX", &["LIGHTER_RH_ACCOUNT_INDEX"])
                 .and_then(|s| s.parse::<i64>().ok());
-            let kidx = env_first(&["VOL_LIGHTER_RH_API_KEY_INDEX", "LIGHTER_RH_API_KEY_INDEX"])
+            let kidx = pick_env("VOL_LIGHTER_RH_API_KEY_INDEX", &["LIGHTER_RH_API_KEY_INDEX"])
                 .and_then(|s| s.parse::<i32>().ok());
-            let pk = env_first(&[
+            let pk = pick_env(
                 "VOL_LIGHTER_RH_API_PRIVATE_KEY",
-                "LIGHTER_RH_API_PRIVATE_KEY",
-            ]);
+                &["LIGHTER_RH_API_PRIVATE_KEY"],
+            );
             match LighterVenue::new(
                 VenueId::LighterRh,
                 Some(&so_path),
@@ -448,8 +460,8 @@ async fn main() -> Result<()> {
             }
         }
         if cfg.venues.popdex {
-            let main_addr = env_first(&["VOL_POPDEX_MAIN_ADDRESS", "POPDEX_MAIN_ADDRESS"]);
-            let agent_pk = env_first(&["VOL_POPDEX_AGENT_PRIVATE_KEY", "POPDEX_AGENT_PRIVATE_KEY"]);
+            let main_addr = pick_env("VOL_POPDEX_MAIN_ADDRESS", &["POPDEX_MAIN_ADDRESS"]);
+            let agent_pk = pick_env("VOL_POPDEX_AGENT_PRIVATE_KEY", &["POPDEX_AGENT_PRIVATE_KEY"]);
             match PopDexVenue::new(
                 cfg.venues.mainnet,
                 main_addr.as_deref(),

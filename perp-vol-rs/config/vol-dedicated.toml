@@ -1,0 +1,209 @@
+# ==============================================================================
+# perp-vol-rs Dedicated Subaccount Profile (Route B + Route C)
+# ==============================================================================
+# Calibrated from 1-second 24h tick-recorder replay (2026-12-30, 46,252 snaps):
+#   - Route B1 (Lighter Standard 0/0bp M5, 4 focused syms):  ~+$8..$22 / $1M
+#   - Route B2 (Bulk 0bp Maker M5, [ANT, XRP]):              ~+$13..$40 / $1M pre-rebate
+#                                                            (-$5..+$15 / $1M post -0.2bp rebate)
+#   - Route C  (PopDEX 1bp Maker <-> Lighter 0bp IOC):       ~+$86..$116 / $1M (vs old $372/$1M)
+#
+# Defaults to DRY-RUN unless `--live` is explicitly passed on CLI.
+# All tasks are seeded PAUSED so you can inspect quotes before enabling one by one!
+
+[server]
+bind = "127.0.0.1:8795"
+db_path = "data/perp-vol-dedicated.sqlite3"
+lighter_so_path = "vendor/lighter/lighter-signer-linux-amd64.so"
+reconcile_interval_secs = 15
+
+[venues]
+mainnet = true
+# Dedicated subaccounts -> no shared-nonce contention, full local pacer throughput!
+shared_api_mode = false
+# Hard safety isolation: ONLY load `VOL_*` keys from .env (never inherit arb/grid keys!)
+strict_vol_env_only = true
+
+bulk = true
+arcus = false
+lighter = true
+lighter_rh = false
+popdex = true
+binance_leader = true
+
+# Full dedicated-subaccount rate-limit budgets
+lighter_max_rpm = 35
+bulk_max_writes_per_10s = 12
+popdex_max_reqs_per_10s = 16
+arcus_max_reqs_per_10s = 8
+
+[risk]
+min_free_margin_open_ratio = 0.25
+emergency_free_margin_ratio = 0.16
+max_global_daily_burn_usd = 30.0
+# Dedicated subaccounts have zero conflict with perp-arb-rs / perp-grid-rs
+excluded_venue_symbols = []
+
+# ==============================================================================
+# ROUTE B1: Lighter Standard (0.00bp / 0.00bp) Single-Venue Pure-Maker MM (M5)
+# ==============================================================================
+# Keep strictly 3 focused symbols per 35-RPM account (~10 writes/min/sym + ~10 RPM headroom
+# for Route C hedges), 100% DISJOINT from popdex-lighter-c1/c2 ([XRP], [SOL])!
+# Replay (15%-30% cancel-race stress): +0.08bp..+0.22bp ($8..$22 / $1M)!
+# Rollout tip: start at clip=$200 / max_pos=$600 for 24h, then scale to $350-$500 / $1000-$1500.
+[[tasks]]
+id = "lighter-mm-0bp"
+name = "Lighter 0bp 纯做市主力 (Route B1 · SUI/HYPE/DOGE)"
+mode = "single_venue_mm"
+asset_class = "crypto"
+primary_venue = "lighter"
+hedge_venue = "lighter"
+count_hedge_as_target = false
+symbols = ["SUI", "HYPE", "DOGE"]
+notional_per_cycle_usd = 200.0
+size_jitter_pct = 0.15
+daily_target_volume_usd = 500000.0
+daily_burn_cap_usd = 12.0
+rolling_wear_warn_bps = 0.6
+rolling_wear_halt_bps = 1.2
+rolling_wear_window_usd = 25000.0
+hold_min_secs = 0
+hold_max_secs = 0
+cooldown_min_secs = 0
+cooldown_max_secs = 0
+toxic_jump_bps = 1.2
+ioc_slippage_bps = 25.0
+max_order_age_secs = 60
+direction_policy = "auto"
+leverage = 10
+require_zero_fee_hedge = true
+mm_max_pos_notional_usd = 600.0
+mm_min_spread_bps = 0.8
+mm_edge_bps = 1.5
+mm_inv_skew_bps = 4.0
+mm_lag_arm_bps = 0.0
+mm_min_requote_ms = 2000
+mm_deadband_bps = 1.0
+mm_hard_stop_bps = 45.0
+mm_exit_tighten_secs = 60
+
+# ==============================================================================
+# ROUTE B2: Bulk (0.00bp Maker, -0.2bp Rebate >=0.5% share) Single-Venue MM (M5)
+# ==============================================================================
+# Pruned LIT/NEAR (toxic tail) and BTC/ETH (0.01bp protocol MM).
+# Focused on wide-spread [ANT, XRP]: replay +0.13bp..+0.40bp pre-rebate (-0.07..+0.20bp post-rebate).
+[[tasks]]
+id = "bulk-mm-0bp"
+name = "Bulk 0bp 纯做市 (Route B2 · ANT/XRP)"
+mode = "single_venue_mm"
+asset_class = "crypto"
+primary_venue = "bulk"
+hedge_venue = "bulk"
+count_hedge_as_target = false
+symbols = ["ANT", "XRP"]
+notional_per_cycle_usd = 200.0
+size_jitter_pct = 0.15
+daily_target_volume_usd = 300000.0
+daily_burn_cap_usd = 12.0
+rolling_wear_warn_bps = 0.8
+rolling_wear_halt_bps = 1.5
+rolling_wear_window_usd = 20000.0
+hold_min_secs = 0
+hold_max_secs = 0
+cooldown_min_secs = 0
+cooldown_max_secs = 0
+toxic_jump_bps = 1.2
+ioc_slippage_bps = 25.0
+max_order_age_secs = 60
+direction_policy = "auto"
+leverage = 10
+require_zero_fee_hedge = true
+mm_max_pos_notional_usd = 600.0
+mm_min_spread_bps = 0.6
+mm_edge_bps = 1.8
+mm_inv_skew_bps = 4.0
+mm_lag_arm_bps = 0.0
+mm_min_requote_ms = 1500
+mm_deadband_bps = 0.8
+mm_hard_stop_bps = 40.0
+mm_exit_tighten_secs = 60
+
+# ==============================================================================
+# ROUTE C (Slot 1 & Slot 2): PopDEX (1.00bp Maker) <-> Lighter Standard (0.00bp IOC)
+# ==============================================================================
+# Two disjoint parallel slots ([XRP] + [SOL]), 100% DISJOINT from lighter-mm-0bp ([SUI, HYPE, DOGE])
+# on the same Lighter subaccount — zero intra-account position netting or lease contention!
+# Strict positive-edge entry (min +1.5bp vs Lighter IOC) + 0.6bp Binance fair-pull + 0bp hedge gate.
+# Replay (15%-30% cancel-race stress): XRP +0.17bp..+0.63bp, SOL +0.87bp..+1.12bp (down 4x from $372/$1M)!
+[[tasks]]
+id = "popdex-lighter-c1"
+name = "PopDEX ↔ Lighter 正边缘快刷 #1 (XRP)"
+mode = "cross_maker_taker"
+asset_class = "crypto"
+primary_venue = "popdex"
+hedge_venue = "lighter"
+count_hedge_as_target = false
+symbols = ["XRP"]
+notional_per_cycle_usd = 300.0
+size_jitter_pct = 0.20
+daily_target_volume_usd = 150000.0
+daily_burn_cap_usd = 15.0
+rolling_wear_warn_bps = 1.2
+rolling_wear_halt_bps = 1.8
+rolling_wear_window_usd = 15000.0
+hold_min_secs = 60
+hold_max_secs = 150
+cooldown_min_secs = 10
+cooldown_max_secs = 25
+entry_offset_bps = 0.3
+max_entry_adverse_basis_bps = -1.5
+exit_start_edge_bps = 1.5
+exit_end_edge_bps = 0.3
+chase_timeout_ms = 0
+chase_adverse_bps = 2.0
+toxic_jump_bps = 1.0
+ioc_slippage_bps = 20.0
+max_order_age_secs = 45
+direction_policy = "best_edge"
+min_funding_carry_apr_pct = 0.0
+carry_extend_hold_max_secs = 0
+leverage = 8
+require_zero_fee_hedge = true
+entry_fair_pull_bps = 0.6
+entry_requote_ms = 1000
+
+[[tasks]]
+id = "popdex-lighter-c2"
+name = "PopDEX ↔ Lighter 正边缘快刷 #2 (SOL)"
+mode = "cross_maker_taker"
+asset_class = "crypto"
+primary_venue = "popdex"
+hedge_venue = "lighter"
+count_hedge_as_target = false
+symbols = ["SOL"]
+notional_per_cycle_usd = 300.0
+size_jitter_pct = 0.20
+daily_target_volume_usd = 150000.0
+daily_burn_cap_usd = 15.0
+rolling_wear_warn_bps = 1.2
+rolling_wear_halt_bps = 1.8
+rolling_wear_window_usd = 15000.0
+hold_min_secs = 60
+hold_max_secs = 150
+cooldown_min_secs = 10
+cooldown_max_secs = 25
+entry_offset_bps = 0.3
+max_entry_adverse_basis_bps = -1.5
+exit_start_edge_bps = 1.5
+exit_end_edge_bps = 0.3
+chase_timeout_ms = 0
+chase_adverse_bps = 2.0
+toxic_jump_bps = 1.0
+ioc_slippage_bps = 20.0
+max_order_age_secs = 45
+direction_policy = "best_edge"
+min_funding_carry_apr_pct = 0.0
+carry_extend_hold_max_secs = 0
+leverage = 8
+require_zero_fee_hedge = true
+entry_fair_pull_bps = 0.6
+entry_requote_ms = 1000

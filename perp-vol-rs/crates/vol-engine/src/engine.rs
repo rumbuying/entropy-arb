@@ -1,4 +1,5 @@
 use crate::guard::{evaluate_rolling_wear, GlobalRiskConfig, SharedAccountGuard};
+use crate::mm_exec::MmSymbolRuntime;
 use anyhow::{anyhow, Result};
 use chrono::{Timelike, Utc};
 use parking_lot::{Mutex, RwLock};
@@ -10,12 +11,13 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::MissedTickBehavior;
 use tracing::{error, info, warn};
 use vol_core::{
-    choose_direction, compute_chase_maker_price, compute_entry_quote, compute_exit_quote,
-    compute_ioc_price, is_tradfi_metal_symbol, is_tradfi_metal_weekend_closed, now_ms,
-    pacer_allows_new_cycle, quantize_common_qty, score_symbol, AccountSnapshot, AssetClass,
-    AttributionSummary, CyclePhase, CycleRecord, DualEwmaBasis, FillEvent, ForeignOccupancy,
-    JitterRng, MarketBbo, MarkoutTracker, OrderPolicy, Side, StaleQuoteTracker, SymbolScore,
-    TaskStatus, ToxicGuard, UsEquitySession, UsdgFxTracker, VenueId, VolMode, VolTaskConfig,
+    best_executable_edge, choose_direction_with_basis, compute_chase_maker_price,
+    compute_entry_quote, compute_exit_quote, compute_ioc_price, is_tradfi_metal_symbol,
+    is_tradfi_metal_weekend_closed, now_ms, pacer_allows_new_cycle, quantize_common_qty,
+    score_symbol, AccountSnapshot, AssetClass, AttributionSummary, CyclePhase, CycleRecord,
+    DirectionPolicy, DualEwmaBasis, FillEvent, ForeignOccupancy, JitterRng, MarketBbo,
+    MarkoutTracker, OrderPolicy, Side, StaleQuoteTracker, SymbolScore, TaskStatus, ToxicGuard,
+    UsEquitySession, UsdgFxTracker, VenueId, VolMode, VolTaskConfig,
 };
 use vol_store::{StoredTask, VolStore, WearSnapshot};
 use vol_venues::{
@@ -24,7 +26,7 @@ use vol_venues::{
 
 /// Build a compact ASCII client order ID (`<= 29 bytes`, hyphens only — no `'_'` because
 /// PopDEX Order precompile rejects underscores) that clearly identifies `vol-bot` ownership (`vol-` prefix).
-fn make_vol_cloid(task_id: &str, ts_ms: i64, suffix: &str) -> String {
+pub(crate) fn make_vol_cloid(task_id: &str, ts_ms: i64, suffix: &str) -> String {
     let tag: String = task_id
         .chars()
         .map(|c| if c == '_' { '-' } else { c })
@@ -51,13 +53,13 @@ pub struct TrackedOrder {
 }
 
 #[derive(Debug, Clone)]
-struct OrderOwnership {
-    task_id: String,
-    cycle_id: String,
-    symbol: String,
-    side: Side,
-    is_hedge: bool,
-    is_exit: bool,
+pub(crate) struct OrderOwnership {
+    pub task_id: String,
+    pub cycle_id: String,
+    pub symbol: String,
+    pub side: Side,
+    pub is_hedge: bool,
+    pub is_exit: bool,
 }
 
 #[derive(Default)]
@@ -88,6 +90,7 @@ pub struct ActiveCycleState {
     pub active_order: Option<TrackedOrder>,
     pub chase_started_ts_ms: Option<i64>,
     pub chase_start_leader_mid: Option<f64>,
+    pub entry_leader_mid: Option<f64>,
     pub exit_started_ts_ms: Option<i64>,
     pub last_funding_ts_ms: i64,
     pub last_requote_ts_ms: i64,
@@ -110,6 +113,7 @@ impl ActiveCycleState {
             active_order,
             chase_started_ts_ms: None,
             chase_start_leader_mid: None,
+            entry_leader_mid: None,
             exit_started_ts_ms: None,
             last_funding_ts_ms: now,
             last_requote_ts_ms: now,
@@ -128,17 +132,18 @@ impl ActiveCycleState {
 }
 
 #[derive(Debug, Clone)]
-struct TaskRuntime {
-    stored: StoredTask,
-    active_cycle: Option<ActiveCycleState>,
-    last_direction: Option<Side>,
-    cooldown_until_ms: i64,
-    wear_widen_bps: f64,
-    rolling_wear_bps: f64,
-    rolling_window_vol_usd: f64,
-    today_target_vol_usd: f64,
-    today_net_pnl_usd: f64,
-    last_note: Option<String>,
+pub(crate) struct TaskRuntime {
+    pub stored: StoredTask,
+    pub active_cycle: Option<ActiveCycleState>,
+    pub mm_syms: HashMap<String, MmSymbolRuntime>,
+    pub last_direction: Option<Side>,
+    pub cooldown_until_ms: i64,
+    pub wear_widen_bps: f64,
+    pub rolling_wear_bps: f64,
+    pub rolling_window_vol_usd: f64,
+    pub today_target_vol_usd: f64,
+    pub today_net_pnl_usd: f64,
+    pub last_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,30 +241,33 @@ pub struct EngineHandle {
 }
 
 pub struct VolEngine {
-    venues: HashMap<VenueId, Arc<dyn VolVenue>>,
+    pub(crate) venues: HashMap<VenueId, Arc<dyn VolVenue>>,
     binance_leader: Option<Arc<BinanceFuturesLeader>>,
-    specs: SharedSpecs,
-    bbos: SharedBbos,
-    store: Arc<VolStore>,
-    risk: GlobalRiskConfig,
-    sim_mode: bool,
+    pub(crate) specs: SharedSpecs,
+    pub(crate) bbos: SharedBbos,
+    pub(crate) store: Arc<VolStore>,
+    pub(crate) risk: GlobalRiskConfig,
+    pub(crate) sim_mode: bool,
     guard: SharedAccountGuard,
     toxic: ToxicGuard,
-    markout: MarkoutTracker,
+    pub(crate) markout: MarkoutTracker,
     stale_quotes: StaleQuoteTracker,
     usdg_fx: UsdgFxTracker,
     basis_map: HashMap<(VenueId, VenueId, String), DualEwmaBasis>,
-    accounts: HashMap<VenueId, AccountSnapshot>,
-    tasks: HashMap<String, TaskRuntime>,
+    pub(crate) accounts: HashMap<VenueId, AccountSnapshot>,
+    pub(crate) tasks: HashMap<String, TaskRuntime>,
     /// Recently owned order IDs / cloids strictly bound to (task_id, cycle_id, symbol, side)
-    owned_orders_by_id: HashMap<(VenueId, String), OrderOwnership>,
-    owned_orders_by_cloid: HashMap<(VenueId, String), OrderOwnership>,
+    pub(crate) owned_orders_by_id: HashMap<(VenueId, String), OrderOwnership>,
+    pub(crate) owned_orders_by_cloid: HashMap<(VenueId, String), OrderOwnership>,
     /// 15s ring buffer of WS fills that arrived before HTTP place_limit ACK (e.g. fast Bulk/Lighter fills)
     unmatched_recent_fills: VecDeque<(i64, FillEvent)>,
     rng: JitterRng,
     snapshot: Arc<RwLock<EngineStatusSnapshot>>,
     reconcile_interval_secs: u64,
     last_wear_snap_ms: i64,
+    cached_today_summary: AttributionSummary,
+    cached_all_time_summary: AttributionSummary,
+    cached_summaries_day_ms: i64,
     cmd_rx: mpsc::Receiver<EngineCmd>,
     event_rx: Option<mpsc::Receiver<VenueEvent>>,
     event_tx: mpsc::Sender<VenueEvent>,
@@ -382,6 +390,9 @@ impl VolEngine {
             snapshot: snapshot.clone(),
             reconcile_interval_secs: reconcile_interval_secs.max(5),
             last_wear_snap_ms: 0,
+            cached_today_summary: AttributionSummary::default(),
+            cached_all_time_summary: AttributionSummary::default(),
+            cached_summaries_day_ms: 0,
             cmd_rx,
             event_rx: Some(event_rx),
             event_tx,
@@ -436,6 +447,7 @@ impl VolEngine {
                 TaskRuntime {
                     stored: st,
                     active_cycle: None,
+                    mm_syms: HashMap::new(),
                     last_direction: None,
                     cooldown_until_ms: 0,
                     wear_widen_bps: 0.0,
@@ -465,18 +477,26 @@ impl VolEngine {
                     "[vol-engine] hot-adopting open cycle {} ({} {} phase={:?})",
                     cyc.cycle_id, cyc.symbol, cyc.primary_venue, cyc.phase
                 );
-                // If it was mid-quoting-exit on shutdown, active order was cancelled -> resume cleanly
-                let adopted_phase = match cyc.phase {
-                    CyclePhase::QuotingEntry => CyclePhase::ChasingHedge,
-                    CyclePhase::QuotingExit => CyclePhase::QuotingExit,
-                    other => other,
-                };
-                cyc.phase = adopted_phase;
-                tr.last_direction = Some(cyc.primary_side);
-                tr.active_cycle = Some(ActiveCycleState {
-                    last_requote_ts_ms: 0,
-                    ..ActiveCycleState::new(cyc, None, now)
-                });
+                if tr.stored.config.mode == VolMode::SingleVenueMm {
+                    let mm = tr.mm_syms.entry(cyc.symbol.clone()).or_default();
+                    mm.pos.qty = cyc.primary_open_qty();
+                    mm.pos.avg_entry_px = cyc.primary_entry_vwap();
+                    mm.pos.open_ts_ms = cyc.started_ts_ms;
+                    mm.active_cycle = Some(cyc);
+                } else {
+                    // If it was mid-quoting-exit on shutdown, active order was cancelled -> resume cleanly
+                    let adopted_phase = match cyc.phase {
+                        CyclePhase::QuotingEntry => CyclePhase::ChasingHedge,
+                        CyclePhase::QuotingExit => CyclePhase::QuotingExit,
+                        other => other,
+                    };
+                    cyc.phase = adopted_phase;
+                    tr.last_direction = Some(cyc.primary_side);
+                    tr.active_cycle = Some(ActiveCycleState {
+                        last_requote_ts_ms: 0,
+                        ..ActiveCycleState::new(cyc, None, now)
+                    });
+                }
             }
         }
         self.refresh_task_stats();
@@ -680,6 +700,11 @@ impl VolEngine {
                 leases.insert((ac.cycle.primary_venue, ac.cycle.symbol.clone()), tid.clone());
                 leases.insert((ac.cycle.hedge_venue, ac.cycle.symbol.clone()), tid.clone());
             }
+            for (sym, mm) in &tr.mm_syms {
+                if mm.pos.qty.abs() > 1e-12 || mm.bid_order.is_some() || mm.ask_order.is_some() {
+                    leases.insert((tr.stored.config.primary_venue, sym.clone()), tid.clone());
+                }
+            }
         }
         self.guard.set_vol_leases(leases);
 
@@ -754,6 +779,16 @@ impl VolEngine {
                                 break;
                             }
                         }
+                    }
+                }
+            } else if tr.stored.config.mode == VolMode::SingleVenueMm
+                && tr.stored.status == TaskStatus::Running
+                && tr.mm_syms.values().any(|m| m.pos.qty.abs() > 1e-12)
+            {
+                let vid = tr.stored.config.primary_venue;
+                if let Some(acc) = self.accounts.get(&vid) {
+                    if acc.equity_usd > 10.0 && acc.free_margin_ratio() < emer_ratio {
+                        to_escape.push((tid.clone(), vid, acc.free_margin_ratio()));
                     }
                 }
             }
@@ -832,6 +867,20 @@ impl VolEngine {
                     own_cloids.insert(ord.client_order_id.clone());
                 }
             }
+            let pv = tr.stored.config.primary_venue;
+            for (sym, mm) in &tr.mm_syms {
+                if mm.pos.qty.abs() > 1e-12 {
+                    *own_pos.entry((pv, sym.clone())).or_insert(0.0) += mm.pos.qty;
+                }
+                if let Some(ref o) = mm.bid_order {
+                    own_oids.insert(o.order_id.clone());
+                    own_cloids.insert(o.client_order_id.clone());
+                }
+                if let Some(ref o) = mm.ask_order {
+                    own_oids.insert(o.order_id.clone());
+                    own_cloids.insert(o.client_order_id.clone());
+                }
+            }
         }
         (own_pos, own_oids, own_cloids)
     }
@@ -845,6 +894,17 @@ impl VolEngine {
                     cancels.push(ord);
                 }
                 let _ = self.store.upsert_cycle(&ac.cycle);
+            }
+            for mm in tr.mm_syms.values_mut() {
+                if let Some(ord) = mm.bid_order.take() {
+                    cancels.push(ord);
+                }
+                if let Some(ord) = mm.ask_order.take() {
+                    cancels.push(ord);
+                }
+                if let Some(ref cyc) = mm.active_cycle {
+                    let _ = self.store.upsert_cycle(cyc);
+                }
             }
             let _ = self.store.upsert_task(&tr.stored);
         }
@@ -933,6 +993,7 @@ impl VolEngine {
         let tr = TaskRuntime {
             stored,
             active_cycle: None,
+            mm_syms: HashMap::new(),
             last_direction: None,
             cooldown_until_ms: 0,
             wear_widen_bps: 0.0,
@@ -1027,6 +1088,14 @@ impl VolEngine {
         if let Some(ord) = cancel_ord {
             self.cancel_tracked_order(&ord).await;
         }
+        let is_mm = self
+            .tasks
+            .get(id)
+            .map(|t| t.stored.config.mode == VolMode::SingleVenueMm)
+            .unwrap_or(false);
+        if is_mm {
+            self.pause_mm_task_orders(id).await;
+        }
         self.store.log_event("INFO", Some(id), "Task paused");
         let tr = self.tasks.get(id).unwrap();
         Ok(Self::make_task_view(tr, now_ms()))
@@ -1039,7 +1108,12 @@ impl VolEngine {
                 .tasks
                 .get_mut(id)
                 .ok_or_else(|| anyhow!("task '{id}' not found"))?;
-            tr.stored.status = if flatten && tr.active_cycle.is_some() {
+            let has_mm_open = tr.stored.config.mode == VolMode::SingleVenueMm
+                && tr
+                    .mm_syms
+                    .values()
+                    .any(|m| m.pos.qty.abs() > 1e-12 || m.bid_order.is_some() || m.ask_order.is_some());
+            tr.stored.status = if flatten && (tr.active_cycle.is_some() || has_mm_open) {
                 TaskStatus::Stopping
             } else {
                 TaskStatus::Stopped
@@ -1114,8 +1188,12 @@ impl VolEngine {
 
     fn delete_task_inner(&mut self, id: &str) -> Result<()> {
         if let Some(tr) = self.tasks.get(id) {
-            if tr.active_cycle.is_some() {
-                return Err(anyhow!("cannot delete task '{id}' while a cycle is active; stop & flatten first"));
+            let has_mm_open = tr
+                .mm_syms
+                .values()
+                .any(|m| m.pos.qty.abs() > 1e-12 || m.bid_order.is_some() || m.ask_order.is_some());
+            if tr.active_cycle.is_some() || has_mm_open {
+                return Err(anyhow!("cannot delete task '{id}' while a cycle or M5 inventory is active; stop & flatten first"));
             }
         }
         self.tasks.remove(id);
@@ -1148,6 +1226,8 @@ impl VolEngine {
                 self.toxic.on_leader_tick(&symbol, mid, ts_ms, min_jump);
 
                 // Immediate defensive actions:
+                // 0) Mode M5 single-venue MM signal update & sub-10ms toxic pull
+                self.on_mm_leader_tick(&symbol, mid, wall_now).await;
                 // 1) Pull resting entry/exit quotes on threatened side
                 // 2) Check M2 chase adverse escape trigger
                 let task_ids: Vec<String> = self.tasks.keys().cloned().collect();
@@ -1157,6 +1237,7 @@ impl VolEngine {
             }
             VenueEvent::BboUpdated { venue, symbol, bbo } => {
                 self.update_basis_and_fx(venue, &symbol, bbo.mid(), bbo.ts_ms);
+                self.on_mm_bbo_updated(venue, &symbol, bbo.mid(), bbo.ts_ms);
                 // US Equity Mutual Cross-Venue Hard-Pull (Arcus <-> Lighter-RH):
                 // Equities have no Binance-F feed, so a >= equity_jump_pull_bps move on EITHER venue triggers toxic defense.
                 let eq_tasks: Vec<(String, f64)> = self
@@ -1207,6 +1288,26 @@ impl VolEngine {
                                 ac.active_order = None;
                                 if ac.cycle.phase == CyclePhase::QuotingEntry {
                                     ac.entry_order_closed_ms = Some(now_ms());
+                                }
+                            }
+                        }
+                    }
+                    if !status.eq_ignore_ascii_case("filled") {
+                        for mm in tr.mm_syms.values_mut() {
+                            for slot in [&mut mm.bid_order, &mut mm.ask_order] {
+                                let matched = slot
+                                    .as_ref()
+                                    .map(|o| {
+                                        o.venue == venue
+                                            && (o.order_id == order_id
+                                                || client_order_id
+                                                    .as_deref()
+                                                    .map(|c| c == o.client_order_id)
+                                                    .unwrap_or(false))
+                                    })
+                                    .unwrap_or(false);
+                                if matched {
+                                    *slot = None;
                                 }
                             }
                         }
@@ -1323,13 +1424,40 @@ impl VolEngine {
         Self::effective_pair_basis_bps_from(&self.basis_map, &self.usdg_fx, pv, hv, symbol, now)
     }
 
-    fn candidate_conflict(
+    pub(crate) fn candidate_conflict(
         &self,
         task_id: &str,
         pv: VenueId,
         hv: VenueId,
         symbol: &str,
     ) -> Option<String> {
+        // Immediate intra-engine lease check so two tasks inside perp-vol-rs can NEVER
+        // simultaneously trade the same (venue, symbol) even between 15s reconcile ticks!
+        for (other_id, other) in &self.tasks {
+            if other_id == task_id {
+                continue;
+            }
+            if let Some(ref ac) = other.active_cycle {
+                if ac.cycle.symbol == symbol
+                    && (ac.cycle.primary_venue == pv
+                        || ac.cycle.primary_venue == hv
+                        || ac.cycle.hedge_venue == pv
+                        || ac.cycle.hedge_venue == hv)
+                {
+                    return Some(format!("active_vol_task:{other_id}"));
+                }
+            }
+            if let Some(mm) = other.mm_syms.get(symbol) {
+                let ov = other.stored.config.primary_venue;
+                if (ov == pv || ov == hv)
+                    && (mm.pos.qty.abs() > 1e-12
+                        || mm.bid_order.is_some()
+                        || mm.ask_order.is_some())
+                {
+                    return Some(format!("active_mm_task:{other_id}"));
+                }
+            }
+        }
         self.guard
             .check_pair_conflict(task_id, pv, hv, symbol)
             .or_else(|| {
@@ -1361,16 +1489,33 @@ impl VolEngine {
                 if ac.cycle.phase == CyclePhase::QuotingEntry && ac.entry_cancel_requested_ms.is_some() {
                     None
                 } else if let Some(ref ord) = ac.active_order {
-                    if self.toxic.is_side_toxic(symbol, ord.side, now) {
+                    let fair_pull = ac.cycle.phase == CyclePhase::QuotingEntry
+                        && tr.stored.config.entry_fair_pull_bps > 0.0
+                        && ac
+                            .entry_leader_mid
+                            .filter(|m| *m > 0.0)
+                            .map(|ref_mid| {
+                                let adv_bps = ((leader_mid / ref_mid) - 1.0)
+                                    * 10_000.0
+                                    * (-ord.side.sign());
+                                adv_bps >= tr.stored.config.entry_fair_pull_bps
+                            })
+                            .unwrap_or(false);
+                    if self.toxic.is_side_toxic(symbol, ord.side, now) || fair_pull {
+                        let pull_reason = if fair_pull {
+                            "entry_fair_pull_aborted"
+                        } else {
+                            "toxic_pull_aborted"
+                        };
                         if ac.cycle.phase == CyclePhase::QuotingEntry && ac.cycle.primary_entry_qty <= 1e-12 {
                             let o = ord.clone();
                             ac.entry_cancel_requested_ms = Some(now);
-                            ac.entry_cancel_reason = Some("toxic_pull_aborted".into());
+                            ac.entry_cancel_reason = Some(pull_reason.into());
                             if self.sim_mode {
                                 ac.active_order = None;
                                 ac.cycle.phase = CyclePhase::Settled;
                                 ac.cycle.settled_ts_ms = Some(now);
-                                ac.cycle.close_reason = Some("toxic_pull_aborted".into());
+                                ac.cycle.close_reason = Some(pull_reason.into());
                                 let _ = self.store.upsert_cycle(&ac.cycle);
                                 tr.active_cycle = None;
                             }
@@ -1457,7 +1602,7 @@ impl VolEngine {
         }
     }
 
-    fn register_owned_order(
+    pub(crate) fn register_owned_order(
         &mut self,
         venue: VenueId,
         order_id: Option<&str>,
@@ -1519,6 +1664,10 @@ impl VolEngine {
         }
 
         let task_id = owner.task_id.clone();
+        if owner.cycle_id.starts_with("mm:") {
+            self.handle_mm_fill(&task_id, fill).await;
+            return;
+        }
         let is_hedge = owner.is_hedge;
         let is_exit = owner.is_exit;
 
@@ -1873,6 +2022,9 @@ impl VolEngine {
 
     async fn on_fast_tick(&mut self) {
         let now = now_ms();
+        if Self::cst_today_start_ms() != self.cached_summaries_day_ms {
+            self.refresh_task_stats();
+        }
 
         // 1. Settle 1s markout probes
         let bbos_ref = self.bbos.clone();
@@ -1890,6 +2042,13 @@ impl VolEngine {
                         ac.cycle.markout_1s_bps = Some(m.markout_bps);
                     }
                 }
+                if tr.stored.config.mode == VolMode::SingleVenueMm
+                    && tr.stored.config.primary_venue == m.venue
+                {
+                    if let Some(mm) = tr.mm_syms.get_mut(&m.symbol) {
+                        mm.signal.record_markout(m.markout_bps);
+                    }
+                }
             }
         }
 
@@ -1902,13 +2061,20 @@ impl VolEngine {
     }
 
     async fn tick_task(&mut self, task_id: &str, now: i64) {
-        let phase = match self.tasks.get(task_id) {
-            Some(tr) => match &tr.active_cycle {
-                Some(ac) => ac.cycle.phase,
-                None => CyclePhase::Idle,
-            },
+        let (is_mm, phase) = match self.tasks.get(task_id) {
+            Some(tr) => (
+                tr.stored.config.mode == VolMode::SingleVenueMm,
+                match &tr.active_cycle {
+                    Some(ac) => ac.cycle.phase,
+                    None => CyclePhase::Idle,
+                },
+            ),
             None => return,
         };
+        if is_mm {
+            self.tick_mm_task(task_id, now).await;
+            return;
+        }
 
         match phase {
             CyclePhase::Idle => self.tick_idle(task_id, now).await,
@@ -2022,7 +2188,27 @@ impl VolEngine {
         // Score candidate symbols and pick the best conflict-free eligible symbol
         let mut best: Option<SymbolScore> = None;
         let mut carry_gated_count = 0usize;
+        let mut fee_gated_note: Option<String> = None;
+        let mut edge_gated_count = 0usize;
         for sym in cfg.canonical_symbols() {
+            if cfg.require_zero_fee_hedge {
+                let h_taker = self
+                    .specs
+                    .read()
+                    .get(&(cfg.hedge_venue, sym.clone()))
+                    .map(|s| s.taker_fee_bps);
+                if let Some(tf) = h_taker {
+                    if tf > 0.05 {
+                        fee_gated_note.get_or_insert_with(|| {
+                            format!(
+                                "hedge_fee_not_zero_{}({}: taker={:.2}bp > 0.05bp)",
+                                cfg.hedge_venue, sym, tf
+                            )
+                        });
+                        continue;
+                    }
+                }
+            }
             let conflict =
                 self.candidate_conflict(task_id, cfg.primary_venue, cfg.hedge_venue, &sym);
             let pb = self.bbos.read().get(&(cfg.primary_venue, sym.clone())).copied();
@@ -2034,7 +2220,7 @@ impl VolEngine {
                 .penalty_points(cfg.primary_venue, &sym, now);
             let eq_basis_bps =
                 self.effective_pair_basis_bps(cfg.primary_venue, cfg.hedge_venue, &sym, now);
-            let sc = score_symbol(
+            let mut sc = score_symbol(
                 &sym,
                 cfg.primary_venue,
                 cfg.hedge_venue,
@@ -2054,6 +2240,24 @@ impl VolEngine {
                         continue;
                     }
                 }
+                // Route C: prioritize symbols with live positive executable Maker+IOC edge
+                if cfg.direction_policy == DirectionPolicy::BestEdge
+                    || cfg.max_entry_adverse_basis_bps < 0.0
+                {
+                    if let (Some(p), Some(h)) = (pb.as_ref(), hb.as_ref()) {
+                        let (_, best_edge, _, _) = best_executable_edge(p, h, eq_basis_bps);
+                        let min_req = if cfg.max_entry_adverse_basis_bps < 0.0 {
+                            -cfg.max_entry_adverse_basis_bps - 2.5
+                        } else {
+                            -cfg.max_entry_adverse_basis_bps - 15.0
+                        };
+                        if best_edge < min_req {
+                            edge_gated_count += 1;
+                            continue;
+                        }
+                        sc.score += 4.0 * best_edge.clamp(-5.0, 10.0);
+                    }
+                }
                 if best.as_ref().map(|b| sc.score > b.score).unwrap_or(true) {
                     best = Some(sc);
                 }
@@ -2061,10 +2265,17 @@ impl VolEngine {
         }
 
         let Some(chosen) = best else {
-            let note = if carry_gated_count > 0 {
+            let note = if let Some(fn_note) = fee_gated_note {
+                fn_note
+            } else if carry_gated_count > 0 {
                 format!(
                     "carry_below_min ({} symbols < {:.1}% APR)",
                     carry_gated_count, cfg.min_funding_carry_apr_pct
+                )
+            } else if edge_gated_count > 0 {
+                format!(
+                    "waiting_positive_edge ({} syms below min edge {:.2}bp)",
+                    edge_gated_count, -cfg.max_entry_adverse_basis_bps
                 )
             } else {
                 "no_eligible_symbol (all conflicted with arb/grid or missing/wide BBO)".into()
@@ -2110,7 +2321,9 @@ impl VolEngine {
             .map(|a| a.free_margin_ratio())
             .unwrap_or(0.8);
 
-        let side = choose_direction(
+        let eq_basis_bps =
+            self.effective_pair_basis_bps(cfg.primary_venue, cfg.hedge_venue, &chosen.symbol, now);
+        let side = choose_direction_with_basis(
             cfg.direction_policy,
             last_dir,
             &p_bbo,
@@ -2118,14 +2331,13 @@ impl VolEngine {
             p_free,
             h_free,
             seq,
+            eq_basis_bps,
         );
         if self.toxic.is_side_toxic(&chosen.symbol, side, now) {
             self.set_task_note(task_id, format!("toxic_wait_{}", chosen.symbol));
             return;
         }
 
-        let eq_basis_bps =
-            self.effective_pair_basis_bps(cfg.primary_venue, cfg.hedge_venue, &chosen.symbol, now);
         let q_dec = compute_entry_quote(
             &p_spec,
             &p_bbo,
@@ -2227,6 +2439,13 @@ impl VolEngine {
         );
         let _ = self.store.upsert_cycle(&cyc);
 
+        let entry_leader_mid = self
+            .bbos
+            .read()
+            .get(&(VenueId::BinanceF, chosen.symbol.clone()))
+            .filter(|b| b.is_valid())
+            .map(|b| b.mid());
+
         if let Some(tr) = self.tasks.get_mut(task_id) {
             tr.stored.cycle_seq += 1;
             tr.stored.updated_ts_ms = now;
@@ -2236,7 +2455,7 @@ impl VolEngine {
                 "quoting_entry {} {:?} {:.5} @ {:.4}",
                 chosen.symbol, side, qty, q_dec.price
             ));
-            tr.active_cycle = Some(ActiveCycleState::new(
+            let mut ac = ActiveCycleState::new(
                 cyc,
                 Some(TrackedOrder {
                     venue: cfg.primary_venue,
@@ -2253,7 +2472,9 @@ impl VolEngine {
                     placed_ts_ms: now,
                 }),
                 now,
-            ));
+            );
+            ac.entry_leader_mid = entry_leader_mid;
+            tr.active_cycle = Some(ac);
         }
         self.replay_buffered_fills(cfg.primary_venue, &oid, &[cloid.as_str(), norm_cloid.as_str()])
             .await;
@@ -2361,10 +2582,12 @@ impl VolEngine {
             };
             let cfg = &tr.stored.config;
             let age_secs = ((now - ord.placed_ts_ms).max(0) / 1000) as u64;
+            let req_ms = cfg.entry_requote_ms.clamp(400, 10_000) as i64;
+            let drift_thresh_bps = if cfg.entry_fair_pull_bps > 0.0 { 1.0 } else { 2.0 };
             if age_secs >= cfg.max_order_age_secs {
                 Some(("stale_age", ord.clone()))
-            } else if now - ac.last_requote_ts_ms >= 3_500 {
-                // Check if BBO drifted away by >= 2.0 bp
+            } else if now - ac.last_requote_ts_ms >= req_ms {
+                // Check if BBO drifted away
                 let pb = self.bbos.read().get(&(ord.venue, ord.symbol.clone())).copied();
                 if let Some(bbo) = pb.filter(|b| b.is_valid()) {
                     let ref_px = match ord.side {
@@ -2372,7 +2595,7 @@ impl VolEngine {
                         Side::Sell => bbo.ask,
                     };
                     let drift_bps = ((ref_px / ord.price) - 1.0).abs() * 10_000.0;
-                    if drift_bps >= 2.0 {
+                    if drift_bps >= drift_thresh_bps {
                         Some(("bbo_drift", ord.clone()))
                     } else {
                         None
@@ -3556,7 +3779,7 @@ impl VolEngine {
         }
     }
 
-    async fn replay_buffered_fills(&mut self, venue: VenueId, order_id: &str, cloids: &[&str]) {
+    pub(crate) async fn replay_buffered_fills(&mut self, venue: VenueId, order_id: &str, cloids: &[&str]) {
         let mut matched = Vec::new();
         let mut keep = VecDeque::new();
         while let Some((t, f)) = self.unmatched_recent_fills.pop_front() {
@@ -3578,7 +3801,7 @@ impl VolEngine {
         }
     }
 
-    async fn cancel_tracked_order(&self, ord: &TrackedOrder) {
+    pub(crate) async fn cancel_tracked_order(&self, ord: &TrackedOrder) {
         if self.risk.dry_run {
             return;
         }
@@ -3595,7 +3818,7 @@ impl VolEngine {
         }
     }
 
-    fn qty_step_for(specs: &SharedSpecs, venue: VenueId, symbol: &str) -> f64 {
+    pub(crate) fn qty_step_for(specs: &SharedSpecs, venue: VenueId, symbol: &str) -> f64 {
         specs
             .read()
             .get(&(venue, symbol.to_string()))
@@ -3611,7 +3834,7 @@ impl VolEngine {
             .map(|b| b.mid())
     }
 
-    fn set_task_note(&mut self, task_id: &str, note: String) {
+    pub(crate) fn set_task_note(&mut self, task_id: &str, note: String) {
         if let Some(tr) = self.tasks.get_mut(task_id) {
             tr.last_note = Some(note);
         }
@@ -3630,13 +3853,13 @@ impl VolEngine {
         midnight_cst_as_utc - cst_offset_ms
     }
 
-    fn refresh_task_stats(&mut self) {
+    pub(crate) fn refresh_task_stats(&mut self) {
         let today_start_ms = Self::cst_today_start_ms();
         let task_ids: Vec<String> = self.tasks.keys().cloned().collect();
         for tid in task_ids {
             let recent = self
                 .store
-                .load_recent_cycles(Some(&tid), None, 200)
+                .load_recent_filled_cycles(Some(&tid), None, 200)
                 .unwrap_or_default();
             let today_cycles: Vec<CycleRecord> = recent
                 .iter()
@@ -3693,42 +3916,63 @@ impl VolEngine {
                 }
             }
         }
-    }
-
-    fn compute_summaries(&self) -> (AttributionSummary, AttributionSummary) {
-        let today_start_ms = Self::cst_today_start_ms();
-        let all = self
-            .store
-            .load_recent_cycles(None, None, 3000)
-            .unwrap_or_default();
+        // Refresh cached global today & all-time summaries without unfilled-row truncation!
+        let all = self.store.load_all_cycles().unwrap_or_default();
         let today: Vec<CycleRecord> = all
             .iter()
             .filter(|c| c.started_ts_ms >= today_start_ms)
             .cloned()
             .collect();
+        self.cached_today_summary = AttributionSummary::from_cycles(&today);
+        self.cached_all_time_summary = AttributionSummary::from_cycles(&all);
+        self.cached_summaries_day_ms = today_start_ms;
+    }
+
+    pub(crate) fn compute_summaries(&self) -> (AttributionSummary, AttributionSummary) {
         (
-            AttributionSummary::from_cycles(&today),
-            AttributionSummary::from_cycles(&all),
+            self.cached_today_summary.clone(),
+            self.cached_all_time_summary.clone(),
         )
     }
 
     fn compute_active_oi(&self) -> (f64, f64, f64) {
-        let active: Vec<CycleRecord> = self
+        let mut active: Vec<CycleRecord> = self
             .tasks
             .values()
             .filter_map(|t| t.active_cycle.as_ref().map(|a| a.cycle.clone()))
             .collect();
+        for t in self.tasks.values() {
+            for mm in t.mm_syms.values() {
+                if let Some(ref cyc) = mm.active_cycle {
+                    active.push(cyc.clone());
+                }
+            }
+        }
         VolStore::summarize_open_oi(&active)
     }
 
     fn make_task_view(tr: &TaskRuntime, now: i64) -> TaskView {
         let cd_rem = ((tr.cooldown_until_ms - now) / 1000).max(0);
+        let active_cycle = tr.active_cycle.as_ref().map(|a| a.cycle.clone()).or_else(|| {
+            tr.mm_syms
+                .values()
+                .find_map(|m| m.active_cycle.as_ref().cloned())
+        });
+        let active_order = tr
+            .active_cycle
+            .as_ref()
+            .and_then(|a| a.active_order.clone())
+            .or_else(|| {
+                tr.mm_syms
+                    .values()
+                    .find_map(|m| m.bid_order.clone().or_else(|| m.ask_order.clone()))
+            });
         TaskView {
             config: tr.stored.config.clone(),
             status: tr.stored.status,
             status_reason: tr.stored.status_reason.clone(),
-            active_cycle: tr.active_cycle.as_ref().map(|a| a.cycle.clone()),
-            active_order: tr.active_cycle.as_ref().and_then(|a| a.active_order.clone()),
+            active_cycle,
+            active_order,
             rolling_wear_bps: tr.rolling_wear_bps,
             rolling_window_vol_usd: tr.rolling_window_vol_usd,
             today_target_vol_usd: tr.today_target_vol_usd,
@@ -3951,6 +4195,19 @@ mod tests {
             min_funding_carry_apr_pct: 0.0,
             carry_extend_hold_max_secs: 0,
             leverage: 4,
+            max_concurrent_cycles: 1,
+            require_zero_fee_hedge: false,
+            entry_fair_pull_bps: 0.0,
+            entry_requote_ms: 3_500,
+            mm_max_pos_notional_usd: 600.0,
+            mm_min_spread_bps: 0.8,
+            mm_edge_bps: 1.5,
+            mm_inv_skew_bps: 4.0,
+            mm_lag_arm_bps: 0.0,
+            mm_min_requote_ms: 2_000,
+            mm_deadband_bps: 0.8,
+            mm_hard_stop_bps: 45.0,
+            mm_exit_tighten_secs: 60,
         }
     }
 
@@ -4619,5 +4876,246 @@ mod tests {
         std::fs::write(&tmp, r#"{"enabled":false,"rules":{"vol.halt_margin":true}}"#).unwrap();
         assert!(!is_telegram_rule_enabled_at(&tmp, "vol.halt_margin"));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn m5_single_venue_mm_roundtrip_settles_cycle_and_venue_ledger() {
+        let (mut engine, handle, sim_a, _sim_b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+        // Widen SimA spread slightly to 3.3bp so M5 quotes both bid and ask cleanly
+        sim_a.push_bbo("ETH", 2999.5, 3000.5, 0.0);
+
+        let mut cfg = base_sim_task("t-m5", vec!["ETH"]);
+        cfg.mode = VolMode::SingleVenueMm;
+        cfg.primary_venue = VenueId::SimA;
+        cfg.hedge_venue = VenueId::SimA;
+        cfg.count_hedge_as_target = false;
+        cfg.notional_per_cycle_usd = 300.0;
+        cfg.mm_max_pos_notional_usd = 900.0;
+        cfg.mm_min_spread_bps = 0.5;
+        cfg.mm_edge_bps = 1.0;
+        cfg.mm_min_requote_ms = 500;
+        cfg.mm_deadband_bps = 0.5;
+        engine.create_task_inner(cfg, true).unwrap();
+        engine.reconcile_all().await;
+
+        // Tick 1: places two-sided PostOnly bid + ask on SimA
+        engine.step_once_for_test().await;
+        assert_eq!(
+            sim_a.open_order_count(),
+            2,
+            "M5 must place both bid and ask resting quotes on SimA!"
+        );
+        let (bid_ord, ask_ord) = {
+            let mm = engine
+                .tasks
+                .get("t-m5")
+                .unwrap()
+                .mm_syms
+                .get("ETH")
+                .unwrap();
+            (
+                mm.bid_order.clone().expect("bid order"),
+                mm.ask_order.clone().expect("ask order"),
+            )
+        };
+        assert!(bid_ord.price < ask_ord.price);
+
+        // Simulate Buy fill at bid -> opens long M5 inventory & CycleRecord
+        engine
+            .handle_fill(FillEvent {
+                venue: VenueId::SimA,
+                symbol: "ETH".into(),
+                trade_id: "m5_buy_1".into(),
+                order_id: bid_ord.order_id.clone(),
+                client_order_id: Some(bid_ord.client_order_id.clone()),
+                side: Side::Buy,
+                price: bid_ord.price,
+                qty: bid_ord.qty,
+                fee_usd: 0.0,
+                is_maker: true,
+                ts_ms: now_ms(),
+            })
+            .await;
+        assert!(
+            engine.tasks.get("t-m5").unwrap().mm_syms["ETH"]
+                .active_cycle
+                .is_some()
+        );
+
+        // Duplicate WS trade_id must be ignored idempotently!
+        engine
+            .handle_fill(FillEvent {
+                venue: VenueId::SimA,
+                symbol: "ETH".into(),
+                trade_id: "m5_buy_1".into(),
+                order_id: bid_ord.order_id.clone(),
+                client_order_id: Some(bid_ord.client_order_id.clone()),
+                side: Side::Buy,
+                price: bid_ord.price,
+                qty: bid_ord.qty,
+                fee_usd: 0.0,
+                is_maker: true,
+                ts_ms: now_ms(),
+            })
+            .await;
+        assert!(
+            (engine.tasks.get("t-m5").unwrap().mm_syms["ETH"].pos.qty - bid_ord.qty).abs() < 1e-9,
+            "duplicate M5 fill must not double-count inventory"
+        );
+
+        // Simulate Sell fill at ask -> closes roundtrip with positive spread capture!
+        engine
+            .handle_fill(FillEvent {
+                venue: VenueId::SimA,
+                symbol: "ETH".into(),
+                trade_id: "m5_sell_1".into(),
+                order_id: ask_ord.order_id.clone(),
+                client_order_id: Some(ask_ord.client_order_id.clone()),
+                side: Side::Sell,
+                price: ask_ord.price,
+                qty: bid_ord.qty,
+                fee_usd: 0.0,
+                is_maker: true,
+                ts_ms: now_ms(),
+            })
+            .await;
+
+        assert!(
+            engine.tasks.get("t-m5").unwrap().mm_syms["ETH"]
+                .active_cycle
+                .is_none(),
+            "flat M5 roundtrip must settle active_cycle"
+        );
+        let cycles = handle
+            .store
+            .load_recent_filled_cycles(Some("t-m5"), None, 10)
+            .unwrap();
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0].phase, CyclePhase::Settled);
+        assert!(cycles[0].net_pnl_usd > 0.0, "spread capture should be profitable");
+        assert!(cycles[0].wear_bps < 0.0, "profitable roundtrip has negative wear");
+        assert!(cycles[0].target_volume_usd > 500.0);
+
+        let ledger = handle.store.compute_and_write_venue_ledger().unwrap();
+        let sim_a_l = ledger.venues.get("sim_a").expect("sim_a ledger entry");
+        assert!(sim_a_l.realized_price_pnl_usd > 0.0);
+    }
+
+    #[tokio::test]
+    async fn route_c_zero_fee_hedge_gate_and_best_edge_entry() {
+        // SimB has 2.8bp taker fee (like Lighter Advanced tier) -> require_zero_fee_hedge MUST block!
+        let (mut engine, _handle, sim_a, sim_b, _sd) = setup_sim_engine(1.0, 0.4, 2.8).await;
+        let mut cfg = base_sim_task("t-rc-gate", vec!["ETH"]);
+        cfg.mode = VolMode::CrossMakerTaker;
+        cfg.direction_policy = DirectionPolicy::BestEdge;
+        cfg.require_zero_fee_hedge = true;
+        cfg.max_entry_adverse_basis_bps = -1.5;
+        engine.create_task_inner(cfg, true).unwrap();
+        engine.reconcile_all().await;
+
+        // Even with +5bp favorable edge, 2.8bp hedge taker fee MUST block entry!
+        sim_a.push_bbo("ETH", 2998.0, 2998.5, 0.0);
+        sim_b.push_bbo("ETH", 3000.0, 3000.5, 0.0);
+        engine.step_once_for_test().await;
+        assert_eq!(
+            sim_a.open_order_count(),
+            0,
+            "require_zero_fee_hedge must block paid hedge tier"
+        );
+        let note = engine
+            .tasks
+            .get("t-rc-gate")
+            .unwrap()
+            .last_note
+            .clone()
+            .unwrap_or_default();
+        assert!(
+            note.contains("hedge_fee_not_zero"),
+            "expected fee gate note, got: {note}"
+        );
+
+        // Now test with 0.0bp hedge taker fee + BestEdge: should pick Buy on SimA when SimB bid > SimA bid!
+        let (mut engine2, _h2, sim_a2, sim_b2, _sd2) = setup_sim_engine(1.0, 0.0, 0.0).await;
+        let mut cfg2 = base_sim_task("t-rc-ok", vec!["ETH"]);
+        cfg2.mode = VolMode::CrossMakerTaker;
+        cfg2.direction_policy = DirectionPolicy::BestEdge;
+        cfg2.require_zero_fee_hedge = true;
+        cfg2.max_entry_adverse_basis_bps = -1.5;
+        cfg2.entry_offset_bps = 0.2;
+        engine2.create_task_inner(cfg2, true).unwrap();
+        engine2.reconcile_all().await;
+
+        sim_a2.push_bbo("ETH", 2998.5, 2999.0, 0.0);
+        sim_b2.push_bbo("ETH", 3000.0, 3000.5, 0.0);
+        engine2.step_once_for_test().await;
+        assert_eq!(
+            sim_a2.open_order_count(),
+            1,
+            "BestEdge with +5bp edge & 0bp hedge must place entry order"
+        );
+        let ac = engine2
+            .tasks
+            .get("t-rc-ok")
+            .unwrap()
+            .active_cycle
+            .as_ref()
+            .unwrap();
+        assert_eq!(ac.cycle.primary_side, Side::Buy);
+    }
+
+    #[tokio::test]
+    async fn filled_cycle_summaries_not_truncated_by_unfilled_rows() {
+        let (mut engine, handle, _sim_a, _sim_b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+        let cfg = base_sim_task("t-trunc", vec!["ETH"]);
+        engine.create_task_inner(cfg.clone(), false).unwrap();
+
+        let now = now_ms();
+        // Insert 2 genuine filled cycles older than 260 unfilled entry-cancel cycles!
+        for i in 0..2 {
+            let mut c = CycleRecord::new(
+                format!("real_{i}"),
+                &cfg,
+                "ETH".into(),
+                Side::Buy,
+                0.5,
+                60,
+                now - 500_000 + i * 1000,
+            );
+            c.phase = CyclePhase::Settled;
+            c.settled_ts_ms = Some(now - 499_000 + i * 1000);
+            c.primary_entry_qty = 0.5;
+            c.primary_entry_notional = 1500.0;
+            c.primary_exit_qty = 0.5;
+            c.primary_exit_notional = 1499.7;
+            c.recompute_attribution(None);
+            handle.store.upsert_cycle(&c).unwrap();
+        }
+        // Insert 260 newer unfilled cycles (more than the old LIMIT 200!)
+        for i in 0..260 {
+            let mut c = CycleRecord::new(
+                format!("empty_{i}"),
+                &cfg,
+                "ETH".into(),
+                Side::Buy,
+                0.5,
+                60,
+                now - 260_000 + i * 500,
+            );
+            c.phase = CyclePhase::Settled;
+            c.settled_ts_ms = Some(now - 259_500 + i * 500);
+            c.close_reason = Some("entry_requote_bbo_drift".into());
+            handle.store.upsert_cycle(&c).unwrap();
+        }
+
+        engine.refresh_task_stats();
+        let tr = engine.tasks.get("t-trunc").unwrap();
+        assert!(
+            tr.today_target_vol_usd > 5900.0,
+            "today_target_vol_usd must not be drowned by 260 unfilled rows, got {}",
+            tr.today_target_vol_usd
+        );
+        let (_, all_sum) = engine.compute_summaries();
+        assert_eq!(all_sum.completed_cycles, 2);
+        assert!(all_sum.target_volume_usd > 5900.0);
     }
 }

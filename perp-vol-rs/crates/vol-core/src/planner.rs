@@ -48,6 +48,57 @@ impl JitterRng {
     }
 }
 
+/// Compute best executable Maker(Primary) + IOC(Hedge) edge in bps after stripping `eq_basis_bps`.
+/// Returns `(best_side, best_edge_bps, buy_edge_bps, sell_edge_bps)`.
+pub fn best_executable_edge(
+    primary_bbo: &MarketBbo,
+    hedge_bbo: &MarketBbo,
+    eq_basis_bps: f64,
+) -> (Side, f64, f64, f64) {
+    if !primary_bbo.is_valid() || !hedge_bbo.is_valid() {
+        return (Side::Buy, -999.0, -999.0, -999.0);
+    }
+    let basis_mult = 1.0 + eq_basis_bps.clamp(-40.0, 40.0) / 10_000.0;
+    // Buy Primary at bid, Sell Hedge IOC at bid*basis_mult -> positive when hedge_ref > primary_bid
+    let buy_edge = ((hedge_bbo.bid * basis_mult) / primary_bbo.bid - 1.0) * 10_000.0;
+    // Sell Primary at ask, Buy Hedge IOC at ask*basis_mult -> positive when primary_ask > hedge_ref
+    let sell_edge = (primary_bbo.ask / (hedge_bbo.ask * basis_mult) - 1.0) * 10_000.0;
+    if buy_edge >= sell_edge {
+        (Side::Buy, buy_edge, buy_edge, sell_edge)
+    } else {
+        (Side::Sell, sell_edge, buy_edge, sell_edge)
+    }
+}
+
+/// Choose entry direction on Primary venue considering policy, basis edge, margin skew, and funding carry.
+#[allow(clippy::too_many_arguments)]
+pub fn choose_direction_with_basis(
+    policy: DirectionPolicy,
+    last_side: Option<Side>,
+    primary_bbo: &MarketBbo,
+    hedge_bbo: &MarketBbo,
+    primary_free_ratio: f64,
+    hedge_free_ratio: f64,
+    cycle_index: u64,
+    eq_basis_bps: f64,
+) -> Side {
+    match policy {
+        DirectionPolicy::BestEdge => {
+            let (side, _, _, _) = best_executable_edge(primary_bbo, hedge_bbo, eq_basis_bps);
+            side
+        }
+        other => choose_direction(
+            other,
+            last_side,
+            primary_bbo,
+            hedge_bbo,
+            primary_free_ratio,
+            hedge_free_ratio,
+            cycle_index,
+        ),
+    }
+}
+
 /// Choose entry direction on Primary venue considering:
 /// 1. Explicit policy (`PrimaryLong`, `PrimaryShort`, `Alternate`)
 /// 2. Margin skew protection (if one venue's free margin ratio is tight, flip bias to avoid compounding skew)
@@ -64,6 +115,10 @@ pub fn choose_direction(
     match policy {
         DirectionPolicy::PrimaryLong => Side::Buy,
         DirectionPolicy::PrimaryShort => Side::Sell,
+        DirectionPolicy::BestEdge => {
+            let (side, _, _, _) = best_executable_edge(primary_bbo, hedge_bbo, 0.0);
+            side
+        }
         DirectionPolicy::Alternate => match last_side {
             Some(s) => s.opposite(),
             None => {
@@ -174,7 +229,10 @@ pub fn compute_entry_quote(
             Side::Buy => (primary_bbo.bid - safe_px) / primary_bbo.bid * 10_000.0,
             Side::Sell => (safe_px - primary_bbo.ask) / primary_bbo.ask * 10_000.0,
         };
-        if gap_from_bbo_bps > 15.0 {
+        // In strict positive-edge mode (`max_adverse_basis_bps < 0`), reject immediately if we
+        // would have to sit > 2.5bp behind BBO so slots stay free for symbols with live positive edge!
+        let max_gap = if max_adverse_basis_bps < 0.0 { 2.5 } else { 15.0 };
+        if gap_from_bbo_bps > max_gap {
             return QuoteDecision {
                 price: safe_px,
                 allowed: false,
@@ -408,17 +466,24 @@ pub fn preview_estimate(req: &PreviewRequest) -> PreviewResponse {
         1440.0
     };
 
-    let fee_per_target_vol = if req.count_hedge_as_target {
+    let fee_per_target_vol = if req.mode == VolMode::SingleVenueMm {
+        p_fee
+    } else if req.count_hedge_as_target {
         0.5 * (p_fee + h_fee)
     } else {
         p_fee + h_fee
     };
     let (exec_lo, exec_hi) = match req.mode {
         VolMode::CrossMakerMaker => (0.5, 1.2),
-        VolMode::CrossMakerTaker => (0.6, 1.5),
+        VolMode::CrossMakerTaker => (0.2, 0.9),
         VolMode::BasisHoldPair => (0.3, 1.0),
+        VolMode::SingleVenueMm => (-0.4, 0.4),
     };
-    let wear_lo = (fee_per_target_vol + exec_lo).max(0.2);
+    let wear_lo = if req.mode == VolMode::SingleVenueMm {
+        fee_per_target_vol + exec_lo
+    } else {
+        (fee_per_target_vol + exec_lo).max(0.2)
+    };
     let wear_hi = (fee_per_target_vol + exec_hi).max(wear_lo + 0.4);
     let wear_mid = 0.5 * (wear_lo + wear_hi);
 
@@ -441,7 +506,9 @@ pub fn preview_estimate(req: &PreviewRequest) -> PreviewResponse {
     let daily_hi = effective_daily_mid * 1.15;
 
     let mut notes = Vec::new();
-    if req.asset_class == AssetClass::UsEquity {
+    if req.mode == VolMode::SingleVenueMm {
+        notes.push("M5 单所纯做市模式：锚定 Binance-F 公允价双边挂 PostOnly 吃点差 + 动态库存偏斜，在 0bp 通道上可实现极低磨损甚至正收益刷量。".into());
+    } else if req.asset_class == AssetClass::UsEquity {
         notes.push("美股/RWA 零费通道：Arcus RWA Maker 0.00bp + Lighter-RH 0.00bp，仅美股常规时段 (09:30-15:48 ET) 自动开仓并做 USDG/USDC 汇率剥离。".into());
     } else if req.count_hedge_as_target {
         notes.push("双目标互刷模式：Bulk + Arcus 两边成交量与 OI 均计入目标，资金 OI 效率 200%。".into());
@@ -515,6 +582,19 @@ mod tests {
             min_funding_carry_apr_pct: 0.0,
             carry_extend_hold_max_secs: 0,
             leverage: 4,
+            max_concurrent_cycles: 1,
+            require_zero_fee_hedge: false,
+            entry_fair_pull_bps: 0.0,
+            entry_requote_ms: 3500,
+            mm_max_pos_notional_usd: 600.0,
+            mm_min_spread_bps: 0.8,
+            mm_edge_bps: 0.35,
+            mm_inv_skew_bps: 4.0,
+            mm_lag_arm_bps: 0.0,
+            mm_min_requote_ms: 2000,
+            mm_deadband_bps: 0.8,
+            mm_hard_stop_bps: 45.0,
+            mm_exit_tighten_secs: 60,
         };
         let mut c = CycleRecord::new("cyc-1".into(), &cfg, "ETH".into(), Side::Buy, 0.1, 900, 1000);
         // Primary Buy 0.1 @ 3000 (0 fee), Hedge Sell 0.1 @ 3000.3 (0.045 fee = 1.5bp)

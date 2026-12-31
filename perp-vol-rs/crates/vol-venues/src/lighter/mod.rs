@@ -107,7 +107,12 @@ impl LighterVenue {
             .user_agent("perp-vol-rs/0.1")
             .build()?;
 
-        let rpm = max_rpm.clamp(4, 30);
+        let rpm = max_rpm.clamp(4, 38);
+        let min_spacing = if shared_api_key {
+            Duration::from_millis(800)
+        } else {
+            Duration::from_millis(200)
+        };
 
         Ok(Self {
             venue_id,
@@ -124,7 +129,7 @@ impl LighterVenue {
             order_filled_qty: Arc::new(Mutex::new(HashMap::new())),
             nonce: AtomicI64::new(-1),
             nonce_lock: AsyncMutex::new(()),
-            pacer: SlidingPacer::new(rpm, Duration::from_secs(60), Duration::from_millis(800)),
+            pacer: SlidingPacer::new(rpm, Duration::from_secs(60), min_spacing),
             stream_ok: Arc::new(AtomicBool::new(false)),
             account_fee_bps: Arc::new(RwLock::new((0.0, 0.0))),
         })
