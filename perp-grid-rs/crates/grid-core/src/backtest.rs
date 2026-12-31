@@ -1,8 +1,8 @@
 use crate::indicators::{check_trend_pause, compute_regime_metrics};
 use crate::overlay::{evaluate_overlay_step, OverlayEvalInput};
 use crate::planner::{
-    apply_fill_lifo, build_ladder, compute_desired_orders_at_pivot, nearest_level_index,
-    preview_grid, resolve_sticky_pivot,
+    apply_fill_lifo, build_ladder, compute_desired_orders_at_pivot, lots_unrealized_pnl,
+    nearest_level_index, preview_grid, resolve_sticky_pivot,
 };
 use crate::trailing::evaluate_trailing_shift;
 use crate::types::{
@@ -115,7 +115,8 @@ pub fn run_historical_backtest_with_overlay(
     // Optional Scheme 1 dual-curve overlay simulation (evaluated side-by-side on exact same candles!)
     let run_overlay = compare_overlay || cfg.overlay.mode != OverlayMode::Off;
     let mut overlay_cfg = cfg.clone();
-    if run_overlay && overlay_cfg.overlay.mode == OverlayMode::Off {
+    if run_overlay {
+        // Historical backtest always evaluates Scheme 1 in deterministic Shadow mode
         overlay_cfg.overlay.mode = OverlayMode::Shadow;
     }
     let overlay_margin_usd = overlay_cfg
@@ -143,16 +144,7 @@ pub fn run_historical_backtest_with_overlay(
         if cur_pos.abs() < 1e-12 || lots.is_empty() {
             return 0.0;
         }
-        let tot_q: f64 = lots.iter().map(|l| l.qty).sum();
-        if tot_q <= 1e-12 {
-            return 0.0;
-        }
-        let avg_entry: f64 = lots.iter().map(|l| l.price * l.qty).sum::<f64>() / tot_q;
-        if cur_pos > 0.0 {
-            (px - avg_entry) * cur_pos
-        } else {
-            (avg_entry - px) * (-cur_pos)
-        }
+        lots_unrealized_pnl(lots, px)
     };
 
     for (bar_i, bar) in candles.iter().enumerate() {
@@ -465,6 +457,7 @@ pub fn run_historical_backtest_with_overlay(
                     exec_cost_rate: ov_exec_cost_rate,
                     now_ts_ms: bar.ts_ms,
                     conflict_reason: None,
+                    current_live_qty: None,
                 },
                 &mut ov_state,
             );
@@ -691,5 +684,74 @@ mod tests {
         assert!(ov.protective_bars_pct > 10.0, "expected protective hedge activation in crash");
         assert!(ov.overlay_net_pnl_usd > 0.0, "protective short should profit in crash, got {}", ov.overlay_net_pnl_usd);
         assert!(ov.combined_max_drawdown_pct < res_ov.max_drawdown_pct);
+
+        // Bull breakout test: verifies causal 10d Donchian breakout triggers BreakoutFollow in backtest!
+        let bull: Vec<Candle> = (0..320)
+            .map(|i| {
+                let px = if i < 200 {
+                    47_000.0 + ((i as f64 * 0.4).sin()) * 600.0
+                } else {
+                    47_600.0 + ((i - 200) as f64) * 180.0
+                };
+                Candle {
+                    ts_ms: 1_700_000_000_000 + i * 3_600_000,
+                    open: px - 30.0,
+                    high: px + 80.0,
+                    low: px - 80.0,
+                    close: px,
+                    volume: 100.0,
+                }
+            })
+            .collect();
+        let res_bull =
+            run_historical_backtest_with_overlay(&cfg, &spec, &bull, 0.00001, 24.0, true, Some(10.0));
+        assert!(res_bull.valid);
+        let ov_bull = res_bull.overlay.expect("bull overlay comparison present");
+        assert!(
+            ov_bull.breakout_bars_pct > 5.0,
+            "expected causal 10d Donchian breakout follow to activate, got {}%",
+            ov_bull.breakout_bars_pct
+        );
+        assert!(
+            ov_bull.overlay_net_pnl_usd > 0.0,
+            "bull breakout leg should profit on strong upside trend, got {}",
+            ov_bull.overlay_net_pnl_usd
+        );
+
+        // Neutral grid upside squeeze test: verifies bidirectional protective LONG triggers on Neutral!
+        let mut neutral_cfg = cfg.clone();
+        neutral_cfg.direction = GridDirection::Neutral;
+        let res_neu = run_historical_backtest_with_overlay(
+            &neutral_cfg,
+            &spec,
+            &bull,
+            0.00001,
+            24.0,
+            true,
+            Some(10.0),
+        );
+        assert!(res_neu.valid);
+        let ov_neu = res_neu.overlay.expect("neutral overlay comparison present");
+        assert!(
+            res_neu.unrealized_pnl_usd < -10.0,
+            "squeezed neutral short grid must report negative unrealized PnL, got {}",
+            res_neu.unrealized_pnl_usd
+        );
+        assert!(
+            ov_neu.protective_bars_pct > 5.0,
+            "expected neutral short-squeeze protective LONG to activate, got {}%",
+            ov_neu.protective_bars_pct
+        );
+        assert!(
+            ov_neu.overlay_net_pnl_usd > 0.0,
+            "protective LONG on squeezed neutral grid should profit, got {}",
+            ov_neu.overlay_net_pnl_usd
+        );
+        assert!(
+            ov_neu.combined_max_drawdown_pct < res_neu.max_drawdown_pct,
+            "protective LONG should cut neutral squeeze drawdown ({:.1}% vs {:.1}%)",
+            ov_neu.combined_max_drawdown_pct,
+            res_neu.max_drawdown_pct
+        );
     }
 }

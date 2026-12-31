@@ -409,8 +409,9 @@ impl GridVenue for HyperliquidVenue {
         let margin_used = f64_val(ms.get("totalMarginUsed"));
         let withdrawable = f64_val(ch.get("withdrawable"));
 
-        // Exact unified account formula (proven in perp-arb-rs commit 7d3149a):
-        // spot USDC total (if unified account has USDC in spot) + perp accountValue
+        // Exact Hyperliquid Unified Account formula (matches perp-arb-rs commit 7d3149a):
+        // On unified accounts, `spot.total` ALREADY equals complete real-time equity
+        // (cash + margin + live uPnL + funding), while `ch_eq` also reflects `marginUsed + uPnL`.
         let mut spot_usdc_total = 0.0;
         let mut spot_usdc_hold = 0.0;
         if let Some(bals) = spot.get("balances").and_then(|v| v.as_array()) {
@@ -418,16 +419,17 @@ impl GridVenue for HyperliquidVenue {
                 if b.get("coin").and_then(|v| v.as_str()) == Some("USDC") {
                     spot_usdc_total = f64_val(b.get("total"));
                     spot_usdc_hold = f64_val(b.get("hold"));
+                    break;
                 }
             }
         }
-        // In HL unified accounts, spot USDC backs perps; avoid double-counting if ch_eq already mirrors spot
-        let equity = if ch_eq > 0.0 {
-            ch_eq + (spot_usdc_total - spot_usdc_hold).max(0.0)
-        } else {
-            spot_usdc_total
-        };
-        let free_margin = withdrawable.max((equity - margin_used).max(0.0));
+        let (equity, free_margin) = compute_hl_unified_equity(
+            ch_eq,
+            margin_used,
+            withdrawable,
+            spot_usdc_total,
+            spot_usdc_hold,
+        );
 
         let mut positions = HashMap::new();
         if let Some(arr) = ch.get("assetPositions").and_then(|v| v.as_array()) {
@@ -1065,4 +1067,52 @@ fn parse_hl_submit_ack(val: &Value, cloid: String) -> SubmitOutcome {
         return out;
     }
     SubmitOutcome::err(cloid, format!("HL unrecognized status: {st}"))
+}
+
+/// Exact Hyperliquid Unified vs Legacy account equity calculator (aligned with perp-arb-rs commit 7d3149a).
+///
+/// Verified empirically on live HL Unified Accounts (to 6 decimal places):
+///   - `spot_usdc_total` ALREADY equals complete real-time unified equity (cash + margin + live uPnL + funding).
+///   - `spot_usdc_hold` equals `totalMarginUsed` (plus any spot order holds).
+///   - `ch_eq` (`clearinghouseState.marginSummary.accountValue`) ALSO reflects `marginUsed + uPnL`,
+///     so `ch_eq + (spot_usdc_total - spot_usdc_hold)` double-counts perp uPnL and falsely deducts margin growth.
+///   - Legacy non-unified accounts have `spot_usdc_total == 0.0`, falling back to `ch_eq`.
+pub(crate) fn compute_hl_unified_equity(
+    ch_eq: f64,
+    margin_used: f64,
+    withdrawable: f64,
+    spot_usdc_total: f64,
+    spot_usdc_hold: f64,
+) -> (f64, f64) {
+    if spot_usdc_total > 1e-6 {
+        let equity = spot_usdc_total;
+        let held = spot_usdc_hold.max(margin_used);
+        let free_margin = withdrawable.max((equity - held).max(0.0));
+        (equity, free_margin)
+    } else {
+        let equity = ch_eq;
+        let free_margin = withdrawable.max((equity - margin_used).max(0.0));
+        (equity, free_margin)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hl_unified_equity_does_not_double_count_upnl_or_margin() {
+        // Real live HL Unified Account snapshot (hl-grid holding -0.26 ZEC @ 3x cross, uPnL = -14.164255):
+        // spot.total = 185.532505 (already includes live uPnL & funding), spot.hold = 71.708866, ch_eq = 60.764867.
+        let (eq, free) = compute_hl_unified_equity(60.764867, 71.708866, 0.0, 185.532505, 71.708866);
+        assert!((eq - 185.532505).abs() < 1e-6);
+        assert!((free - (185.532505 - 71.708866)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_hl_unified_equity_legacy_fallback() {
+        let (eq, free) = compute_hl_unified_equity(320.5, 80.0, 240.5, 0.0, 0.0);
+        assert!((eq - 320.5).abs() < 1e-6);
+        assert!((free - 240.5).abs() < 1e-6);
+    }
 }

@@ -16,6 +16,8 @@ use tokio::sync::{mpsc, watch};
 
 /// Deterministic in-memory simulated exchange for comprehensive offline end-to-end testing & dry-run demos.
 pub struct SimVenue {
+    venue_id: VenueId,
+    has_creds: bool,
     specs: SharedSpecs,
     bbos: SharedBbos,
     inner: Mutex<SimState>,
@@ -33,16 +35,42 @@ struct SimState {
 
 impl SimVenue {
     pub fn new(specs: SharedSpecs, bbos: SharedBbos, initial_equity: f64) -> Self {
-        let sym = "HYPE-USD".to_string();
+        Self::new_with_venue(
+            VenueId::Sim,
+            specs,
+            bbos,
+            initial_equity,
+            "HYPE-USD",
+            75.0,
+            true,
+        )
+    }
+
+    pub fn new_with_venue(
+        venue_id: VenueId,
+        specs: SharedSpecs,
+        bbos: SharedBbos,
+        initial_equity: f64,
+        symbol: &str,
+        initial_price: f64,
+        has_creds: bool,
+    ) -> Self {
+        let sym = symbol.to_string();
+        let base_asset = sym
+            .trim_end_matches(".P")
+            .trim_end_matches("-PERP")
+            .trim_end_matches("-USD")
+            .trim_end_matches("-USDC")
+            .to_string();
         let spec = InstrumentSpec {
-            venue: VenueId::Sim,
+            venue: venue_id,
             symbol: sym.clone(),
-            base_asset: "HYPE".into(),
+            base_asset,
             quote_asset: "USD".into(),
             tick_size: 0.01,
-            qty_step: 1e-8,
+            qty_step: 1e-4,
             price_decimals: 2,
-            size_decimals: 8,
+            size_decimals: 4,
             min_qty: 0.001,
             min_notional: 10.0,
             max_leverage: 20,
@@ -50,17 +78,19 @@ impl SimVenue {
             taker_fee_bps: 2.0,
             market_id: 1,
         };
-        specs.write().insert((VenueId::Sim, sym.clone()), spec);
+        specs.write().insert((venue_id, sym.clone()), spec);
         bbos.write().insert(
-            (VenueId::Sim, sym),
+            (venue_id, sym),
             MarketBbo {
-                bid: 74.99,
-                ask: 75.01,
-                mark: 75.0,
+                bid: (initial_price - 0.01).max(0.01),
+                ask: initial_price + 0.01,
+                mark: initial_price,
                 ts_ms: now_ms(),
             },
         );
         Self {
+            venue_id,
+            has_creds,
             specs,
             bbos,
             inner: Mutex::new(SimState {
@@ -99,10 +129,10 @@ impl SimVenue {
         self.stream_up.store(healthy, Ordering::Relaxed);
         if let Some(tx) = self.tx.lock().clone() {
             let ev = if healthy {
-                VenueEvent::StreamUp(VenueId::Sim)
+                VenueEvent::StreamUp(self.venue_id)
             } else {
                 VenueEvent::StreamDown {
-                    venue: VenueId::Sim,
+                    venue: self.venue_id,
                     reason: "sim_disconnect".into(),
                 }
             };
@@ -124,7 +154,7 @@ impl SimVenue {
         };
         self.bbos
             .write()
-            .insert((VenueId::Sim, symbol.to_string()), bbo);
+            .insert((self.venue_id, symbol.to_string()), bbo);
 
         let mut fills = Vec::new();
         let mut closed_events = Vec::new();
@@ -164,7 +194,7 @@ impl SimVenue {
                     apply_sim_position(&mut st, symbol, signed_delta, fill_px);
                     let fid = format!("sim-fill-{}", self.seq.fetch_add(1, Ordering::Relaxed));
                     fills.push(FillEvent {
-                        venue: VenueId::Sim,
+                        venue: self.venue_id,
                         symbol: symbol.to_string(),
                         fill_id: fid,
                         order_id: o.order_id.clone(),
@@ -177,7 +207,7 @@ impl SimVenue {
                         ts_ms: now_ms(),
                     });
                     closed_events.push(VenueEvent::OrderClosed {
-                        venue: VenueId::Sim,
+                        venue: self.venue_id,
                         symbol: symbol.to_string(),
                         order_id: o.order_id,
                         client_order_id: o.client_order_id,
@@ -193,7 +223,7 @@ impl SimVenue {
 
         if let Some(tx) = self.tx.lock().clone() {
             let _ = tx.try_send(VenueEvent::BboUpdated {
-                venue: VenueId::Sim,
+                venue: self.venue_id,
                 symbol: symbol.to_string(),
                 bbo,
             });
@@ -253,11 +283,11 @@ fn apply_sim_position(st: &mut SimState, symbol: &str, signed_delta: f64, px: f6
 #[async_trait]
 impl GridVenue for SimVenue {
     fn venue_id(&self) -> VenueId {
-        VenueId::Sim
+        self.venue_id
     }
 
     fn has_credentials(&self) -> bool {
-        true
+        self.has_creds
     }
 
     fn is_stream_healthy(&self) -> bool {
@@ -268,7 +298,7 @@ impl GridVenue for SimVenue {
         let specs = self.specs.read();
         Ok(specs
             .iter()
-            .filter(|((v, _), _)| *v == VenueId::Sim)
+            .filter(|((v, _), _)| *v == self.venue_id)
             .map(|(_, s)| s.clone())
             .collect())
     }
@@ -279,7 +309,7 @@ impl GridVenue for SimVenue {
         }
         self.bbos
             .read()
-            .get(&(VenueId::Sim, symbol.to_string()))
+            .get(&(self.venue_id, symbol.to_string()))
             .copied()
             .ok_or_else(|| anyhow!("sim symbol not found: {symbol}"))
     }
@@ -293,7 +323,7 @@ impl GridVenue for SimVenue {
         let base = self
             .bbos
             .read()
-            .get(&(VenueId::Sim, symbol.to_string()))
+            .get(&(self.venue_id, symbol.to_string()))
             .map(|b| b.reference_price())
             .unwrap_or(75.0);
         let n = limit.clamp(24, 300);
@@ -316,17 +346,34 @@ impl GridVenue for SimVenue {
 
     async fn fetch_market_tickers(&self) -> Result<Vec<MarketSnapshotMeta>> {
         let ts = now_ms();
-        Ok(vec![MarketSnapshotMeta {
-            venue: VenueId::Sim,
-            symbol: "HYPE-USD".into(),
-            mark_price: 75.0,
-            change_24h_pct: 1.2,
-            volume_24h_usd: 50_000_000.0,
-            funding_apr_pct: 10.0,
-            maker_fee_bps: 0.0,
-            min_notional: 10.0,
-            ts_ms: ts,
-        }])
+        let specs: Vec<InstrumentSpec> = self
+            .specs
+            .read()
+            .iter()
+            .filter(|((v, _), _)| *v == self.venue_id)
+            .map(|(_, s)| s.clone())
+            .collect();
+        let bbos = self.bbos.read();
+        Ok(specs
+            .into_iter()
+            .map(|sp| {
+                let px = bbos
+                    .get(&(self.venue_id, sp.symbol.clone()))
+                    .map(|b| b.reference_price())
+                    .unwrap_or(75.0);
+                MarketSnapshotMeta {
+                    venue: self.venue_id,
+                    symbol: sp.symbol,
+                    mark_price: px,
+                    change_24h_pct: 1.2,
+                    volume_24h_usd: 50_000_000.0,
+                    funding_apr_pct: 10.0,
+                    maker_fee_bps: sp.maker_fee_bps,
+                    min_notional: sp.min_notional,
+                    ts_ms: ts,
+                }
+            })
+            .collect())
     }
 
     async fn fetch_account_snapshot(&self) -> Result<AccountSnapshot> {
@@ -342,7 +389,7 @@ impl GridVenue for SimVenue {
         let upnl: f64 = st.positions.values().map(|p| p.unrealized_pnl).sum();
         let equity = st.equity_usd + upnl;
         Ok(AccountSnapshot {
-            venue: VenueId::Sim,
+            venue: self.venue_id,
             equity_usd: equity,
             free_margin_usd: (equity - margin_used).max(0.0),
             margin_used_usd: margin_used,
@@ -368,7 +415,7 @@ impl GridVenue for SimVenue {
         let bbo = self
             .bbos
             .read()
-            .get(&(VenueId::Sim, req.symbol.clone()))
+            .get(&(self.venue_id, req.symbol.clone()))
             .copied()
             .unwrap_or_default();
         if req.policy == OrderPolicy::PostOnly && !req.is_ioc {
@@ -382,20 +429,35 @@ impl GridVenue for SimVenue {
         }
         let oid = format!("sim-oid-{}", self.seq.fetch_add(1, Ordering::Relaxed));
         if req.is_ioc {
-            let fill_px = bbo.reference_price().max(req.price);
+            let fill_px = if bbo.reference_price() > 0.0 {
+                bbo.reference_price()
+            } else {
+                req.price
+            };
             let mut st = self.inner.lock();
+            let cur_pos = st.positions.get(&req.symbol).map(|p| p.qty).unwrap_or(0.0);
+            let exec_qty = if req.reduce_only {
+                let reduces = (cur_pos > 0.0 && req.side == Side::Sell)
+                    || (cur_pos < 0.0 && req.side == Side::Buy);
+                if !reduces {
+                    return SubmitOutcome::err(req.client_order_id, "reduce_only_no_matching_position");
+                }
+                req.qty.min(cur_pos.abs())
+            } else {
+                req.qty
+            };
             let signed = match req.side {
-                Side::Buy => req.qty,
-                Side::Sell => -req.qty,
+                Side::Buy => exec_qty,
+                Side::Sell => -exec_qty,
             };
             apply_sim_position(&mut st, &req.symbol, signed, fill_px);
             let mut out = SubmitOutcome::ok(oid, req.client_order_id);
-            out.filled_qty = req.qty;
+            out.filled_qty = exec_qty;
             out.avg_px = Some(fill_px);
             return out;
         }
         let order = ExchangeOrder {
-            venue: VenueId::Sim,
+            venue: self.venue_id,
             symbol: req.symbol,
             order_id: oid.clone(),
             client_order_id: Some(req.client_order_id.clone()),
@@ -416,7 +478,7 @@ impl GridVenue for SimVenue {
     async fn place_native_stop(&self, req: PlaceNativeStopReq) -> SubmitOutcome {
         let oid = format!("sim-stop-{}", self.seq.fetch_add(1, Ordering::Relaxed));
         let order = ExchangeOrder {
-            venue: VenueId::Sim,
+            venue: self.venue_id,
             symbol: req.symbol,
             order_id: oid.clone(),
             client_order_id: Some(req.client_order_id.clone()),

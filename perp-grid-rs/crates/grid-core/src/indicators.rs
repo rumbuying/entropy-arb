@@ -135,16 +135,22 @@ pub fn compute_regime_metrics(candles: &[Candle], bars_per_day: f64) -> RegimeMe
     } else {
         &closes[..]
     };
-    let donchian_high_10d = prev_closes
-        .iter()
-        .copied()
-        .fold(0.0_f64, f64::max)
-        .max(last_px);
-    let donchian_low_10d = prev_closes
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min)
-        .min(last_px);
+    let (donchian_high_10d, donchian_low_10d) = if prev_closes.is_empty() {
+        (last_px, last_px)
+    } else {
+        let hi = prev_closes
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let lo = prev_closes
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        (
+            if hi.is_finite() { hi } else { last_px },
+            if lo.is_finite() { lo } else { last_px },
+        )
+    };
 
     let prev_close = candles[candles.len() - 2].close.max(1e-12);
     let last_bar_change_pct = ((last.close - prev_close) / prev_close) * 100.0;
@@ -489,6 +495,35 @@ mod tests {
             check_trend_pause(GridDirection::Long, &m_down, 30.0, 3.0).is_some(),
             "downtrend should trigger long trend pause (ADX={:.1})",
             m_down.adx_14
+        );
+        // Causal Donchian check: monotonically falling last close must be strictly below prior 10d low
+        let last_down = downtrend.last().unwrap().close;
+        assert!(
+            last_down < m_down.donchian_low_10d,
+            "expected causal breakdown {last_down} < donchian_low_10d {}",
+            m_down.donchian_low_10d
+        );
+
+        // Causal upside breakout check: last close strictly above prior 10d high
+        let uptrend: Vec<Candle> = (0..100)
+            .map(|i| {
+                let c = 40_000.0 + (i as f64) * 200.0;
+                Candle {
+                    ts_ms: i * 3_600_000,
+                    open: c - 150.0,
+                    high: c + 50.0,
+                    low: c - 180.0,
+                    close: c,
+                    volume: 100.0,
+                }
+            })
+            .collect();
+        let m_up = compute_regime_metrics(&uptrend, 24.0);
+        let last_up = uptrend.last().unwrap().close;
+        assert!(
+            last_up > m_up.donchian_high_10d,
+            "expected causal breakout {last_up} > donchian_high_10d {}",
+            m_up.donchian_high_10d
         );
     }
 }

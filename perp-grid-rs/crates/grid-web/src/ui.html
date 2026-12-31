@@ -83,7 +83,7 @@
   a { color: inherit; text-decoration: none; }
 
   header {
-    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
     min-height: 56px; padding: 8px 24px;
     border-bottom: 1px solid var(--border);
     background: var(--header-bg);
@@ -91,29 +91,27 @@
     -webkit-backdrop-filter: blur(14px);
     position: sticky; top: 0; z-index: 30;
   }
-  .back {
-    font-size: 12px; color: var(--dim); padding: 4px 10px;
-    border: 1px solid var(--border); border-radius: 7px;
-    background: var(--panel); transition: all .15s ease;
-  }
-  .back:hover { border-color: var(--border-strong); color: var(--text); background: var(--panel-soft); }
-  .brand { display: inline-flex; align-items: center; gap: 8px; }
+  .brand { display: inline-flex; align-items: center; gap: 8px; margin-right: 4px; }
   .mark {
-    width: 10px; height: 10px; border-radius: 3px;
+    width: 11px; height: 11px; border-radius: 3px;
     background: linear-gradient(135deg, var(--accent), var(--blue));
     flex: 0 0 auto;
   }
-  header b { font-size: 14.5px; font-weight: 600; letter-spacing: -.2px; }
+  header b { font-size: 15px; font-weight: 600; letter-spacing: -.2px; }
   header .sub { color: var(--muted); font-size: 12px; }
   .spacer { flex: 1; }
 
   .pill {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
     background: var(--panel-soft); border: 1px solid var(--border);
     font-family: var(--mono); font-variant-numeric: tabular-nums;
+    white-space: nowrap; transition: all .15s ease;
   }
-  .pill .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+  a.pill:hover { border-color: var(--border-strong); color: var(--text); }
+  .pill.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+  .pill.active .dot { background: currentColor; }
   .pill.on { background: var(--green-soft); border-color: transparent; color: var(--green); }
   .pill.on .dot { background: var(--green); }
   .pill.warn { background: var(--yellow-soft); border-color: transparent; color: var(--yellow); }
@@ -409,12 +407,19 @@
 <body>
 
 <header>
-  <a class="back" href="/">← 服务目录</a>
-  <span class="brand">
+  <a href="/" class="brand">
     <span class="mark"></span>
-    <b>perp-grid-rs</b>
-  </span>
-  <span class="sub">多所自愈永续网格 · Bulk / Hyperliquid / Lighter / Arcus / Ondo</span>
+    <b>entropy</b>
+    <span class="sub">多所永续网格</span>
+  </a>
+  <a href="/" class="pill">门户</a>
+  <a href="/ledger/" class="pill">总账本</a>
+  <a href="/arb/" class="pill">套利</a>
+  <a href="/grid/" class="pill active"><span class="dot"></span>网格</a>
+  <a href="/vol/" class="pill">刷量</a>
+  <a href="/mev/" class="pill">清算</a>
+  <a href="/ledger/notifications" class="pill" title="配置 Telegram 通知开关">🔔 通知设置</a>
+  <a href="/arb/ops" class="pill" title="查看熔断原因、启停与重启各策略服务">⚙️ 运维管理</a>
   <span class="pill" id="mode-pill"><span class="dot"></span><span id="mode-text">连接中…</span></span>
   <span class="spacer"></span>
   <span class="clock" id="clock">--:--:--</span>
@@ -799,13 +804,14 @@
       </div>
     </div>
     <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
-      <div style="font-size:12px;font-weight:600;color:var(--text);margin-bottom:8px">方案一 · 独立分仓机动合约（一期影子监控 + Telegram 推送，不发实盘单）</div>
+      <div style="font-size:12px;font-weight:600;color:var(--text);margin-bottom:8px">方案一 · 跨所独立分仓机动合约（支持影子观察 Shadow / 实盘自动执行 Live + TG 推送，支持做多/做空/中性）</div>
       <div class="form-grid">
         <div class="field">
           <label>机动合约模式</label>
           <select id="f-ov-mode">
             <option value="off">关闭 (Off)</option>
-            <option value="shadow">影子模式 + TG 推送 (Shadow，安全零下单)</option>
+            <option value="shadow">影子模式 + TG 推送 (Shadow，零下单)</option>
+            <option value="live">实盘自动执行 + TG 推送 (Live，跨所真实下单)</option>
           </select>
         </div>
         <div class="field">
@@ -823,8 +829,19 @@
           <input id="f-ov-margin" type="number" step="any" placeholder="留空自动 15%">
         </div>
         <div class="field">
-          <label>保护空单触发库存死区 (%)</label>
-          <input id="f-ov-deadzone" type="number" step="any" value="42">
+          <label>实盘机动腿杠杆 (1~10x)</label>
+          <input id="f-ov-lev" type="number" min="1" max="10" value="5">
+        </div>
+        <div class="field">
+          <label>IOC 滑点保护上限 (bps)</label>
+          <input id="f-ov-slip" type="number" step="any" value="45">
+        </div>
+        <div class="field">
+          <label>保护触发库存死区 (%) / 越界确认 (%)</label>
+          <div style="display:flex;gap:6px">
+            <input id="f-ov-deadzone" type="number" step="any" value="42" title="区间内趋势对冲库存死区 %">
+            <input id="f-ov-oor" type="number" step="any" value="1.5" title="越界破位确认深度 %">
+          </div>
         </div>
         <div class="field">
           <label>吃息底仓最小跨所资金费差 (% APR)</label>
@@ -836,7 +853,7 @@
         </div>
       </div>
       <div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:10px;font-size:12.5px">
-        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="f-ov-protect" checked> ① 重仓破位保护对冲</label>
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="f-ov-protect" checked> ① 越界/重仓破位保护对冲</label>
         <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="f-ov-carry" checked> ② 跨所正资金费底仓吃息</label>
         <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="f-ov-breakout" checked> ③ 上破清仓用利润顺势跟单</label>
       </div>
@@ -898,13 +915,14 @@
       <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="a-unstuck"> 利润反哺解套</label>
     </div>
     <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border)">
-      <div style="font-size:12px;font-weight:600;color:var(--text);margin-bottom:8px">方案一 · 机动合约腿（一期影子模式 + TG 推送，零实盘下单）</div>
+      <div style="font-size:12px;font-weight:600;color:var(--text);margin-bottom:8px">方案一 · 跨所独立分仓机动合约（支持 Shadow / Live 自动下单 + 85% 隔离预算熔断）</div>
       <div class="form-grid">
         <div class="field">
           <label>机动合约模式</label>
           <select id="a-ov-mode">
-            <option value="off">关闭 (Off)</option>
+            <option value="off">关闭 (Off，若持实盘机动仓将自动平清)</option>
             <option value="shadow">影子模式 + TG 推送 (Shadow)</option>
+            <option value="live">实盘自动执行 + TG 推送 (Live，跨所真实下单)</option>
           </select>
         </div>
         <div class="field">
@@ -922,8 +940,19 @@
           <input id="a-ov-margin" type="number" step="any" placeholder="留空自动 15%">
         </div>
         <div class="field">
-          <label>保护触发库存死区 (%)</label>
-          <input id="a-ov-deadzone" type="number" step="any" value="42">
+          <label>实盘机动腿杠杆 (1~10x)</label>
+          <input id="a-ov-lev" type="number" min="1" max="10" value="5">
+        </div>
+        <div class="field">
+          <label>IOC 滑点保护上限 (bps)</label>
+          <input id="a-ov-slip" type="number" step="any" value="45">
+        </div>
+        <div class="field">
+          <label>库存死区 (%) / 越界确认 (%)</label>
+          <div style="display:flex;gap:6px">
+            <input id="a-ov-deadzone" type="number" step="any" value="42" title="区间内趋势对冲库存死区 %">
+            <input id="a-ov-oor" type="number" step="any" value="1.5" title="越界破位确认深度 %">
+          </div>
         </div>
         <div class="field">
           <label>吃息最小跨所费率差 (% APR)</label>
@@ -935,7 +964,7 @@
         </div>
       </div>
       <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:8px;font-size:12px">
-        <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="a-ov-protect" checked> ① 破位保护对冲</label>
+        <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="a-ov-protect" checked> ① 越界/破位保护对冲</label>
         <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="a-ov-carry" checked> ② 跨所费率底仓</label>
         <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="a-ov-breakout" checked> ③ 上破利润跟单</label>
       </div>
@@ -1472,8 +1501,8 @@ function renderGrids() {
     const trail = g.record.trailing_shifts_done ? ` <span class="badge purple">移${g.record.trailing_shifts_done}</span>` : "";
     const ovMode = c.overlay?.mode || "off";
     const ovSt = g.record.overlay_state || {};
-    const ovBadge = ovMode === "shadow"
-      ? ` <span class="badge ${ovSt.phase === "CONFLICT_BLOCKED" ? "bad" : (ovSt.phase === "PROTECTIVE_HEDGE" ? "warn" : (ovSt.phase === "BREAKOUT_FOLLOW" ? "ok" : "purple"))}">影子:${OV_PHASE_LABEL[ovSt.phase] || "待评估"}</span>`
+    const ovBadge = (ovMode === "shadow" || ovMode === "live")
+      ? ` <span class="badge ${ovSt.phase === "CONFLICT_BLOCKED" ? "bad" : (ovSt.phase === "PROTECTIVE_HEDGE" ? "warn" : (ovSt.phase === "BREAKOUT_FOLLOW" ? "ok" : (ovMode === "live" ? "info" : "purple")))}">${ovMode === "live" ? "实盘" : "影子"}:${OV_PHASE_LABEL[ovSt.phase] || "待评估"}</span>`
       : "";
     const dirCls = c.direction === "long" ? "ok" : (c.direction === "short" ? "bad" : "info");
     return `<tr class="${sel}" onclick="selectGrid('${esc(c.id)}')" style="cursor:pointer">
@@ -1654,11 +1683,12 @@ async function renderWorkbench() {
     ${g.record.status !== "STOPPED" ? `<button class="btn sm danger" onclick="stopGridPrompt('${esc(c.id)}', true)">停止并平仓</button>` : ""}
   `;
 
-  // Render Scheme 1 Shadow Overlay live status card if enabled
+  // Render Scheme 1 Overlay (Shadow or Live) live status card if enabled
   const ovBox = $("wb-overlay-box");
   if (c.overlay && c.overlay.mode && c.overlay.mode !== "off") {
+    const isOvLive = c.overlay.mode === "live";
     const ov = g.record.overlay_state || {};
-    const ovNet = g.overlay_shadow_net_pnl_usd || 0;
+    const ovNet = isOvLive ? (g.overlay_live_net_pnl_usd || 0) : (g.overlay_shadow_net_pnl_usd || 0);
     const ovVenueLbl = VENUE_LABEL[c.overlay.venue] || c.overlay.venue || "--";
     const phaseCls = ov.phase === "CONFLICT_BLOCKED" ? "bad" : (ov.phase === "PROTECTIVE_HEDGE" ? "warn" : (ov.phase === "BREAKOUT_FOLLOW" ? "ok" : "purple"));
     const flags = [
@@ -1667,29 +1697,43 @@ async function renderWorkbench() {
       c.overlay.breakout_follow_enabled ? "③突破跟单ON" : "③突破OFF",
     ].join(" · ");
     const credBadge = ov.overlay_venue_has_creds
-      ? '<span class="badge ok">独立账号已连接</span>'
+      ? (isOvLive ? '<span class="badge ok">LIVE 实盘自动执行</span>' : '<span class="badge ok">独立账号已连接</span>')
       : '<span class="badge warn">仅影子观察（未配实盘密钥）</span>';
+    const pauseBadge = ov.suggest_pause_grid_entries
+      ? ' <span class="badge warn">暂停主网接飞刀</span>'
+      : '';
     const spreadTxt = ov.funding_spread_apr_pct != null
       ? `${ov.funding_spread_apr_pct >= 0 ? "+" : ""}${ov.funding_spread_apr_pct.toFixed(1)}% APR`
       : "--";
+    const effBudget = (c.overlay.margin_budget_usd > 0 ? c.overlay.margin_budget_usd : Math.max(c.total_margin_usd * 0.15, 10));
+    const ovLev = c.overlay.leverage || 5;
+    const posNotional = isOvLive ? (ov.live_notional_usd || 0) : (ov.shadow_notional_usd || 0);
+    const posEntry = isOvLive ? (ov.live_avg_entry || 0) : (ov.shadow_avg_entry || 0);
+    const realizedVal = isOvLive ? (ov.live_realized_pnl_usd || 0) : (ov.shadow_realized_pnl_usd || 0);
+    const unrealVal = isOvLive ? (ov.live_unrealized_pnl_usd || 0) : (ov.shadow_unrealized_pnl_usd || 0);
+    const fundVal = isOvLive ? (ov.live_funding_usd || 0) : (ov.shadow_funding_usd || 0);
+    const feeVal = isOvLive ? (ov.live_fees_usd || 0) : (ov.shadow_fees_usd || 0);
+    const tradesVal = isOvLive ? (ov.live_trades || 0) : (ov.shadow_trades || 0);
+    const liqNote = isOvLive && ov.live_liq_price ? ` · 强平 ${fmtPx(ov.live_liq_price)}` : "";
     ovBox.style.display = "block";
     ovBox.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">
-        <span><b>方案一 · 独立机动合约影子面板</b> <span class="badge ${phaseCls}">${OV_PHASE_LABEL[ov.phase] || ov.phase || "待评估"}</span> ${credBadge}</span>
-        <span class="muted" style="font-size:11.5px">目标腿: <b>${esc(ovVenueLbl)} ${esc(ov.resolved_symbol || c.symbol)}</b> · ${flags}</span>
+        <span><b>方案一 · 独立机动合约${isOvLive ? "实盘面板" : "影子面板"}</b> <span class="badge ${phaseCls}">${OV_PHASE_LABEL[ov.phase] || ov.phase || "待评估"}</span> ${credBadge}${pauseBadge}</span>
+        <span class="muted" style="font-size:11.5px">目标腿: <b>${esc(ovVenueLbl)} ${esc(ov.resolved_symbol || c.symbol)}</b>${isOvLive ? ` (${ovLev}x · 预算 $${effBudget.toFixed(0)})` : ""} · ${flags}</span>
       </div>
       <div style="margin-top:6px">
         网格库存率: <b>${((ov.inv_ratio || 0) * 100).toFixed(1)}%</b> ·
         跨所资金费差: <b>${spreadTxt}</b> ·
-        影子持仓: <b class="${clsSign(ov.shadow_notional_usd || 0)}">${fmtUsd(ov.shadow_notional_usd || 0, true)}</b>
-        ${ov.shadow_avg_entry > 0 ? `<span class="muted">(均价 ${fmtPx(ov.shadow_avg_entry)})</span>` : ""} ·
+        ${isOvLive ? "实盘持仓" : "影子持仓"}: <b class="${clsSign(posNotional)}">${fmtUsd(posNotional, true)}</b>
+        ${posEntry > 0 ? `<span class="muted">(均价 ${fmtPx(posEntry)}${liqNote})</span>` : ""} ·
         目标仓位: <b>${fmtUsd(ov.target_notional_usd || 0, true)}</b> ·
-        影子净盈亏: <b class="${clsSign(ovNet)}">${fmtUsd(ovNet, true)}</b>
-        <span class="muted">(已实现 ${fmtUsd(ov.shadow_realized_pnl_usd || 0, true)} · 浮盈 ${fmtUsd(ov.shadow_unrealized_pnl_usd || 0, true)} · 资金费 ${fmtUsd(ov.shadow_funding_usd || 0, true)} · 调仓 ${ov.shadow_trades || 0} 次)</span>
+        ${isOvLive ? "实盘净盈亏" : "影子净盈亏"}: <b class="${clsSign(ovNet)}">${fmtUsd(ovNet, true)}</b>
+        <span class="muted">(已实现 ${fmtUsd(realizedVal, true)} · 浮盈 ${fmtUsd(unrealVal, true)} · 资金费 ${fmtUsd(fundVal, true)} · 费 -$${Math.abs(feeVal).toFixed(2)} · 调仓 ${tradesVal} 次)</span>
       </div>
       <div style="margin-top:4px;font-size:12px" class="${ov.conflict_reason ? "neg" : "muted"}">
         ${ov.conflict_reason ? `🚫 冲突拦截: ${esc(ov.conflict_reason)}` : `最新信号说明: ${esc(ov.last_reason || "等待下轮对账评估…")}`}
       </div>
+      ${ov.last_exec_error ? `<div style="margin-top:3px;font-size:11.5px" class="warn-c">⚠ 实盘执行提示: ${esc(ov.last_exec_error)}</div>` : ""}
     `;
   } else {
     ovBox.style.display = "none";
@@ -1993,6 +2037,9 @@ function collectFormConfig() {
       venue: $("f-ov-mode").value === "off" ? null : $("f-ov-venue").value,
       symbol: null,
       margin_budget_usd: num("f-ov-margin") || 0,
+      leverage: Number($("f-ov-lev").value) || 5,
+      max_slippage_bps: Number($("f-ov-slip").value) || 45,
+      oor_confirm_pct: Number($("f-ov-oor").value) || 1.5,
       protective_hedge_enabled: $("f-ov-protect").checked,
       deadzone_inv_ratio: (Number($("f-ov-deadzone").value) || 42) / 100,
       carry_base_enabled: $("f-ov-carry").checked,
@@ -2147,8 +2194,13 @@ async function runPreview() {
 }
 
 async function submitCreate() {
+  const cfg = collectFormConfig();
+  if (cfg.overlay && cfg.overlay.mode === "live") {
+    const ok = confirm(`确认开启【方案一实盘 Live 机动合约】？\n目标隔离所: ${VENUE_LABEL[cfg.overlay.venue] || cfg.overlay.venue}\n杠杆: ${cfg.overlay.leverage}x · 预算: ${cfg.overlay.margin_budget_usd > 0 ? "$" + cfg.overlay.margin_budget_usd : "自动 15%"}\n触发越界/趋势保护时将在目标所自动执行真实 IOC 合约单。`);
+    if (!ok) return;
+  }
   try {
-    const res = await api("grids", { method: "POST", body: JSON.stringify({ config: collectFormConfig(), auto_start: true }) });
+    const res = await api("grids", { method: "POST", body: JSON.stringify({ config: cfg, auto_start: true }) });
     toast(`创建成功: ${res.grid.config.id}`);
     closeCreateModal();
     state.selectedId = res.grid.config.id;
@@ -2176,9 +2228,12 @@ function openAdjustModal(id) {
   $("a-inv-skew").checked = !!c.inventory_skew_enabled;
   $("a-unstuck").checked = !!c.unstuck_enabled;
   const ov = c.overlay || {};
-  $("a-ov-mode").value = ov.mode === "shadow" ? "shadow" : "off";
+  $("a-ov-mode").value = (ov.mode === "live" || ov.mode === "shadow") ? ov.mode : "off";
   $("a-ov-venue").value = ov.venue || (c.venue === "hyperliquid" ? "bulk" : "hyperliquid");
   $("a-ov-margin").value = ov.margin_budget_usd > 0 ? ov.margin_budget_usd : "";
+  $("a-ov-lev").value = ov.leverage || 5;
+  $("a-ov-slip").value = ov.max_slippage_bps || 45;
+  $("a-ov-oor").value = ov.oor_confirm_pct != null ? ov.oor_confirm_pct : 1.5;
   $("a-ov-deadzone").value = ov.deadzone_inv_ratio != null ? Math.round(ov.deadzone_inv_ratio * 100) : 42;
   $("a-ov-carry-apr").value = ov.carry_min_spread_apr != null ? ov.carry_min_spread_apr : 10;
   $("a-ov-trail").value = ov.breakout_trail_stop_pct != null ? ov.breakout_trail_stop_pct : 8.5;
@@ -2193,6 +2248,14 @@ async function submitAdjust() {
   if (!state.adjustId) return;
   const optNum = (id) => { const v = $(id).value.trim(); return v === "" ? null : Number(v); };
   const ovMode = $("a-ov-mode").value;
+  const ovVenue = $("a-ov-venue").value;
+  const ovLev = Number($("a-ov-lev").value) || 5;
+  const ovBudget = optNum("a-ov-margin") || 0;
+  const curGrid = state.grids.find((x) => x.record.config.id === state.adjustId);
+  if (ovMode === "live" && curGrid?.record?.config?.overlay?.mode !== "live") {
+    const ok = confirm(`确认将网格 ${state.adjustId} 切换为【方案一实盘 Live 机动合约】？\n目标隔离所: ${VENUE_LABEL[ovVenue] || ovVenue}\n杠杆: ${ovLev}x · 预算: ${ovBudget > 0 ? "$" + ovBudget : "自动 15%"}\n保存后满足条件将直接在目标所执行真实 IOC 合约单。`);
+    if (!ok) return;
+  }
   const payload = {
     lower_price: Number($("a-lower").value),
     upper_price: Number($("a-upper").value),
@@ -2209,9 +2272,12 @@ async function submitAdjust() {
     unstuck_enabled: $("a-unstuck").checked,
     overlay: {
       mode: ovMode,
-      venue: ovMode === "off" ? null : $("a-ov-venue").value,
+      venue: ovMode === "off" ? null : ovVenue,
       symbol: null,
-      margin_budget_usd: optNum("a-ov-margin") || 0,
+      margin_budget_usd: ovBudget,
+      leverage: ovLev,
+      max_slippage_bps: Number($("a-ov-slip").value) || 45,
+      oor_confirm_pct: Number($("a-ov-oor").value) || 1.5,
       protective_hedge_enabled: $("a-ov-protect").checked,
       deadzone_inv_ratio: (Number($("a-ov-deadzone").value) || 42) / 100,
       carry_base_enabled: $("a-ov-carry").checked,

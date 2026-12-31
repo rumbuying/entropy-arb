@@ -388,6 +388,18 @@ fn default_overlay_breakout_cap_pct() -> f64 {
 fn default_overlay_breakout_trail_pct() -> f64 {
     8.5
 }
+fn default_overlay_leverage() -> u32 {
+    5
+}
+fn default_overlay_slippage_bps() -> f64 {
+    45.0
+}
+fn default_overlay_rebalance_cooldown_secs() -> u64 {
+    60
+}
+fn default_overlay_oor_confirm_pct() -> f64 {
+    1.5
+}
 
 /// Scheme 1: Isolated cross-venue dynamic perp overlay with 3 independent toggles:
 /// 1) Heavy-inventory + slow-trend protective opposite perp (Synthetic Put)
@@ -448,6 +460,18 @@ pub struct OverlayConfig {
     /// Trailing stop pullback % from breakout peak/trough (default 8.5%)
     #[serde(default = "default_overlay_breakout_trail_pct")]
     pub breakout_trail_stop_pct: f64,
+    /// Isolated leverage used for Live overlay execution on `overlay.venue` (default 5x, clamped 1..=10)
+    #[serde(default = "default_overlay_leverage")]
+    pub leverage: u32,
+    /// Maximum IOC execution slippage guard in bps for Live overlay orders (default 45 bps)
+    #[serde(default = "default_overlay_slippage_bps")]
+    pub max_slippage_bps: f64,
+    /// Minimum cooldown seconds between non-emergency Live overlay rebalances (default 60s)
+    #[serde(default = "default_overlay_rebalance_cooldown_secs")]
+    pub rebalance_cooldown_secs: u64,
+    /// Confirmation buffer % beyond grid lower/upper bound before true out-of-range protection fires (default 1.5%)
+    #[serde(default = "default_overlay_oor_confirm_pct")]
+    pub oor_confirm_pct: f64,
 }
 
 impl Default for OverlayConfig {
@@ -471,6 +495,10 @@ impl Default for OverlayConfig {
             breakout_profit_mult: default_overlay_breakout_profit_mult(),
             breakout_cap_notional_pct: default_overlay_breakout_cap_pct(),
             breakout_trail_stop_pct: default_overlay_breakout_trail_pct(),
+            leverage: default_overlay_leverage(),
+            max_slippage_bps: default_overlay_slippage_bps(),
+            rebalance_cooldown_secs: default_overlay_rebalance_cooldown_secs(),
+            oor_confirm_pct: default_overlay_oor_confirm_pct(),
         }
     }
 }
@@ -531,12 +559,54 @@ pub struct OverlayRuntimeState {
     pub last_eval_ts: i64,
     #[serde(default)]
     pub last_funding_ts: i64,
+    /// Actual live signed base qty held on `overlay.venue` when running in `OverlayMode::Live`
+    #[serde(default)]
+    pub live_qty: f64,
+    #[serde(default)]
+    pub live_avg_entry: f64,
+    #[serde(default)]
+    pub live_notional_usd: f64,
+    #[serde(default)]
+    pub live_realized_pnl_usd: f64,
+    #[serde(default)]
+    pub live_unrealized_pnl_usd: f64,
+    #[serde(default)]
+    pub live_funding_usd: f64,
+    #[serde(default)]
+    pub live_fees_usd: f64,
+    #[serde(default)]
+    pub live_trades: u64,
+    #[serde(default)]
+    pub live_liq_price: Option<f64>,
+    /// True once this grid owns an open live overlay position on `(overlay.venue, resolved_symbol)`
+    #[serde(default)]
+    pub live_adopted: bool,
+    #[serde(default)]
+    pub last_live_exec_ts: i64,
+    #[serde(default)]
+    pub last_exec_error: Option<String>,
+    /// True when protective adverse-trend state recommends pausing new main-grid knife-catching entries
+    #[serde(default)]
+    pub suggest_pause_grid_entries: bool,
 }
 
 impl OverlayRuntimeState {
     pub fn shadow_net_pnl_usd(&self) -> f64 {
         self.shadow_realized_pnl_usd + self.shadow_unrealized_pnl_usd + self.shadow_funding_usd
             - self.shadow_fees_usd
+    }
+
+    pub fn live_net_pnl_usd(&self) -> f64 {
+        self.live_realized_pnl_usd + self.live_unrealized_pnl_usd + self.live_funding_usd
+            - self.live_fees_usd
+    }
+
+    pub fn active_net_pnl_usd(&self, mode: OverlayMode) -> f64 {
+        match mode {
+            OverlayMode::Live => self.live_net_pnl_usd(),
+            OverlayMode::Shadow => self.shadow_net_pnl_usd(),
+            OverlayMode::Off => 0.0,
+        }
     }
 }
 

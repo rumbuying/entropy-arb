@@ -5,14 +5,15 @@ use grid_core::{
     apply_fill_lifo, build_ladder, check_trend_pause, compute_desired_orders_at_pivot,
     compute_regime_metrics, evaluate_overlay_step, evaluate_portfolio_risk,
     evaluate_trailing_shift, floor_to_step, is_non_grid_close_fill, lots_unrealized_pnl,
-    nearest_level_index, now_ms, preview_grid, recommend_grid_params, reconcile_orders,
-    resolve_sticky_pivot, run_historical_backtest_with_overlay, score_scanner_candidate,
-    AccountSnapshot, BacktestRequest, BacktestResult, Candle, DriftPolicy, ExchangeOrder,
-    FillEvent, FundingEvent, GridConfig, GridDirection, GridPreview, GridRecommendation,
-    GridRecord, GridStatus, InstrumentSpec, LotEntry, MarketBbo, MarketSnapshotMeta,
-    NativeStopAction, OrderPolicy, OutOfRangeMode, OverlayConfig, OverlayEvalInput, OverlayMode,
-    OverlayPhase, OverlayRuntimeState, PortfolioRiskSummary, PositionSnapshot, RegimeMetrics,
-    ScannerCandidate, Side, StopMode, VenueId, ACCOUNTING_VERSION_LIFO_V2,
+    nearest_level_index, now_ms, preview_grid, quantize_hl_price, recommend_grid_params,
+    reconcile_orders, resolve_sticky_pivot, round_to_tick, run_historical_backtest_with_overlay,
+    score_scanner_candidate, AccountSnapshot, BacktestRequest, BacktestResult, Candle, DriftPolicy,
+    ExchangeOrder, FillEvent, FundingEvent, GridConfig, GridDirection, GridPreview,
+    GridRecommendation, GridRecord, GridStatus, InstrumentSpec, LotEntry, MarketBbo,
+    MarketSnapshotMeta, NativeStopAction, OrderPolicy, OutOfRangeMode, OverlayConfig,
+    OverlayEvalInput, OverlayMode, OverlayPhase, OverlayRuntimeState, PortfolioRiskSummary,
+    PositionSnapshot, RegimeMetrics, ScannerCandidate, Side, StopMode, VenueId,
+    ACCOUNTING_VERSION_LIFO_V2,
 };
 use grid_store::{EquityRow, EventRow, GridStore};
 use grid_venues::{
@@ -122,6 +123,7 @@ pub struct GridDetailView {
     pub live_funding_apr_pct: Option<f64>,
     pub regime: Option<RegimeMetrics>,
     pub overlay_shadow_net_pnl_usd: f64,
+    pub overlay_live_net_pnl_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -166,6 +168,8 @@ pub struct GridEngine {
     regimes: RwLock<HashMap<(VenueId, String), RegimeMetrics>>,
     scanner: RwLock<Vec<ScannerCandidate>>,
     scanner_updated_ts: RwLock<i64>,
+    arb_carry_state_path: RwLock<String>,
+    arb_config_path: RwLock<String>,
     started_ts: i64,
 }
 
@@ -178,6 +182,14 @@ impl GridEngine {
         store: Arc<GridStore>,
         alerter: Arc<Alerter>,
     ) -> Arc<Self> {
+        let arb_state_path = std::env::var("ENTROPY_ARB_CARRY_STATE_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/root/code/entropy/perp-arb-rs/logs/carry_state.json".into());
+        let arb_cfg_path = std::env::var("ENTROPY_ARB_CONFIG_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/root/code/entropy/perp-arb-rs/config/strategy.toml".into());
         Arc::new(Self {
             limits,
             venues,
@@ -193,8 +205,16 @@ impl GridEngine {
             regimes: RwLock::new(HashMap::new()),
             scanner: RwLock::new(Vec::new()),
             scanner_updated_ts: RwLock::new(0),
+            arb_carry_state_path: RwLock::new(arb_state_path),
+            arb_config_path: RwLock::new(arb_cfg_path),
             started_ts: now_ms(),
         })
+    }
+
+    #[cfg(test)]
+    pub fn set_external_guard_paths(&self, carry_state_path: String, config_path: String) {
+        *self.arb_carry_state_path.write() = carry_state_path;
+        *self.arb_config_path.write() = config_path;
     }
 
     pub fn store(&self) -> &Arc<GridStore> {
@@ -379,6 +399,19 @@ impl GridEngine {
                     .filter(|s| s.record.config.venue == *vid && s.record.status != GridStatus::Stopped)
                     .map(|s| s.record.config.symbol.clone())
                     .collect();
+                // Also watch symbols targeted by active Scheme 1 overlays on this venue
+                for s in g.values().filter(|s| {
+                    s.record.status != GridStatus::Stopped
+                        && s.record.config.overlay.mode != OverlayMode::Off
+                        && s.record.config.overlay.venue == Some(*vid)
+                }) {
+                    let sym = self.resolve_overlay_symbol(
+                        *vid,
+                        &s.record.config.symbol,
+                        s.record.config.overlay.symbol.as_deref(),
+                    );
+                    set.insert(sym);
+                }
                 // Always watch a few major tickers if idle so UI has live quotes
                 if set.is_empty() {
                     match vid {
@@ -717,7 +750,8 @@ impl GridEngine {
             ));
         }
 
-        Self::validate_overlay_config(&req.config)?;
+        self.validate_overlay_config(Some(&req.config.id), &req.config, false)
+            .await?;
         let prev = self.preview(&req.config).await?;
         if !prev.valid {
             return Err(anyhow!("invalid grid config: {}", prev.errors.join("; ")));
@@ -900,7 +934,7 @@ impl GridEngine {
     }
 
     pub async fn adjust_grid(&self, grid_id: &str, patch: AdjustGridRequest) -> Result<GridRecord> {
-        let mut next_cfg = {
+        let (prev_cfg, prev_ov_state) = {
             let guard = self.grids.read();
             let st = guard
                 .get(grid_id)
@@ -908,8 +942,9 @@ impl GridEngine {
             if st.record.status == GridStatus::Stopped {
                 return Err(anyhow!("cannot adjust STOPPED grid"));
             }
-            st.record.config.clone()
+            (st.record.config.clone(), st.record.overlay_state.clone())
         };
+        let mut next_cfg = prev_cfg.clone();
         if let Some(lp) = patch.lower_price {
             next_cfg.lower_price = lp;
         }
@@ -982,10 +1017,42 @@ impl GridEngine {
             next_cfg.overlay = ov;
         }
 
-        Self::validate_overlay_config(&next_cfg)?;
+        let prev_live_owned = prev_cfg.overlay.mode == OverlayMode::Live
+            && (prev_ov_state.live_adopted || prev_ov_state.live_qty.abs() > 1e-12);
+        let same_live_target = next_cfg.overlay.mode == OverlayMode::Live
+            && prev_cfg.overlay.venue == next_cfg.overlay.venue
+            && prev_cfg.overlay.symbol == next_cfg.overlay.symbol;
+
+        self.validate_overlay_config(Some(grid_id), &next_cfg, prev_live_owned && same_live_target)
+            .await?;
         let prev = self.preview(&next_cfg).await?;
         if !prev.valid {
             return Err(anyhow!("invalid adjustment: {}", prev.errors.join("; ")));
+        }
+
+        // If switching away from Live or changing overlay venue/symbol while holding a live overlay leg,
+        // flatten the previous live overlay position cleanly so ZERO orphaned hedge positions remain!
+        let mut flattened_old_live_overlay = false;
+        if prev_live_owned && !same_live_target {
+            if let Some(old_ov_venue) = prev_cfg.overlay.venue {
+                let old_ov_sym = prev_ov_state.resolved_symbol.clone().unwrap_or_else(|| {
+                    self.resolve_overlay_symbol(
+                        old_ov_venue,
+                        &prev_cfg.symbol,
+                        prev_cfg.overlay.symbol.as_deref(),
+                    )
+                });
+                if self.limits.live_trading {
+                    self.flatten_overlay_leg(
+                        grid_id,
+                        old_ov_venue,
+                        &old_ov_sym,
+                        "overlay_mode_or_venue_changed",
+                    )
+                    .await;
+                }
+                flattened_old_live_overlay = true;
+            }
         }
 
         let rec = {
@@ -994,10 +1061,21 @@ impl GridEngine {
                 .get_mut(grid_id)
                 .ok_or_else(|| anyhow!("grid not found: {grid_id}"))?;
             st.record.config = next_cfg;
+            if flattened_old_live_overlay {
+                st.record.overlay_state.live_qty = 0.0;
+                st.record.overlay_state.live_avg_entry = 0.0;
+                st.record.overlay_state.live_notional_usd = 0.0;
+                st.record.overlay_state.live_unrealized_pnl_usd = 0.0;
+                st.record.overlay_state.live_liq_price = None;
+                st.record.overlay_state.live_adopted = false;
+                st.record.overlay_state.last_exec_error = None;
+            }
             if st.record.config.overlay.mode == OverlayMode::Off {
                 st.record.overlay_state.phase = OverlayPhase::Off;
                 st.record.overlay_state.target_notional_usd = 0.0;
                 st.record.overlay_state.conflict_reason = None;
+                st.record.overlay_state.suggest_pause_grid_entries = false;
+                st.record.overlay_state.last_exec_error = None;
                 st.record.overlay_state.last_reason = "机动合约腿已关闭".into();
             }
             st.record.effective_qty_per_grid = prev.qty_per_grid;
@@ -1028,17 +1106,20 @@ impl GridEngine {
     }
 
     pub async fn stop_grid(&self, grid_id: &str, flatten: bool, reason: &str) -> Result<GridRecord> {
-        let (venue_id, symbol, rec) = {
+        let (venue_id, symbol, ov_cfg, ov_state, mut rec) = {
             let mut guard = self.grids.write();
             let st = guard
                 .get_mut(grid_id)
                 .ok_or_else(|| anyhow!("grid not found: {grid_id}"))?;
             st.record.status = GridStatus::Stopped;
             st.record.status_reason = Some(reason.to_string());
+            st.record.overlay_state.suggest_pause_grid_entries = false;
             st.record.updated_ts = now_ms();
             (
                 st.record.config.venue,
                 st.record.config.symbol.clone(),
+                st.record.config.overlay.clone(),
+                st.record.overlay_state.clone(),
                 st.record.clone(),
             )
         };
@@ -1049,6 +1130,45 @@ impl GridEngine {
                 let _ = venue.cancel_all(Some(&symbol)).await;
                 if flatten {
                     self.flatten_symbol_cleanly(venue, &symbol, grid_id).await;
+                }
+            }
+            // Linked Scheme 1 Live overlay cleanup on grid stop!
+            if ov_cfg.mode == OverlayMode::Live {
+                if let Some(ov_venue_id) = ov_cfg.venue {
+                    let ov_sym = ov_state.resolved_symbol.clone().unwrap_or_else(|| {
+                        self.resolve_overlay_symbol(ov_venue_id, &symbol, ov_cfg.symbol.as_deref())
+                    });
+                    let has_live_ov = ov_state.live_adopted || ov_state.live_qty.abs() > 1e-12;
+                    if flatten && has_live_ov {
+                        self.flatten_overlay_leg(grid_id, ov_venue_id, &ov_sym, reason)
+                            .await;
+                        if let Some(st) = self.grids.write().get_mut(grid_id) {
+                            st.record.overlay_state.live_qty = 0.0;
+                            st.record.overlay_state.live_avg_entry = 0.0;
+                            st.record.overlay_state.live_notional_usd = 0.0;
+                            st.record.overlay_state.live_unrealized_pnl_usd = 0.0;
+                            st.record.overlay_state.live_liq_price = None;
+                            st.record.overlay_state.live_adopted = false;
+                            st.record.overlay_state.phase = OverlayPhase::Off;
+                            st.record.overlay_state.target_notional_usd = 0.0;
+                            st.record.overlay_state.last_reason =
+                                format!("主网格停机平仓 ({reason})，已同步平掉实盘机动合约腿");
+                            st.record.updated_ts = now_ms();
+                            rec = st.record.clone();
+                        }
+                        let _ = self.store.upsert_grid(&rec);
+                    } else if !flatten && has_live_ov {
+                        self.store.log_event(
+                            Some(grid_id),
+                            "warn",
+                            "overlay_preserved_on_stop",
+                            &format!(
+                                "Grid stopped without flatten; live overlay position on {} {} ({:+.6}) preserved",
+                                ov_venue_id, ov_sym, ov_state.live_qty
+                            ),
+                            None,
+                        );
+                    }
                 }
             }
         }
@@ -1162,6 +1282,7 @@ impl GridEngine {
             .get(&(cfg.venue, cfg.symbol.clone()))
             .cloned();
         let overlay_shadow_net_pnl_usd = st.record.overlay_state.shadow_net_pnl_usd();
+        let overlay_live_net_pnl_usd = st.record.overlay_state.live_net_pnl_usd();
         GridDetailView {
             record: st.record.clone(),
             levels: st.levels.clone(),
@@ -1176,6 +1297,7 @@ impl GridEngine {
             live_funding_apr_pct,
             regime,
             overlay_shadow_net_pnl_usd,
+            overlay_live_net_pnl_usd,
         }
     }
 
@@ -1675,6 +1797,24 @@ impl GridEngine {
             None
         };
 
+        // Scheme 1 Live overlay protective entry-pause guard (never alters live grid orders in Shadow mode!)
+        let overlay_pause_reason = if cfg.overlay.mode == OverlayMode::Live
+            && cfg.overlay.protective_hedge_enabled
+        {
+            self.grids
+                .read()
+                .get(grid_id)
+                .and_then(|st| {
+                    if st.record.overlay_state.suggest_pause_grid_entries {
+                        Some("overlay_protective_pause_entries(破位保护期暂停主网接飞刀)".into())
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
+
         // Unexpected external position drift check
         let pos_drift_large =
             (exchange_pos - prev_pos).abs() > (unit_qty * 1.5).max(spec.min_qty * 2.0)
@@ -1719,6 +1859,8 @@ impl GridEngine {
             Some(fr_msg)
         } else if let Some(tr_msg) = trend_block_reason {
             Some(tr_msg)
+        } else if let Some(ov_msg) = overlay_pause_reason {
+            Some(ov_msg)
         } else if drift_hold {
             Some("external_position_drift".into())
         } else {
@@ -2045,8 +2187,9 @@ impl GridEngine {
         }
         let _ = self.store.replace_open_orders(grid_id, &refreshed_orders);
 
-        // Scheme 1 Dynamic Perp Overlay (Phase 1: Shadow monitor + cross-engine conflict check + TG push)
-        self.evaluate_grid_overlay(grid_id, &cfg, &levels, unit_qty, exchange_pos, mark);
+        // Scheme 1 Dynamic Perp Overlay (Shadow monitor + Live cross-venue execution + conflict guard + TG push)
+        self.evaluate_grid_overlay(grid_id, &cfg, &levels, unit_qty, exchange_pos, mark)
+            .await;
     }
 
     fn mark_degraded(&self, grid_id: &str, err_msg: &str) {
@@ -2163,10 +2306,10 @@ impl GridEngine {
             match venue.fetch_funding_payments(None, since_ms).await {
                 Ok(payments) => {
                     for p in payments {
-                        // Attribute to matching active grid if present
-                        let matching_gid = {
-                            self.grids
-                                .read()
+                        // Attribute to matching active main grid OR active Live overlay leg on this venue+symbol
+                        let (matching_gid, is_overlay_leg) = {
+                            let g = self.grids.read();
+                            if let Some(main_gid) = g
                                 .values()
                                 .find(|s| {
                                     s.record.config.venue == *vid
@@ -2174,6 +2317,29 @@ impl GridEngine {
                                         && s.record.status != GridStatus::Stopped
                                 })
                                 .map(|s| s.record.config.id.clone())
+                            {
+                                (Some(main_gid), false)
+                            } else {
+                                let p_base = Self::extract_base_asset(&p.symbol);
+                                let ov_gid = g
+                                    .values()
+                                    .find(|s| {
+                                        s.record.status != GridStatus::Stopped
+                                            && s.record.config.overlay.mode == OverlayMode::Live
+                                            && s.record.config.overlay.venue == Some(*vid)
+                                            && (s
+                                                .record
+                                                .overlay_state
+                                                .resolved_symbol
+                                                .as_deref()
+                                                == Some(p.symbol.as_str())
+                                                || Self::extract_base_asset(
+                                                    &s.record.config.symbol,
+                                                ) == p_base)
+                                    })
+                                    .map(|s| s.record.config.id.clone());
+                                (ov_gid, true)
+                            }
                         };
                         if self
                             .store
@@ -2184,7 +2350,11 @@ impl GridEngine {
                                 let rec = {
                                     let mut guard = self.grids.write();
                                     guard.get_mut(&gid).map(|st| {
-                                        st.record.total_funding_usd += p.amount_usd;
+                                        if is_overlay_leg {
+                                            st.record.overlay_state.live_funding_usd += p.amount_usd;
+                                        } else {
+                                            st.record.total_funding_usd += p.amount_usd;
+                                        }
                                         st.record.updated_ts = now_ms();
                                         st.record.clone()
                                     })
@@ -2456,22 +2626,22 @@ impl GridEngine {
     }
 
     // =========================================================================
-    // Scheme 1 Dynamic Perp Overlay: Validation, Conflict Guard & Shadow Runner
+    // Scheme 1 Dynamic Perp Overlay: Validation, Conflict Guard, Shadow & Live Runner
     // =========================================================================
 
-    fn validate_overlay_config(cfg: &GridConfig) -> Result<()> {
+    async fn validate_overlay_config(
+        &self,
+        grid_id_opt: Option<&str>,
+        cfg: &GridConfig,
+        prev_live_owned: bool,
+    ) -> Result<()> {
         let ov = &cfg.overlay;
         if ov.mode == OverlayMode::Off {
             return Ok(());
         }
-        if ov.mode == OverlayMode::Live {
-            return Err(anyhow!(
-                "方案一机动合约腿一期仅开放影子模式 (shadow)，暂不允许开启实盘自动下单 (live)"
-            ));
-        }
         let Some(ov_venue) = ov.venue else {
             return Err(anyhow!(
-                "开启方案一影子模式时，必须指定独立的机动合约交易所 (overlay.venue)"
+                "开启方案一机动合约时，必须指定独立的机动合约交易所 (overlay.venue)"
             ));
         };
         if ov_venue == cfg.venue && ov_venue != VenueId::Sim {
@@ -2488,6 +2658,64 @@ impl GridEngine {
         }
         if !(0.03..=0.50).contains(&ov.hysteresis_pct) {
             return Err(anyhow!("overlay.hysteresis_pct must be in [0.03, 0.50]"));
+        }
+        if !(0.2..=10.0).contains(&ov.oor_confirm_pct) {
+            return Err(anyhow!("overlay.oor_confirm_pct must be in [0.2, 10.0]"));
+        }
+
+        if ov.mode == OverlayMode::Live {
+            if !(1..=10).contains(&ov.leverage) {
+                return Err(anyhow!("overlay.leverage must be in [1, 10]"));
+            }
+            if !(5.0..=200.0).contains(&ov.max_slippage_bps) {
+                return Err(anyhow!("overlay.max_slippage_bps must be in [5, 200] bps"));
+            }
+            if ov.rebalance_cooldown_secs > 3600 {
+                return Err(anyhow!("overlay.rebalance_cooldown_secs must be <= 3600"));
+            }
+            let ov_venue_impl = self.venues.get(&ov_venue).ok_or_else(|| {
+                anyhow!("目标机动合约交易所 ({ov_venue}) 未在配置中启用，无法开启 Live 模式")
+            })?;
+            if !ov_venue_impl.has_credentials() {
+                return Err(anyhow!(
+                    "开启方案一实盘 (Live) 前，必须先为 {ov_venue} 配置实盘交易密钥"
+                ));
+            }
+            let mut resolved_sym =
+                self.resolve_overlay_symbol(ov_venue, &cfg.symbol, ov.symbol.as_deref());
+            if !self
+                .specs
+                .read()
+                .contains_key(&(ov_venue, resolved_sym.clone()))
+            {
+                let _ = ov_venue_impl.load_markets().await;
+                resolved_sym =
+                    self.resolve_overlay_symbol(ov_venue, &cfg.symbol, ov.symbol.as_deref());
+            }
+            if !self
+                .specs
+                .read()
+                .contains_key(&(ov_venue, resolved_sym.clone()))
+            {
+                return Err(anyhow!(
+                    "目标交易所 {ov_venue} 上未找到对应合约标的 {resolved_sym}，无法开启方案一 Live"
+                ));
+            }
+            // Refresh target venue account snapshot so external-position conflict check uses live truth
+            if let Ok(snap) = ov_venue_impl.fetch_account_snapshot().await {
+                self.accounts.write().insert(ov_venue, snap);
+            }
+            if let Some(conflict) = self.check_overlay_conflict(
+                grid_id_opt.unwrap_or(""),
+                cfg,
+                ov_venue,
+                &resolved_sym,
+                prev_live_owned,
+            ) {
+                return Err(anyhow!(
+                    "跨引擎/持仓冲突拦截，无法开启方案一 Live: {conflict}"
+                ));
+            }
         }
         Ok(())
     }
@@ -2542,12 +2770,15 @@ impl GridEngine {
     }
 
     /// Multi-source cross-engine & cross-grid conflict guard for an overlay leg on `(overlay_venue, resolved_sym)`.
+    /// When `is_live_owned == true`, an existing position matching `resolved_sym` on `overlay_venue` is
+    /// recognized as this grid's own live overlay position rather than a foreign conflict.
     fn check_overlay_conflict(
         &self,
         grid_id: &str,
         cfg: &GridConfig,
         overlay_venue: VenueId,
         resolved_sym: &str,
+        is_live_owned: bool,
     ) -> Option<String> {
         let base = Self::extract_base_asset(resolved_sym);
         if overlay_venue == cfg.venue && overlay_venue != VenueId::Sim {
@@ -2582,11 +2813,16 @@ impl GridEngine {
             }
         }
 
-        // 2. Check live account position on this exact overlay_venue wallet (in Shadow mode, any >$5 position is foreign!)
+        // 2. Check live account position on this exact overlay_venue wallet.
+        //    In Shadow mode (or unowned Live mode), any >$5 position is foreign;
+        //    when `is_live_owned == true`, our own `resolved_sym` position is permitted!
         let grid_venue_eq = self.accounts.read().get(&overlay_venue).map(|a| a.equity_usd);
         if let Some(acct) = self.accounts.read().get(&overlay_venue) {
             for (pos_sym, pos) in &acct.positions {
                 if Self::extract_base_asset(pos_sym) == base {
+                    if is_live_owned && pos_sym == resolved_sym {
+                        continue;
+                    }
                     let px = if pos.mark_price > 0.0 {
                         pos.mark_price
                     } else {
@@ -2609,55 +2845,63 @@ impl GridEngine {
         }
 
         // 3. Check perp-arb-rs live carry_state.json (distinguishing dedicated vs shared wallets by equity)
-        let arb_path = std::env::var("ENTROPY_ARB_CARRY_STATE_PATH")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "/root/code/entropy/perp-arb-rs/logs/carry_state.json".into());
-        if let Ok(raw) = std::fs::read_to_string(&arb_path) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                let arb_aliases: &[&str] = match overlay_venue {
-                    VenueId::Hyperliquid => &["hl-main", "entropy-io", "hyperliquid"],
-                    VenueId::Lighter => &["lighter-main", "lighter"],
-                    VenueId::LighterRh => &["lighter-rh", "lighter_rh"],
-                    VenueId::Arcus => &["arcus"],
-                    VenueId::Bulk => &["bulk"],
-                    VenueId::Ondo => &["ondo"],
-                    VenueId::Sim => &[],
-                };
+        let arb_path = self.arb_carry_state_path.read().clone();
+        if !arb_path.is_empty() {
+            if let Ok(raw) = std::fs::read_to_string(&arb_path) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    let arb_aliases: &[&str] = match overlay_venue {
+                        VenueId::Hyperliquid => &["hl-main", "entropy-io", "hyperliquid"],
+                        VenueId::Lighter => &["lighter-main", "lighter"],
+                        VenueId::LighterRh => &["lighter-rh", "lighter_rh"],
+                        VenueId::Arcus => &["arcus"],
+                        VenueId::Bulk => &["bulk"],
+                        VenueId::Ondo => &["ondo"],
+                        VenueId::Sim => &[],
+                    };
 
-                // Detect if perp-grid-rs holds a dedicated wallet distinct from perp-arb-rs's pool
-                let wallet_clearly_isolated = grid_venue_eq
-                    .and_then(|geq| {
-                        val.get("pool_balances")
-                            .and_then(|v| v.as_array())
-                            .and_then(|arr| {
-                                arr.iter().find_map(|p| {
-                                    let vn = p.get("venue").and_then(|x| x.as_str())?;
-                                    if arb_aliases.contains(&vn) {
-                                        p.get("equity_usd").and_then(|x| x.as_f64())
-                                    } else {
-                                        None
-                                    }
+                    // Detect if perp-grid-rs holds a dedicated wallet distinct from perp-arb-rs's pool
+                    let wallet_clearly_isolated = grid_venue_eq
+                        .and_then(|geq| {
+                            val.get("pool_balances")
+                                .and_then(|v| v.as_array())
+                                .and_then(|arr| {
+                                    arr.iter().find_map(|p| {
+                                        let vn = p.get("venue").and_then(|x| x.as_str())?;
+                                        if arb_aliases.contains(&vn) {
+                                            p.get("equity_usd").and_then(|x| x.as_f64())
+                                        } else {
+                                            None
+                                        }
+                                    })
                                 })
-                            })
-                            .map(|aeq| (geq - aeq).abs() > 50.0 && (geq - aeq).abs() / aeq.max(1.0) > 0.15)
-                    })
-                    .unwrap_or(false);
+                                .map(|aeq| {
+                                    (geq - aeq).abs() > 50.0
+                                        && (geq - aeq).abs() / aeq.max(1.0) > 0.15
+                                })
+                        })
+                        .unwrap_or(false);
 
-                if !wallet_clearly_isolated {
-                    if let Some(positions) = val.get("active_positions").and_then(|v| v.as_array()) {
-                        for p in positions {
-                            let sym = p.get("symbol").and_then(|x| x.as_str()).unwrap_or("");
-                            if Self::extract_base_asset(sym) != base {
-                                continue;
-                            }
-                            let sv = p.get("short_venue").and_then(|x| x.as_str()).unwrap_or("");
-                            let lv = p.get("long_venue").and_then(|x| x.as_str()).unwrap_or("");
-                            if arb_aliases.contains(&sv) || arb_aliases.contains(&lv) {
-                                let ntl = p.get("notional_usd").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                                return Some(format!(
-                                    "perp-arb-rs 正在 {overlay_venue} 持有 {base} 套利仓位 (${ntl:.0})"
-                                ));
+                    if !wallet_clearly_isolated {
+                        if let Some(positions) =
+                            val.get("active_positions").and_then(|v| v.as_array())
+                        {
+                            for p in positions {
+                                let sym = p.get("symbol").and_then(|x| x.as_str()).unwrap_or("");
+                                if Self::extract_base_asset(sym) != base {
+                                    continue;
+                                }
+                                let sv =
+                                    p.get("short_venue").and_then(|x| x.as_str()).unwrap_or("");
+                                let lv = p.get("long_venue").and_then(|x| x.as_str()).unwrap_or("");
+                                if arb_aliases.contains(&sv) || arb_aliases.contains(&lv) {
+                                    let ntl = p
+                                        .get("notional_usd")
+                                        .and_then(|x| x.as_f64())
+                                        .unwrap_or(0.0);
+                                    return Some(format!(
+                                        "perp-arb-rs 正在 {overlay_venue} 持有 {base} 套利仓位 (${ntl:.0})"
+                                    ));
+                                }
                             }
                         }
                     }
@@ -2665,30 +2909,29 @@ impl GridEngine {
             }
         }
 
-        // 4. Check perp-arb-rs shared-account vol exclusion table (`ignored_venue_symbols`) for Lighter/Arcus/PopDEX
+        // 4. Check perp-arb-rs shared-account vol exclusion table (`ignored_venue_symbols`) for Lighter/Arcus
         if matches!(
             overlay_venue,
             VenueId::Lighter | VenueId::LighterRh | VenueId::Arcus
         ) {
-            let strat_path = std::env::var("ENTROPY_ARB_CONFIG_PATH")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "/root/code/entropy/perp-arb-rs/config/strategy.toml".into());
-            if let Ok(raw) = std::fs::read_to_string(&strat_path) {
-                let section_key = match overlay_venue {
-                    VenueId::Lighter => "lighter-main",
-                    VenueId::LighterRh => "lighter-rh",
-                    VenueId::Arcus => "arcus",
-                    _ => "",
-                };
-                for line in raw.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with(section_key) && trimmed.contains('=') {
-                        let quoted = format!("\"{base}\"");
-                        if trimmed.contains(&quoted) {
-                            return Some(format!(
-                                "共享账号 {overlay_venue}:{base} 已预留给 perp-vol-rs 刷量任务"
-                            ));
+            let strat_path = self.arb_config_path.read().clone();
+            if !strat_path.is_empty() {
+                if let Ok(raw) = std::fs::read_to_string(&strat_path) {
+                    let section_key = match overlay_venue {
+                        VenueId::Lighter => "lighter-main",
+                        VenueId::LighterRh => "lighter-rh",
+                        VenueId::Arcus => "arcus",
+                        _ => "",
+                    };
+                    for line in raw.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.starts_with(section_key) && trimmed.contains('=') {
+                            let quoted = format!("\"{base}\"");
+                            if trimmed.contains(&quoted) {
+                                return Some(format!(
+                                    "共享账号 {overlay_venue}:{base} 已预留给 perp-vol-rs 刷量任务"
+                                ));
+                            }
                         }
                     }
                 }
@@ -2698,7 +2941,117 @@ impl GridEngine {
         None
     }
 
-    fn evaluate_grid_overlay(
+    /// Cleanly flattens a grid's live overlay leg on `ov_venue` using reduce-only IOC orders,
+    /// recording realized PnL & fees onto `overlay_state` without touching other symbols.
+    async fn flatten_overlay_leg(
+        &self,
+        grid_id: &str,
+        ov_venue_id: VenueId,
+        symbol: &str,
+        reason: &str,
+    ) {
+        let Some(ov_venue) = self.venues.get(&ov_venue_id) else {
+            return;
+        };
+        let spec = self.get_or_fallback_spec(ov_venue_id, symbol);
+        let _ = ov_venue.cancel_all(Some(symbol)).await;
+
+        for attempt in 1..=5 {
+            let Ok(acct) = ov_venue.fetch_account_snapshot().await else {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                continue;
+            };
+            self.accounts.write().insert(ov_venue_id, acct.clone());
+            let pos_opt = acct.positions.get(symbol).cloned();
+            let qty = pos_opt.as_ref().map(|p| p.qty).unwrap_or(0.0);
+            if qty.abs() < spec.min_qty {
+                info!("[{grid_id}] overlay flatten complete on {ov_venue_id}:{symbol} (residual={qty})");
+                return;
+            }
+            let entry_px = pos_opt.as_ref().map(|p| p.entry_price).unwrap_or(0.0);
+            let bbo = ov_venue.fetch_bbo(symbol).await.unwrap_or_default();
+            let ref_px = bbo.reference_price();
+            if ref_px <= 0.0 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+            let (side, raw_px) = if qty > 0.0 {
+                (Side::Sell, ref_px * 0.985)
+            } else {
+                (Side::Buy, ref_px * 1.015)
+            };
+            let limit_px = if spec.venue.is_hyperliquid() {
+                quantize_hl_price(raw_px, spec.size_decimals)
+            } else {
+                round_to_tick(raw_px, spec.tick_size)
+            };
+            let clean_qty = floor_to_step(qty.abs(), spec.qty_step);
+            if clean_qty < spec.min_qty {
+                return;
+            }
+            let cloid = self.oms.next_cloid(ov_venue_id, grid_id, 995);
+            let out = ov_venue
+                .place_limit(PlaceLimitReq {
+                    symbol: symbol.to_string(),
+                    side,
+                    price: limit_px,
+                    qty: clean_qty,
+                    policy: OrderPolicy::Gtc,
+                    reduce_only: true,
+                    is_ioc: true,
+                    client_order_id: cloid,
+                })
+                .await;
+            info!(
+                "[{grid_id}] overlay flatten attempt {attempt} ({reason}) on {ov_venue_id}:{symbol}: {} {} @ {:.4} -> accepted={} filled={}",
+                side, clean_qty, limit_px, out.accepted, out.filled_qty
+            );
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            if let Ok(after_acct) = ov_venue.fetch_account_snapshot().await {
+                self.accounts.write().insert(ov_venue_id, after_acct.clone());
+                let new_qty = after_acct
+                    .positions
+                    .get(symbol)
+                    .map(|p| p.qty)
+                    .unwrap_or(0.0);
+                let closed_abs = (qty.abs() - new_qty.abs()).max(0.0);
+                if closed_abs > 1e-12 {
+                    let fill_px = out.avg_px.unwrap_or(ref_px);
+                    let rpnl = if entry_px > 0.0 {
+                        if qty > 0.0 {
+                            (fill_px - entry_px) * closed_abs
+                        } else {
+                            (entry_px - fill_px) * closed_abs
+                        }
+                    } else {
+                        0.0
+                    };
+                    let fee = closed_abs * fill_px * (spec.taker_fee_bps.max(0.0) / 10_000.0);
+                    if let Some(st) = self.grids.write().get_mut(grid_id) {
+                        st.record.overlay_state.live_realized_pnl_usd += rpnl;
+                        st.record.overlay_state.live_fees_usd += fee;
+                        st.record.overlay_state.live_trades += 1;
+                        st.record.overlay_state.last_live_exec_ts = now_ms();
+                    }
+                }
+                if new_qty.abs() < spec.min_qty {
+                    let msg = format!(
+                        "[实盘机动合约平仓] {ov_venue_id} {symbol} 已平清 (原因: {reason})"
+                    );
+                    self.store.log_event(
+                        Some(grid_id),
+                        "info",
+                        "overlay_live_flatten",
+                        &msg,
+                        None,
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn evaluate_grid_overlay(
         &self,
         grid_id: &str,
         cfg: &GridConfig,
@@ -2727,7 +3080,6 @@ impl GridEngine {
             .get(&ov_venue)
             .map(|v| v.has_credentials())
             .unwrap_or(false);
-        let conflict = self.check_overlay_conflict(grid_id, cfg, ov_venue, &resolved_sym);
         let grid_funding_apr = self
             .lookup_funding_apr(cfg.venue, &cfg.symbol)
             .unwrap_or(0.0);
@@ -2746,25 +3098,251 @@ impl GridEngine {
         } else {
             mark
         };
-        let max_notional = (unit_qty * (cfg.grid_count as f64) * avg_px).max(cfg.total_margin_usd);
+        let dir_mult = if cfg.direction == GridDirection::Neutral {
+            0.65
+        } else {
+            1.0
+        };
+        let max_notional =
+            (unit_qty * (cfg.grid_count as f64) * avg_px * dir_mult).max(cfg.total_margin_usd * dir_mult);
         let now = now_ms();
 
-        let (outcome, updated_rec, should_persist) = {
+        // ---------------------------------------------------------------------
+        // Branch A: Shadow Mode (pure deterministic simulation, zero live orders)
+        // ---------------------------------------------------------------------
+        if cfg.overlay.mode == OverlayMode::Shadow {
+            let conflict =
+                self.check_overlay_conflict(grid_id, cfg, ov_venue, &resolved_sym, false);
+            let (outcome, updated_rec, should_persist) = {
+                let mut guard = self.grids.write();
+                let Some(st) = guard.get_mut(grid_id) else {
+                    return;
+                };
+                let dt_hours = if st.record.overlay_state.last_funding_ts > 0
+                    && now > st.record.overlay_state.last_funding_ts
+                {
+                    ((now - st.record.overlay_state.last_funding_ts) as f64 / 3_600_000.0)
+                        .clamp(0.0, 24.0)
+                } else {
+                    0.0
+                };
+                let prev_persist_ts = st.record.overlay_state.last_eval_ts;
+                st.record.overlay_state.overlay_venue_has_creds = has_creds;
+                st.record.overlay_state.resolved_symbol = Some(resolved_sym.clone());
+
+                let realized = st.record.realized_pnl_usd;
+                let out = evaluate_overlay_step(
+                    &OverlayEvalInput {
+                        cfg,
+                        max_grid_notional_usd: max_notional,
+                        grid_pos_qty: exchange_pos,
+                        grid_realized_pnl_usd: realized,
+                        mark_px: mark,
+                        bar_high: mark,
+                        bar_low: mark,
+                        metrics: &metrics,
+                        grid_funding_apr_pct: grid_funding_apr,
+                        overlay_funding_apr_pct: overlay_funding_apr,
+                        dt_hours,
+                        exec_cost_rate: 0.00025,
+                        now_ts_ms: now,
+                        conflict_reason: conflict.clone(),
+                        current_live_qty: None,
+                    },
+                    &mut st.record.overlay_state,
+                );
+                let periodic_save = prev_persist_ts == 0 || (now - prev_persist_ts) >= 300_000;
+                let persist = out.changed || periodic_save;
+                if persist {
+                    st.record.updated_ts = now;
+                }
+                (out, st.record.clone(), persist)
+            };
+
+            if should_persist {
+                let _ = self.store.upsert_grid(&updated_rec);
+            }
+
+            if let Some(summary) = outcome.action_summary {
+                let ov_st = &updated_rec.overlay_state;
+                let severity = match ov_st.phase {
+                    OverlayPhase::ConflictBlocked | OverlayPhase::ProtectiveHedge => "warn",
+                    _ => "info",
+                };
+                self.store.log_event(
+                    Some(grid_id),
+                    severity,
+                    "overlay_signal",
+                    &summary,
+                    Some(&json!({
+                        "mode": "shadow",
+                        "overlay_venue": ov_venue.as_str(),
+                        "overlay_symbol": resolved_sym,
+                        "phase": ov_st.phase.as_str(),
+                        "target_notional_usd": ov_st.target_notional_usd,
+                        "shadow_notional_usd": ov_st.shadow_notional_usd,
+                        "shadow_net_pnl_usd": ov_st.shadow_net_pnl_usd(),
+                        "inv_ratio": ov_st.inv_ratio,
+                        "funding_spread_apr_pct": ov_st.funding_spread_apr_pct,
+                        "conflict": ov_st.conflict_reason,
+                    })),
+                );
+                let creds_note = if has_creds {
+                    "独立账号已连接"
+                } else {
+                    "仅影子观察（未配实盘密钥）"
+                };
+                let body = format!(
+                    "{summary}\n主网格: {} {} | 机动腿: {} {} ({creds_note})\n影子累计净盈亏: ${:+.2} (已实现 ${:+.2} · 浮盈 ${:+.2} · 资金费 ${:+.2} · 调仓 {} 次)",
+                    cfg.venue,
+                    cfg.symbol,
+                    ov_venue,
+                    resolved_sym,
+                    ov_st.shadow_net_pnl_usd(),
+                    ov_st.shadow_realized_pnl_usd,
+                    ov_st.shadow_unrealized_pnl_usd,
+                    ov_st.shadow_funding_usd,
+                    ov_st.shadow_trades
+                );
+                self.alerter.notify(
+                    &format!("overlay:{grid_id}:{}", ov_st.phase.as_str()),
+                    severity,
+                    &format!("方案一机动合约 · {} ({})", cfg.symbol, ov_st.phase.label_zh()),
+                    &body,
+                );
+            }
+            return;
+        }
+
+        // ---------------------------------------------------------------------
+        // Branch B: LIVE Mode (real cross-venue execution with strict safety guards!)
+        // ---------------------------------------------------------------------
+        let Some(ov_venue_impl) = self.venues.get(&ov_venue).cloned() else {
+            return;
+        };
+        if !ov_venue_impl.has_credentials() {
+            if let Some(st) = self.grids.write().get_mut(grid_id) {
+                st.record.overlay_state.overlay_venue_has_creds = false;
+                st.record.overlay_state.last_exec_error =
+                    Some(format!("{ov_venue} 缺少实盘密钥，跳过 Live 执行"));
+            }
+            return;
+        }
+
+        // 1. Fetch live exchange truth on target overlay venue
+        let ov_acct = match ov_venue_impl.fetch_account_snapshot().await {
+            Ok(a) => {
+                self.accounts.write().insert(ov_venue, a.clone());
+                a
+            }
+            Err(e) => {
+                warn!("[{grid_id}] overlay live fetch_account_snapshot on {ov_venue} failed: {e}");
+                if let Some(st) = self.grids.write().get_mut(grid_id) {
+                    st.record.overlay_state.last_exec_error =
+                        Some(format!("读取 {ov_venue} 账户失败: {e}"));
+                }
+                return;
+            }
+        };
+        let ov_bbo = match ov_venue_impl.fetch_bbo(&resolved_sym).await {
+            Ok(b) if b.is_valid() => b,
+            _ => self
+                .bbos
+                .read()
+                .get(&(ov_venue, resolved_sym.clone()))
+                .copied()
+                .unwrap_or_default(),
+        };
+        let ov_mark = ov_bbo.reference_price();
+        if ov_mark <= 0.0 || !ov_mark.is_finite() {
+            if let Some(st) = self.grids.write().get_mut(grid_id) {
+                st.record.overlay_state.last_exec_error =
+                    Some(format!("无法获取 {ov_venue} {resolved_sym} 有效行情"));
+            }
+            return;
+        }
+        let ov_spec = self.get_or_fallback_spec(ov_venue, &resolved_sym);
+        let ov_pos_snap = ov_acct.positions.get(&resolved_sym).cloned();
+        let raw_actual_qty = ov_pos_snap.as_ref().map(|p| p.qty).unwrap_or(0.0);
+        let actual_qty = if raw_actual_qty.abs() < ov_spec.min_qty * 0.5 {
+            0.0
+        } else {
+            raw_actual_qty
+        };
+        let actual_entry = ov_pos_snap.as_ref().map(|p| p.entry_price).unwrap_or(0.0);
+        let actual_upnl = ov_pos_snap
+            .as_ref()
+            .map(|p| {
+                if p.unrealized_pnl.abs() > 1e-9 || p.entry_price <= 0.0 {
+                    p.unrealized_pnl
+                } else {
+                    (ov_mark - p.entry_price) * p.qty
+                }
+            })
+            .unwrap_or(0.0);
+        let actual_liq = ov_pos_snap.as_ref().and_then(|p| p.liquidation_price);
+
+        // Determine whether this grid already owns the live overlay leg (survives restarts via SQLite!)
+        let prev_live_owned = {
+            let g = self.grids.read();
+            g.get(grid_id)
+                .map(|st| {
+                    st.record.overlay_state.live_adopted
+                        || st.record.overlay_state.live_qty.abs() >= ov_spec.min_qty * 0.5
+                })
+                .unwrap_or(false)
+        };
+        let is_live_owned = prev_live_owned && actual_qty.abs() >= ov_spec.min_qty * 0.5;
+
+        // 2. Multi-source conflict guard (permits our own owned live position, blocks foreign ones!)
+        let conflict = self.check_overlay_conflict(
+            grid_id,
+            cfg,
+            ov_venue,
+            &resolved_sym,
+            is_live_owned,
+        );
+
+        // 3. Evaluate pure Scheme 1 step against real exchange `actual_qty`
+        let ov_budget = cfg.overlay.effective_margin_budget(cfg.total_margin_usd);
+        let ov_lev = cfg
+            .overlay
+            .leverage
+            .clamp(1, ov_spec.max_leverage.min(10).max(1));
+        let isolated_notional_cap = (ov_budget * (ov_lev as f64) * 0.90).max(ov_spec.min_notional);
+
+        let budget_stopout = is_live_owned
+            && actual_qty.abs() >= ov_spec.min_qty
+            && actual_upnl <= -(ov_budget * 0.85);
+        let liq_danger = is_live_owned
+            && actual_qty.abs() >= ov_spec.min_qty
+            && actual_liq
+                .map(|liq| liq > 0.0 && ((ov_mark - liq).abs() / ov_mark) * 100.0 < cfg.min_liq_distance_pct)
+                .unwrap_or(false);
+
+        let (outcome, last_exec_ts, updated_rec_pre, should_persist_pre) = {
             let mut guard = self.grids.write();
             let Some(st) = guard.get_mut(grid_id) else {
                 return;
             };
-            let dt_hours = if st.record.overlay_state.last_funding_ts > 0
-                && now > st.record.overlay_state.last_funding_ts
-            {
-                ((now - st.record.overlay_state.last_funding_ts) as f64 / 3_600_000.0)
-                    .clamp(0.0, 24.0)
-            } else {
-                0.0
-            };
             let prev_persist_ts = st.record.overlay_state.last_eval_ts;
             st.record.overlay_state.overlay_venue_has_creds = has_creds;
             st.record.overlay_state.resolved_symbol = Some(resolved_sym.clone());
+            // Sync ground-truth live exchange metrics before evaluating
+            if actual_qty.abs() < ov_spec.min_qty * 0.5 {
+                st.record.overlay_state.live_qty = 0.0;
+                st.record.overlay_state.live_avg_entry = 0.0;
+                st.record.overlay_state.live_notional_usd = 0.0;
+                st.record.overlay_state.live_unrealized_pnl_usd = 0.0;
+                st.record.overlay_state.live_liq_price = None;
+                st.record.overlay_state.live_adopted = false;
+            } else if is_live_owned {
+                st.record.overlay_state.live_qty = actual_qty;
+                st.record.overlay_state.live_avg_entry = actual_entry;
+                st.record.overlay_state.live_notional_usd = actual_qty * ov_mark;
+                st.record.overlay_state.live_unrealized_pnl_usd = actual_upnl;
+                st.record.overlay_state.live_liq_price = actual_liq;
+            }
 
             let realized = st.record.realized_pnl_usd;
             let out = evaluate_overlay_step(
@@ -2779,70 +3357,443 @@ impl GridEngine {
                     metrics: &metrics,
                     grid_funding_apr_pct: grid_funding_apr,
                     overlay_funding_apr_pct: overlay_funding_apr,
-                    dt_hours,
-                    exec_cost_rate: 0.00025,
+                    dt_hours: 0.0,
+                    exec_cost_rate: ov_spec.taker_fee_bps.max(0.0) / 10_000.0,
                     now_ts_ms: now,
                     conflict_reason: conflict.clone(),
+                    current_live_qty: Some(if is_live_owned { actual_qty } else { 0.0 }),
                 },
                 &mut st.record.overlay_state,
             );
+
+            // Clamp displayed & executable target notional to isolated margin budget * leverage * 0.90
+            let capped_target = if budget_stopout || liq_danger {
+                0.0
+            } else {
+                st.record
+                    .overlay_state
+                    .target_notional_usd
+                    .clamp(-isolated_notional_cap, isolated_notional_cap)
+            };
+            st.record.overlay_state.target_notional_usd = capped_target;
+            if budget_stopout {
+                st.record.overlay_state.last_reason = format!(
+                    "触发隔离预算止损 (浮亏 ${:.2} <= -85% 预算 ${:.1})，强制平仓保护",
+                    actual_upnl, ov_budget
+                );
+            } else if liq_danger {
+                st.record.overlay_state.last_reason = format!(
+                    "触发机动腿强平距离保护 (< {:.1}%)，强制平仓",
+                    cfg.min_liq_distance_pct
+                );
+            }
+
             let periodic_save = prev_persist_ts == 0 || (now - prev_persist_ts) >= 300_000;
-            let persist = out.changed || periodic_save;
+            let persist = out.changed || budget_stopout || liq_danger || periodic_save;
             if persist {
                 st.record.updated_ts = now;
             }
-            (out, st.record.clone(), persist)
+            (
+                out,
+                st.record.overlay_state.last_live_exec_ts,
+                st.record.clone(),
+                persist,
+            )
         };
 
-        if should_persist {
-            let _ = self.store.upsert_grid(&updated_rec);
+        if should_persist_pre {
+            let _ = self.store.upsert_grid(&updated_rec_pre);
         }
 
-        if let Some(summary) = outcome.action_summary {
-            let ov_st = &updated_rec.overlay_state;
-            let severity = match ov_st.phase {
-                OverlayPhase::ConflictBlocked | OverlayPhase::ProtectiveHedge => "warn",
-                _ => "info",
+        // Notify conflict immediately if blocked
+        if conflict.is_some() {
+            if let Some(summary) = outcome.action_summary {
+                self.store.log_event(
+                    Some(grid_id),
+                    "warn",
+                    "overlay_signal",
+                    &summary,
+                    Some(&json!({
+                        "mode": "live",
+                        "overlay_venue": ov_venue.as_str(),
+                        "overlay_symbol": resolved_sym,
+                        "phase": "CONFLICT_BLOCKED",
+                        "conflict": conflict,
+                    })),
+                );
+                self.alerter.notify(
+                    &format!("overlay:{grid_id}:CONFLICT_BLOCKED"),
+                    "warn",
+                    &format!("方案一实盘机动合约 · {} (冲突拦截)", cfg.symbol),
+                    &summary,
+                );
+            }
+            return;
+        }
+
+        // 4. Determine whether a real order must be executed now
+        let mut target_ntl = updated_rec_pre.overlay_state.target_notional_usd;
+        let cur_live_qty = if is_live_owned { actual_qty } else { 0.0 };
+        let cur_live_ntl = cur_live_qty * ov_mark;
+        let emergency_exit = budget_stopout || liq_danger;
+        let full_unwind_needed =
+            target_ntl.abs() < 1e-6 && cur_live_qty.abs() >= ov_spec.min_qty;
+        let urgent = emergency_exit || outcome.live_urgent || full_unwind_needed;
+
+        let mut need_exec = emergency_exit || full_unwind_needed || outcome.live_rebalance_needed;
+        if need_exec && !full_unwind_needed && !emergency_exit {
+            // Re-check against capped target so hitting isolated_notional_cap never causes tiny churn!
+            let capped_delta_ntl = (target_ntl - cur_live_ntl).abs();
+            let min_rebal_ntl = (ov_spec.min_notional * 1.15).max(8.0);
+            if capped_delta_ntl < min_rebal_ntl {
+                need_exec = false;
+            }
+        }
+        if !need_exec {
+            return;
+        }
+
+        if !self.limits.live_trading {
+            info!(
+                "[{grid_id}] [DRY-RUN] overlay live intent on {ov_venue}:{resolved_sym}: cur=${:+.1} -> target=${:+.1}",
+                cur_live_ntl, target_ntl
+            );
+            return;
+        }
+
+        // Cooldown guard for non-urgent rebalances
+        let cooldown_ms = (cfg.overlay.rebalance_cooldown_secs as i64) * 1000;
+        if !urgent && last_exec_ts > 0 && (now - last_exec_ts) < cooldown_ms {
+            return;
+        }
+
+        // 5. Venue-level Free Margin & Cumulative Isolated Budget Guard for risk-increasing trades
+        //    (risk-reducing trades & emergency exits are ALWAYS allowed!)
+        let increasing_risk =
+            !emergency_exit && target_ntl.abs() > cur_live_ntl.abs() && cur_live_ntl * target_ntl >= 0.0;
+        if increasing_risk {
+            let cum_live_net = updated_rec_pre.overlay_state.live_net_pnl_usd();
+            if cum_live_net <= -(ov_budget * 0.85) {
+                let err = format!(
+                    "机动腿累计净亏 ${:.2} 已触及隔离预算 ${:.1} 的 85% 熔断上限，暂停新开仓（调高预算后可恢复）",
+                    cum_live_net, ov_budget
+                );
+                if let Some(st) = self.grids.write().get_mut(grid_id) {
+                    st.record.overlay_state.last_exec_error = Some(err.clone());
+                    st.record.updated_ts = now;
+                }
+                self.alerter.notify(
+                    &format!("overlay:{grid_id}:budget_halted"),
+                    "warn",
+                    &format!("方案一实盘机动合约 · {} (隔离预算熔断)", cfg.symbol),
+                    &err,
+                );
+                return;
+            }
+            let free_ratio = if ov_acct.equity_usd > 1.0 {
+                ov_acct.free_margin_usd / ov_acct.equity_usd
+            } else {
+                0.0
+            };
+            let min_free_ratio = self.limits.min_venue_free_margin_ratio;
+            if ov_acct.free_margin_usd < cfg.min_free_margin_usd || free_ratio < min_free_ratio {
+                let err = format!(
+                    "{ov_venue} 可用保证金不足 (${:.1} / {:.0}% < 下限 {:.0}%)，暂停机动腿加仓",
+                    ov_acct.free_margin_usd,
+                    free_ratio * 100.0,
+                    min_free_ratio * 100.0
+                );
+                if let Some(st) = self.grids.write().get_mut(grid_id) {
+                    st.record.overlay_state.last_exec_error = Some(err.clone());
+                    st.record.updated_ts = now;
+                }
+                self.alerter.notify(
+                    &format!("overlay:{grid_id}:low_margin"),
+                    "warn",
+                    &format!("方案一实盘机动合约 · {} (保证金不足)", cfg.symbol),
+                    &err,
+                );
+                return;
+            }
+            let max_safe_add_ntl = (ov_acct.free_margin_usd - cfg.min_free_margin_usd * 0.5)
+                .max(0.0)
+                * 0.75
+                * (ov_lev as f64);
+            let add_ntl = target_ntl.abs() - cur_live_ntl.abs();
+            if add_ntl > max_safe_add_ntl {
+                let scaled_abs = cur_live_ntl.abs() + max_safe_add_ntl;
+                if scaled_abs - cur_live_ntl.abs() < ov_spec.min_notional {
+                    let err = format!(
+                        "{ov_venue} 可用保证金仅支持追加 ${:.1} (< 最小名义 ${:.1})，跳过本次加仓",
+                        max_safe_add_ntl, ov_spec.min_notional
+                    );
+                    if let Some(st) = self.grids.write().get_mut(grid_id) {
+                        st.record.overlay_state.last_exec_error = Some(err);
+                    }
+                    return;
+                }
+                target_ntl = target_ntl.signum() * scaled_abs;
+            }
+        }
+
+        // 6. Compute exact IOC order parameters (Two-step close-first on direction flips!)
+        let target_qty = target_ntl / ov_mark;
+        let (side, order_qty, reduce_only, step_desc) =
+            if cur_live_qty.abs() >= ov_spec.min_qty && cur_live_qty * target_qty < 0.0 {
+                // Direction flip: step 1 closes existing leg cleanly with reduce_only=true
+                let s = if cur_live_qty > 0.0 {
+                    Side::Sell
+                } else {
+                    Side::Buy
+                };
+                (
+                    s,
+                    floor_to_step(cur_live_qty.abs(), ov_spec.qty_step),
+                    true,
+                    "翻向先平旧腿",
+                )
+            } else if target_qty.abs() < ov_spec.min_qty * 0.5 {
+                let s = if cur_live_qty > 0.0 {
+                    Side::Sell
+                } else {
+                    Side::Buy
+                };
+                (
+                    s,
+                    floor_to_step(cur_live_qty.abs(), ov_spec.qty_step),
+                    true,
+                    if emergency_exit {
+                        "风控强平"
+                    } else {
+                        "平仓归零"
+                    },
+                )
+            } else {
+                let delta_qty = target_qty - cur_live_qty;
+                let s = if delta_qty > 0.0 {
+                    Side::Buy
+                } else {
+                    Side::Sell
+                };
+                let is_reduce = cur_live_qty.abs() >= ov_spec.min_qty && cur_live_qty * delta_qty < 0.0;
+                let q = if is_reduce {
+                    floor_to_step(delta_qty.abs().min(cur_live_qty.abs()), ov_spec.qty_step)
+                } else {
+                    floor_to_step(delta_qty.abs(), ov_spec.qty_step)
+                };
+                (s, q, is_reduce, if is_reduce { "减仓" } else { "开仓/加仓" })
+            };
+
+        if order_qty < ov_spec.min_qty {
+            return;
+        }
+        if !reduce_only && order_qty * ov_mark < ov_spec.min_notional {
+            return;
+        }
+
+        // CAS lock so overlapping reconciles can never double-fire an overlay order
+        let oms_key = format!("ov:{grid_id}");
+        if !self.oms.try_claim_place(&oms_key, 0, side) {
+            return;
+        }
+
+        // Best-effort set isolated/overlay leverage before fresh open
+        if !reduce_only && cur_live_qty.abs() < ov_spec.min_qty * 0.5 {
+            let _ = ov_venue_impl.set_leverage(&resolved_sym, ov_lev).await;
+        }
+
+        // Slippage-capped IOC limit price
+        let slip = if emergency_exit {
+            0.015 // 150 bps cap for emergency stop-out
+        } else {
+            cfg.overlay.max_slippage_bps.clamp(5.0, 200.0) / 10_000.0
+        };
+        let raw_px = match side {
+            Side::Buy => (if ov_bbo.ask > 0.0 { ov_bbo.ask } else { ov_mark }) * (1.0 + slip),
+            Side::Sell => (if ov_bbo.bid > 0.0 { ov_bbo.bid } else { ov_mark }) * (1.0 - slip),
+        };
+        let limit_px = if ov_spec.venue.is_hyperliquid() {
+            quantize_hl_price(raw_px, ov_spec.size_decimals)
+        } else {
+            round_to_tick(raw_px, ov_spec.tick_size)
+        };
+        let cloid = self.oms.next_cloid(ov_venue, grid_id, 996);
+
+        let submit = ov_venue_impl
+            .place_limit(PlaceLimitReq {
+                symbol: resolved_sym.clone(),
+                side,
+                price: limit_px,
+                qty: order_qty,
+                policy: OrderPolicy::Gtc,
+                reduce_only,
+                is_ioc: true,
+                client_order_id: cloid,
+            })
+            .await;
+        self.oms.release_place(&oms_key, 0, side);
+
+        // 7. Post-trade truth verification & exact PnL/fee/adoption persistence
+        if ov_venue != VenueId::Sim {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let post_acct = ov_venue_impl.fetch_account_snapshot().await.ok();
+        if let Some(ref pa) = post_acct {
+            self.accounts.write().insert(ov_venue, pa.clone());
+        }
+        let post_pos = post_acct
+            .as_ref()
+            .and_then(|a| a.positions.get(&resolved_sym))
+            .cloned();
+        let new_qty = post_pos
+            .as_ref()
+            .map(|p| {
+                if p.qty.abs() < ov_spec.min_qty * 0.5 {
+                    0.0
+                } else {
+                    p.qty
+                }
+            })
+            .unwrap_or(if submit.accepted && submit.filled_qty > 0.0 {
+                cur_live_qty + if side == Side::Buy { submit.filled_qty } else { -submit.filled_qty }
+            } else {
+                cur_live_qty
+            });
+        let filled_signed = new_qty - cur_live_qty;
+        let fill_px = submit.avg_px.unwrap_or(ov_mark);
+
+        let (final_rec, exec_msg) = {
+            let mut guard = self.grids.write();
+            let Some(st) = guard.get_mut(grid_id) else {
+                return;
+            };
+            let ov_st = &mut st.record.overlay_state;
+            if filled_signed.abs() > 1e-12 {
+                // Realized PnL when reducing or closing
+                if cur_live_qty.abs() > 1e-12
+                    && cur_live_qty * filled_signed < 0.0
+                    && actual_entry > 0.0
+                {
+                    let closed_abs = cur_live_qty.abs().min(filled_signed.abs());
+                    let rpnl = if cur_live_qty > 0.0 {
+                        (fill_px - actual_entry) * closed_abs
+                    } else {
+                        (actual_entry - fill_px) * closed_abs
+                    };
+                    ov_st.live_realized_pnl_usd += rpnl;
+                }
+                let fee_usd =
+                    filled_signed.abs() * fill_px * (ov_spec.taker_fee_bps.max(0.0) / 10_000.0);
+                ov_st.live_fees_usd += fee_usd;
+                ov_st.live_trades += 1;
+                ov_st.last_live_exec_ts = now_ms();
+                ov_st.last_exec_error = None;
+                ov_st.live_qty = new_qty;
+                ov_st.live_adopted = new_qty.abs() >= ov_spec.min_qty * 0.5;
+                if ov_st.live_adopted {
+                    ov_st.live_avg_entry = post_pos
+                        .as_ref()
+                        .map(|p| p.entry_price)
+                        .filter(|&e| e > 0.0)
+                        .unwrap_or(fill_px);
+                    ov_st.live_notional_usd = new_qty * ov_mark;
+                    ov_st.live_unrealized_pnl_usd = post_pos
+                        .as_ref()
+                        .map(|p| p.unrealized_pnl)
+                        .unwrap_or(0.0);
+                    ov_st.live_liq_price = post_pos.as_ref().and_then(|p| p.liquidation_price);
+                    ov_st.phase = if outcome.desired_phase == OverlayPhase::IdleDeadzone {
+                        OverlayPhase::ProtectiveHedge
+                    } else {
+                        outcome.desired_phase
+                    };
+                } else {
+                    ov_st.live_avg_entry = 0.0;
+                    ov_st.live_notional_usd = 0.0;
+                    ov_st.live_unrealized_pnl_usd = 0.0;
+                    ov_st.live_liq_price = None;
+                    ov_st.phase = OverlayPhase::IdleDeadzone;
+                }
+                st.record.updated_ts = now_ms();
+                let summary = format!(
+                    "[实盘执行·{step_desc}] {ov_venue} {resolved_sym} {} {:.6} @ {:.4} | 实盘持仓 ${:+.1} (目标 ${:+.1}) | {}",
+                    side,
+                    filled_signed.abs(),
+                    fill_px,
+                    ov_st.live_notional_usd,
+                    target_ntl,
+                    ov_st.last_reason
+                );
+                (st.record.clone(), Some(summary))
+            } else {
+                let err_txt = submit
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "ioc_unfilled_within_slippage_cap".into());
+                ov_st.last_exec_error = Some(format!("{step_desc}未成交: {err_txt}"));
+                st.record.updated_ts = now_ms();
+                (st.record.clone(), None)
+            }
+        };
+
+        let _ = self.store.upsert_grid(&final_rec);
+
+        if let Some(msg) = exec_msg {
+            let ov_st = &final_rec.overlay_state;
+            let severity = if emergency_exit || ov_st.phase == OverlayPhase::ProtectiveHedge {
+                "warn"
+            } else {
+                "info"
             };
             self.store.log_event(
                 Some(grid_id),
                 severity,
-                "overlay_signal",
-                &summary,
+                "overlay_live_exec",
+                &msg,
                 Some(&json!({
+                    "mode": "live",
+                    "step": step_desc,
                     "overlay_venue": ov_venue.as_str(),
                     "overlay_symbol": resolved_sym,
-                    "phase": ov_st.phase.as_str(),
+                    "side": side.as_str(),
+                    "filled_qty": filled_signed.abs(),
+                    "fill_px": fill_px,
+                    "reduce_only": reduce_only,
+                    "live_qty": ov_st.live_qty,
+                    "live_notional_usd": ov_st.live_notional_usd,
                     "target_notional_usd": ov_st.target_notional_usd,
-                    "shadow_notional_usd": ov_st.shadow_notional_usd,
-                    "shadow_net_pnl_usd": ov_st.shadow_net_pnl_usd(),
-                    "inv_ratio": ov_st.inv_ratio,
-                    "funding_spread_apr_pct": ov_st.funding_spread_apr_pct,
-                    "conflict": ov_st.conflict_reason,
+                    "live_net_pnl_usd": ov_st.live_net_pnl_usd(),
+                    "phase": ov_st.phase.as_str(),
                 })),
             );
-            let creds_note = if has_creds {
-                "独立账号已连接"
-            } else {
-                "仅影子观察（未配实盘密钥）"
-            };
             let body = format!(
-                "{summary}\n主网格: {} {} | 机动腿: {} {} ({creds_note})\n影子累计净盈亏: ${:+.2} (已实现 ${:+.2} · 浮盈 ${:+.2} · 资金费 ${:+.2} · 调仓 {} 次)",
+                "{msg}\n主网格: {} {} | 机动腿: {} {} ({ov_lev}x · 预算 ${:.1})\n实盘累计净盈亏: ${:+.2} (已实现 ${:+.2} · 浮盈 ${:+.2} · 资金费 ${:+.2} · 费 -${:.2} · 成交 {} 次)",
                 cfg.venue,
                 cfg.symbol,
                 ov_venue,
                 resolved_sym,
-                ov_st.shadow_net_pnl_usd(),
-                ov_st.shadow_realized_pnl_usd,
-                ov_st.shadow_unrealized_pnl_usd,
-                ov_st.shadow_funding_usd,
-                ov_st.shadow_trades
+                ov_budget,
+                ov_st.live_net_pnl_usd(),
+                ov_st.live_realized_pnl_usd,
+                ov_st.live_unrealized_pnl_usd,
+                ov_st.live_funding_usd,
+                ov_st.live_fees_usd,
+                ov_st.live_trades
             );
             self.alerter.notify(
-                &format!("overlay:{grid_id}:{}", ov_st.phase.as_str()),
+                &format!("overlay:{grid_id}:live:{}", ov_st.phase.as_str()),
                 severity,
-                &format!("方案一机动合约 · {} ({})", cfg.symbol, ov_st.phase.label_zh()),
+                &format!("方案一实盘机动合约 · {} ({})", cfg.symbol, ov_st.phase.label_zh()),
                 &body,
+            );
+        } else if let Some(ref err) = final_rec.overlay_state.last_exec_error {
+            warn!("[{grid_id}] overlay live order did not fill on {ov_venue}:{resolved_sym}: {err}");
+            self.store.log_event(
+                Some(grid_id),
+                "warn",
+                "overlay_live_error",
+                err,
+                None,
             );
         }
     }
@@ -3181,7 +4132,7 @@ mod tests {
         eng.init().await.unwrap();
         sim.step_price("HYPE-USD", 75.0);
 
-        // 1. Live mode must be rejected in Phase 1
+        // 1. Live mode targeting an unconfigured / credential-less venue must be rejected
         let mut live_cfg = base_cfg();
         live_cfg.id = "g-ov-live-reject".into();
         live_cfg.overlay.mode = OverlayMode::Live;
@@ -3222,5 +4173,268 @@ mod tests {
         let rec = eng.adjust_grid("g-ov-shadow", patch).await.unwrap();
         assert_eq!(rec.config.overlay.mode, OverlayMode::Off);
         assert_eq!(rec.overlay_state.phase, OverlayPhase::Off);
+    }
+
+    #[tokio::test]
+    async fn test_scheme1_overlay_live_end_to_end_lifecycle_and_safety() {
+        let store = Arc::new(GridStore::open_in_memory().unwrap());
+        let specs: SharedSpecs = Arc::new(RwLock::new(HashMap::new()));
+        let bbos: SharedBbos = Arc::new(RwLock::new(HashMap::new()));
+
+        let bulk = Arc::new(SimVenue::new_with_venue(
+            VenueId::Bulk,
+            specs.clone(),
+            bbos.clone(),
+            1000.0,
+            "HYPE-USD",
+            65.50,
+            true,
+        ));
+        let hl = Arc::new(SimVenue::new_with_venue(
+            VenueId::Hyperliquid,
+            specs.clone(),
+            bbos.clone(),
+            600.0,
+            "HYPE",
+            65.50,
+            true,
+        ));
+        let lighter_ro = Arc::new(SimVenue::new_with_venue(
+            VenueId::Lighter,
+            specs.clone(),
+            bbos.clone(),
+            200.0,
+            "HYPE",
+            65.50,
+            false,
+        ));
+
+        let build_eng = |st: Arc<GridStore>| {
+            let mut venues: HashMap<VenueId, Arc<dyn GridVenue>> = HashMap::new();
+            venues.insert(VenueId::Bulk, bulk.clone());
+            venues.insert(VenueId::Hyperliquid, hl.clone());
+            venues.insert(VenueId::Lighter, lighter_ro.clone());
+            let limits = EngineLimits {
+                live_trading: true,
+                max_grid_margin_usd: 5000.0,
+                max_total_margin_usd: 10000.0,
+                reconcile_interval_secs: 5,
+                accounting_interval_secs: 60,
+                degraded_alert_after_secs: 300,
+                max_venue_twe: 4.0,
+                min_venue_free_margin_ratio: 0.20,
+            };
+            let alerter = Arc::new(Alerter::new(AlertConfig::default()));
+            let e = GridEngine::new(limits, venues, specs.clone(), bbos.clone(), st, alerter);
+            e.set_external_guard_paths(String::new(), String::new());
+            e
+        };
+
+        let eng = build_eng(store.clone());
+        eng.init().await.unwrap();
+
+        // 1. Live mode on credential-less Lighter must fail
+        let mut bad_cfg = base_cfg();
+        bad_cfg.id = "g-live-bad-creds".into();
+        bad_cfg.venue = VenueId::Bulk;
+        bad_cfg.overlay.mode = OverlayMode::Live;
+        bad_cfg.overlay.venue = Some(VenueId::Lighter);
+        assert!(eng
+            .create_grid(CreateGridRequest {
+                config: bad_cfg,
+                auto_start: true,
+            })
+            .await
+            .is_err());
+
+        // 2. Unowned external position on HL must block enabling Live!
+        hl.set_position("HYPE", 2.0, 65.50);
+        let mut ext_cfg = base_cfg();
+        ext_cfg.id = "g-live-ext-conflict".into();
+        ext_cfg.venue = VenueId::Bulk;
+        ext_cfg.overlay.mode = OverlayMode::Live;
+        ext_cfg.overlay.venue = Some(VenueId::Hyperliquid);
+        assert!(eng
+            .create_grid(CreateGridRequest {
+                config: ext_cfg,
+                auto_start: true,
+            })
+            .await
+            .is_err());
+        hl.set_position("HYPE", 0.0, 65.50);
+
+        // 3. Adopt underwater Bulk HYPE-USD position (5.0768 HYPE @ 73.81, mark=65.50, range=[73, 82])
+        bulk.set_position("HYPE-USD", 5.0768, 73.81);
+        bulk.step_price("HYPE-USD", 65.50);
+        hl.step_price("HYPE", 65.50);
+
+        // Seed bearish regime (EMA2d < EMA7d, mark < EMA7d * 0.98)
+        eng.regimes.write().insert(
+            (VenueId::Bulk, "HYPE-USD".into()),
+            RegimeMetrics {
+                ema_fast_2d: 66.94,
+                ema_slow_7d: 67.84,
+                efficiency_ratio_7d: 0.25,
+                donchian_high_10d: 72.0,
+                donchian_low_10d: 66.0,
+                ..RegimeMetrics::default()
+            },
+        );
+
+        let mut cfg = base_cfg();
+        cfg.id = "g-live-hype".into();
+        cfg.venue = VenueId::Bulk;
+        cfg.symbol = "HYPE-USD".into();
+        cfg.lower_price = 73.0;
+        cfg.upper_price = 82.0;
+        cfg.total_margin_usd = 400.0;
+        cfg.overlay.mode = OverlayMode::Live;
+        cfg.overlay.venue = Some(VenueId::Hyperliquid);
+        cfg.overlay.margin_budget_usd = 80.0;
+        cfg.overlay.leverage = 5; // isolated cap = 80 * 5 * 0.9 = $360
+        cfg.overlay.rebalance_cooldown_secs = 0;
+
+        eng.create_grid(CreateGridRequest {
+            config: cfg,
+            auto_start: true,
+        })
+        .await
+        .unwrap();
+
+        // Live protective short must have executed on Hyperliquid!
+        let hl_acct = hl.fetch_account_snapshot().await.unwrap();
+        let hl_pos = hl_acct
+            .positions
+            .get("HYPE")
+            .expect("expected live protective short on Hyperliquid");
+        assert!(hl_pos.qty < -1.0, "expected short qty, got {}", hl_pos.qty);
+        assert!(
+            hl_pos.qty.abs() * 65.50 <= 360.5,
+            "notional must respect isolated margin cap"
+        );
+        let v1 = eng.get_grid_view("g-live-hype").unwrap();
+        assert_eq!(v1.record.overlay_state.phase, OverlayPhase::ProtectiveHedge);
+        assert!(v1.record.overlay_state.live_adopted);
+        assert_eq!(v1.record.overlay_state.live_trades, 1);
+        assert!(v1.record.overlay_state.suggest_pause_grid_entries);
+        assert!(v1.record.overlay_state.conflict_reason.is_none());
+
+        // 4. Second reconcile must NOT self-conflict and must NOT churn!
+        eng.reconcile_grid("g-live-hype").await;
+        let v2 = eng.get_grid_view("g-live-hype").unwrap();
+        assert_eq!(v2.record.overlay_state.phase, OverlayPhase::ProtectiveHedge);
+        assert!(v2.record.overlay_state.conflict_reason.is_none());
+        assert_eq!(v2.record.overlay_state.live_trades, 1);
+
+        // 5. Simulate FULL RESTART: new engine loading same SQLite must recognize its own live overlay leg!
+        let eng2 = build_eng(store.clone());
+        eng2.init().await.unwrap();
+        eng2.regimes.write().insert(
+            (VenueId::Bulk, "HYPE-USD".into()),
+            RegimeMetrics {
+                ema_fast_2d: 66.94,
+                ema_slow_7d: 67.84,
+                efficiency_ratio_7d: 0.25,
+                donchian_high_10d: 72.0,
+                donchian_low_10d: 66.0,
+                ..RegimeMetrics::default()
+            },
+        );
+        eng2.reconcile_grid("g-live-hype").await;
+        let v_restart = eng2.get_grid_view("g-live-hype").unwrap();
+        assert_eq!(
+            v_restart.record.overlay_state.phase,
+            OverlayPhase::ProtectiveHedge
+        );
+        assert!(v_restart.record.overlay_state.conflict_reason.is_none());
+        assert!(v_restart.record.overlay_state.live_adopted);
+
+        // 6. Strong favorable rebound -> unwinds live protective short back to 0!
+        bulk.step_price("HYPE-USD", 71.0);
+        hl.step_price("HYPE", 71.0);
+        eng2.regimes.write().insert(
+            (VenueId::Bulk, "HYPE-USD".into()),
+            RegimeMetrics {
+                ema_fast_2d: 69.5,
+                ema_slow_7d: 68.5,
+                efficiency_ratio_7d: 0.28,
+                donchian_high_10d: 73.0,
+                donchian_low_10d: 64.0,
+                ..RegimeMetrics::default()
+            },
+        );
+        eng2.reconcile_grid("g-live-hype").await;
+        let hl_after_unwind = hl.fetch_account_snapshot().await.unwrap();
+        assert!(
+            hl_after_unwind.positions.get("HYPE").is_none(),
+            "protective short must unwind cleanly on favorable_strong"
+        );
+        let v_unwind = eng2.get_grid_view("g-live-hype").unwrap();
+        assert_eq!(v_unwind.record.overlay_state.phase, OverlayPhase::IdleDeadzone);
+        assert!(!v_unwind.record.overlay_state.live_adopted);
+        assert_eq!(v_unwind.record.overlay_state.live_trades, 2);
+
+        // 7. Re-open on another crash, then test Live -> Off auto-flatten via adjust_grid!
+        bulk.step_price("HYPE-USD", 64.0);
+        hl.step_price("HYPE", 64.0);
+        eng2.regimes.write().insert(
+            (VenueId::Bulk, "HYPE-USD".into()),
+            RegimeMetrics {
+                ema_fast_2d: 66.0,
+                ema_slow_7d: 67.5,
+                efficiency_ratio_7d: 0.30,
+                donchian_high_10d: 72.0,
+                donchian_low_10d: 65.0,
+                ..RegimeMetrics::default()
+            },
+        );
+        eng2.reconcile_grid("g-live-hype").await;
+        assert!(hl.fetch_account_snapshot().await.unwrap().positions.get("HYPE").is_some());
+
+        let patch_off: AdjustGridRequest =
+            serde_json::from_str(r#"{"overlay":{"mode":"off","venue":null}}"#).unwrap();
+        eng2.adjust_grid("g-live-hype", patch_off).await.unwrap();
+        assert!(
+            hl.fetch_account_snapshot().await.unwrap().positions.get("HYPE").is_none(),
+            "switching Live -> Off must auto-flatten live overlay position"
+        );
+
+        // 8. Re-enable Live with tight $40 budget, trigger stop-out on violent squeeze -> emergency flatten & halt!
+        let patch_tight: AdjustGridRequest = serde_json::from_str(
+            r#"{"overlay":{"mode":"live","venue":"hyperliquid","margin_budget_usd":40,"leverage":5,"rebalance_cooldown_secs":0}}"#,
+        )
+        .unwrap();
+        eng2.adjust_grid("g-live-hype", patch_tight).await.unwrap();
+        assert!(hl.fetch_account_snapshot().await.unwrap().positions.get("HYPE").is_some());
+
+        // Spike HL HYPE price against our short so uPnL drops below -85% of $40 (-$34)
+        hl.step_price("HYPE", 85.0);
+        eng2.reconcile_grid("g-live-hype").await;
+        assert!(
+            hl.fetch_account_snapshot().await.unwrap().positions.get("HYPE").is_none(),
+            "isolated 85% budget stop-out must emergency-flatten overlay leg"
+        );
+        // Cumulative budget is now exhausted -> even if price crashes again, must NOT re-open!
+        hl.step_price("HYPE", 63.0);
+        bulk.step_price("HYPE-USD", 63.0);
+        eng2.reconcile_grid("g-live-hype").await;
+        assert!(
+            hl.fetch_account_snapshot().await.unwrap().positions.get("HYPE").is_none(),
+            "cumulative 85% budget exhaustion must halt further opens until operator raises budget"
+        );
+
+        // 9. Raise budget to $300 -> re-opens cleanly, then stop_grid(flatten=true) flattens BOTH venues!
+        let patch_resume: AdjustGridRequest = serde_json::from_str(
+            r#"{"overlay":{"mode":"live","venue":"hyperliquid","margin_budget_usd":300,"leverage":5,"rebalance_cooldown_secs":0}}"#,
+        )
+        .unwrap();
+        eng2.adjust_grid("g-live-hype", patch_resume).await.unwrap();
+        assert!(hl.fetch_account_snapshot().await.unwrap().positions.get("HYPE").is_some());
+
+        eng2.stop_grid("g-live-hype", true, "test_full_stop")
+            .await
+            .unwrap();
+        assert!(bulk.fetch_account_snapshot().await.unwrap().positions.get("HYPE-USD").is_none());
+        assert!(hl.fetch_account_snapshot().await.unwrap().positions.get("HYPE").is_none());
     }
 }
