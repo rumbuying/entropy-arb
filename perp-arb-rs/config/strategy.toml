@@ -339,6 +339,25 @@ symbol = "MSFT"
 asset_class = "us-equity"
 venues = ["entropy-io", "hl-xyz", "lighter-rh", "arcus", "popdex", "bulk", "backpack", "ondo"]
 
+# Mode A Basis-Convergence Exit (LIVE) + Entry Second-Score Observer (READ-ONLY)
+# - `mode = "exit_live"`: executes confirmed basis-convergence full/partial take-profit via patient Maker+Hedge only
+#   (never dual-Taker dump, strictly low-priority via `action.try_lock()` so 15s safety guards keep absolute priority).
+# - Entry second-score remains strictly read-only observation (24h carry horizon + persisted 60s candidate history).
+# - Instant rollback: switch `mode = "observe"` and restart `perp-arb-rs.service`.
+[carry.basis]
+mode = "exit_live"
+observe_interval_ms = 1000
+history_hours = [6, 24, 72]
+forecast_minutes = 60
+exit_sizes_pct = [100, 50, 25]
+entry_eval_hold_hours = 24.0
+candidate_history_limit = 20
+live_exit_min_threshold_bps = 10.0
+live_exit_confirm_secs = 3
+live_exit_retry_cooldown_sec = 90
+live_exit_reopen_cooldown_sec = 1800
+live_exit_max_per_hour = 6
+
 # ==================== MODE B: MON-FRI US REGULAR (09:30-15:50 ET) 20ms USDC-USDC SNIPER ====================
 [maker]
 default_edge_bps = 5.0

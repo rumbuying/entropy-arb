@@ -1094,34 +1094,35 @@ impl ExchangeAdapter for BackpackAdapter {
         let raw_avail = j_f64(coll.get("netEquityAvailable")).max(0.0);
         let raw_used = (equity - raw_avail).max(0.0);
 
+        let arr = pos_val
+            .as_array()
+            .ok_or_else(|| anyhow!("backpack position payload is not a JSON array"))?;
         let mut positions = Vec::new();
         let mut total_notional = 0.0f64;
-        if let Some(arr) = pos_val.as_array() {
-            for row in arr {
-                let Some(raw_sym) = row.get("symbol").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let qty = j_f64(row.get("netQuantity"));
-                if qty.abs() < 1e-12 {
-                    continue;
-                }
-                let entry = j_f64(row.get("entryPrice"));
-                let mark = j_f64(row.get("markPrice"));
-                let upnl = j_f64(row.get("pnlUnrealized"));
-                let liq = row
-                    .get("estLiquidationPrice")
-                    .map(|v| j_f64(Some(v)))
-                    .filter(|&p| p > 0.0);
-                let ref_px = if mark > 0.0 { mark } else { entry };
-                total_notional += qty.abs() * ref_px;
-                positions.push(VenuePosition {
-                    symbol: backpack_canonical_symbol(raw_sym),
-                    size: qty,
-                    entry_px: if entry > 0.0 { Some(entry) } else { None },
-                    unrealized_pnl: Some(upnl),
-                    liq_px: liq,
-                });
+        for row in arr {
+            let Some(raw_sym) = row.get("symbol").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let qty = j_f64(row.get("netQuantity"));
+            if qty.abs() < 1e-12 {
+                continue;
             }
+            let entry = j_f64(row.get("entryPrice"));
+            let mark = j_f64(row.get("markPrice"));
+            let upnl = j_f64(row.get("pnlUnrealized"));
+            let liq = row
+                .get("estLiquidationPrice")
+                .map(|v| j_f64(Some(v)))
+                .filter(|&p| p > 0.0);
+            let ref_px = if mark > 0.0 { mark } else { entry };
+            total_notional += qty.abs() * ref_px;
+            positions.push(VenuePosition {
+                symbol: backpack_canonical_symbol(raw_sym),
+                size: qty,
+                entry_px: if entry > 0.0 { Some(entry) } else { None },
+                unrealized_pnl: Some(upnl),
+                liq_px: liq,
+            });
         }
         // Enforce a 20% effective margin floor (5x cap, matching RiskManager across all venues)
         let eff_used = raw_used.max(total_notional * 0.20);

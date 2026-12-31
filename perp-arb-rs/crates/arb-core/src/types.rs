@@ -46,6 +46,30 @@ impl VenueId {
     pub fn is_hl_unified(&self) -> bool {
         matches!(self, VenueId::HlMain | VenueId::EntropyIo | VenueId::HlXyz)
     }
+
+    /// Settlement quote currency for this venue (`USDT`, `USDG`, or `USDC`).
+    pub fn settlement_currency(&self) -> &'static str {
+        match self {
+            VenueId::PopDex => "USDT",
+            VenueId::LighterRh => "USDG",
+            _ => "USDC",
+        }
+    }
+
+    /// Safe internal account alias for telemetry/ledger deduplication (never stores credentials).
+    pub fn account_alias(&self) -> &'static str {
+        match self {
+            VenueId::HlMain | VenueId::EntropyIo | VenueId::HlXyz => "hl_unified",
+            VenueId::LighterMain => "lighter_main",
+            VenueId::LighterRh => "lighter_rh",
+            VenueId::Arcus => "arcus_main",
+            VenueId::PopDex => "popdex_main",
+            VenueId::Bulk => "bulk_main",
+            VenueId::Backpack => "backpack_main",
+            VenueId::Ondo => "ondo_main",
+            VenueId::BinanceF => "binance_leader",
+        }
+    }
 }
 
 impl fmt::Display for VenueId {

@@ -2146,7 +2146,13 @@ impl ArbEngine {
         for (vid, res) in futures_util::future::join_all(futs).await {
             match res {
                 Ok(snap) => snaps.push(snap),
-                Err(e) => debug!("[reconcile] {} snapshot err: {}", vid, e),
+                Err(e) => {
+                    if self.shadow_mode {
+                        debug!("[reconcile] {} snapshot err: {}", vid, e);
+                    } else {
+                        warn!("[reconcile] {} snapshot err: {}", vid, e);
+                    }
+                }
             }
         }
         // Load co-located perp-vol-rs cumulative per-venue realized cashflow ledger (local atomic JSON, <0.05ms)
@@ -2159,23 +2165,19 @@ impl ArbEngine {
         }
         let mut venue_map = HashMap::new();
         let mut synced_venues = Vec::new();
-        let (tot, delta, raw_tot, vol_off, live_positions) = {
-            let mut rm = self.risk.lock();
-            if let Some(ext_map) = ext_vol_cashflows {
-                rm.set_external_realized_cashflows(ext_map);
-            }
-            for snap in &snaps {
-                rm.adopt_snapshot(snap, self.cfg.general.reconcile_grace_sec, tracked);
-                if let Some(v) = snap.venue {
-                    venue_map.insert(v.as_str().to_string(), rm.isolated_venue_equity(v));
-                    synced_venues.push(v);
-                }
-            }
+        let mut deferred_venues = Vec::new();
+
+        let finalize_reconcile = |rm: &mut RiskManager,
+                                  venue_map: &mut HashMap<String, f64>,
+                                  day: String,
+                                  basis: Option<crate::daily::DayBasis>| {
             rm.refresh_day(day, basis);
             // Partial responses must not remove a previously synchronized
             // venue from the per-venue equity series while it remains in total.
             for (venue, acct) in &rm.accounts {
-                venue_map.entry(venue.as_str().to_string()).or_insert(acct.isolated_equity_usd);
+                venue_map
+                    .entry(venue.as_str().to_string())
+                    .or_insert(acct.isolated_equity_usd);
             }
             let mut lp = HashMap::new();
             for sym in tracked {
@@ -2204,6 +2206,77 @@ impl ArbEngine {
                 rm.total_external_offset_usd(),
                 lp,
             )
+        };
+
+        let mut day_basis = Some((day, basis));
+
+        let first_pass = {
+            let mut rm = self.risk.lock();
+            if let Some(ext_map) = ext_vol_cashflows {
+                rm.set_external_realized_cashflows(ext_map);
+            }
+            for snap in &snaps {
+                let deferred = rm.adopt_snapshot(snap, self.cfg.general.reconcile_grace_sec, tracked);
+                if let Some(v) = snap.venue {
+                    if deferred {
+                        deferred_venues.push(v);
+                    } else {
+                        venue_map.insert(v.as_str().to_string(), rm.isolated_venue_equity(v));
+                        synced_venues.push(v);
+                    }
+                }
+            }
+            if deferred_venues.is_empty() {
+                let (d, b) = day_basis.take().unwrap();
+                Some(finalize_reconcile(&mut rm, &mut venue_map, d, b))
+            } else {
+                None
+            }
+        };
+
+        let (tot, delta, raw_tot, vol_off, live_positions) = if let Some(res) = first_pass {
+            res
+        } else {
+            warn!(
+                "[reconcile] {:?} returned empty positions while holding open tracked inventory — re-fetching in 1s to confirm",
+                deferred_venues
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let mut confirm_futs = Vec::new();
+            for &vid in &deferred_venues {
+                if let Some(adp) = self.adapters.get(&vid).cloned() {
+                    confirm_futs.push(async move { (vid, adp.fetch_account_snapshot().await) });
+                }
+            }
+            let mut confirm_snaps = Vec::new();
+            for (vid, res) in futures_util::future::join_all(confirm_futs).await {
+                match res {
+                    Ok(snap) => confirm_snaps.push((vid, snap)),
+                    Err(e) => warn!(
+                        "[reconcile] {} confirm re-fetch err: {} — preserving prior positions",
+                        vid, e
+                    ),
+                }
+            }
+            let mut rm = self.risk.lock();
+            for (vid, snap) in &confirm_snaps {
+                let still_deferred = rm.adopt_snapshot(snap, self.cfg.general.reconcile_grace_sec, tracked);
+                if !still_deferred {
+                    if snap.positions.is_empty() {
+                        warn!("[reconcile] {} confirmed empty positions on 2nd fetch — applied wipe", vid);
+                    } else {
+                        info!(
+                            "[reconcile] {} recovered {} position(s) on confirm re-fetch — false empty wipe prevented",
+                            vid,
+                            snap.positions.len()
+                        );
+                    }
+                    venue_map.insert(vid.as_str().to_string(), rm.isolated_venue_equity(*vid));
+                    synced_venues.push(*vid);
+                }
+            }
+            let (d, b) = day_basis.take().unwrap();
+            finalize_reconcile(&mut rm, &mut venue_map, d, b)
         };
         if !synced_venues.is_empty() {
             self.entry_basis

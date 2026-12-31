@@ -2000,38 +2000,40 @@ impl ExchangeAdapter for HyperliquidAdapter {
             .and_then(|s| s.parse::<f64>().ok())
             .unwrap_or(0.0);
 
+        let arr = ch
+            .get("assetPositions")
+            .and_then(|a| a.as_array())
+            .ok_or_else(|| anyhow!("[{}] clearinghouseState missing assetPositions array", self.venue))?;
         let mut positions = Vec::new();
-        if let Some(arr) = ch.get("assetPositions").and_then(|a| a.as_array()) {
-            for ap in arr {
-                let p = match ap.get("position") {
-                    Some(p) => p,
-                    None => continue,
-                };
-                let coin = p.get("coin").and_then(|c| c.as_str()).unwrap_or("");
-                let sym = match self.coin_to_sym.read().get(coin).cloned() {
-                    Some(s) => s,
-                    None => coin.split(':').last().unwrap_or(coin).to_string(),
-                };
-                let szi = p
-                    .get("szi")
-                    .and_then(|x| x.as_str())
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-                if szi.abs() > 1e-12 {
-                    positions.push(VenuePosition {
-                        symbol: sym,
-                        size: szi,
-                        entry_px: p.get("entryPx").and_then(|x| x.as_str()).and_then(|s| s.parse().ok()),
-                        unrealized_pnl: p
-                            .get("unrealizedPnl")
-                            .and_then(|x| x.as_str())
-                            .and_then(|s| s.parse().ok()),
-                        liq_px: p
-                            .get("liquidationPx")
-                            .and_then(|x| x.as_str())
-                            .and_then(|s| s.parse().ok()),
-                    });
-                }
+        for ap in arr {
+            let p = match ap.get("position") {
+                Some(p) => p,
+                None => continue,
+            };
+            let coin = p.get("coin").and_then(|c| c.as_str()).unwrap_or("");
+            let sym = match self.coin_to_sym.read().get(coin).cloned() {
+                Some(s) => s,
+                None => coin.split(':').last().unwrap_or(coin).to_string(),
+            };
+            let szi = p
+                .get("szi")
+                .and_then(|x| x.as_str())
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            if szi.abs() > 1e-12 {
+                positions.push(VenuePosition {
+                    symbol: sym,
+                    size: szi,
+                    entry_px: p.get("entryPx").and_then(|x| x.as_str()).and_then(|s| s.parse().ok()),
+                    unrealized_pnl: p
+                        .get("unrealizedPnl")
+                        .and_then(|x| x.as_str())
+                        .and_then(|s| s.parse().ok()),
+                    liq_px: p
+                        .get("liquidationPx")
+                        .and_then(|x| x.as_str())
+                        .and_then(|s| s.parse().ok()),
+                });
             }
         }
 

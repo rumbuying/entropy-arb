@@ -18,4 +18,5 @@ pub use hyperliquid::{signer::HlSigner, HyperliquidAdapter};
 pub use lighter::{ffi::LighterFfiSigner, LighterRateLimiter, LighterRhAdapter};
 pub use ondo::{OndoAdapter, OndoSigner};
 pub use popdex::{NonceParity, PopDexAdapter, PopDexSigner, POPDEX_MAINNET_CHAIN_ID};
+pub use async_trait::async_trait;
 pub use traits::*;

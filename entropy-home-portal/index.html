@@ -278,7 +278,7 @@
         <span id="kpiArbCarryCnt" class="card-meta">Carry --/5</span>
       </div>
       <div id="kpiArbPnl" class="big">$--</div>
-      <div id="kpiArbSub" class="subline"><span>实时APR <b>--%</b></span><span>日估息 <b>$--</b></span></div>
+      <div id="kpiArbSub" class="subline"><span>实时APR <b>--%</b> · 估息 <b>$--</b></span><span>手续费 <b>$--</b></span></div>
     </div>
 
     <div class="card">
@@ -705,7 +705,8 @@ function renderDashboard({arb, gridSt, gridLs, vol, mev, mm, ledger}, updated) {
     apEl.className = 'big ' + (apnl >= 0 ? 'pos' : 'neg');
     const cPos = carry.active_positions || [];
     document.getElementById('kpiArbCarryCnt').textContent = `Carry ${cPos.length}/${carry.max_active_positions || 5}`;
-    document.getElementById('kpiArbSub').innerHTML = `<span>实时APR <b>${(carry.weighted_live_apr_pct||0).toFixed(1)}%</b></span><span>日估息 <b>${fmtSignUsd(carry.est_daily_usd||0,2)}</b></span>`;
+    const afees = Number(daily.fees_usd || 0);
+    document.getElementById('kpiArbSub').innerHTML = `<span>APR <b>${(carry.weighted_live_apr_pct||0).toFixed(1)}%</b> · 估息 <b>${fmtSignUsd(carry.est_daily_usd||0,2)}</b></span><span>手续费 <b class="${afees > 1e-6 ? 'neg' : ''}">${afees > 1e-6 ? fmtUsd(-afees, 2) : '$0.00'}</b></span>`;
 
     const ab = document.getElementById('arbBadge');
     ab.className = 'pill ' + (srv.active ? 'on' : 'bad');

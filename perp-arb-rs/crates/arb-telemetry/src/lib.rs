@@ -190,6 +190,8 @@ pub struct Telemetry {
     halt_info: RwLock<Option<(String, i64)>>,
     /// Latest live risk/exposure/breaker snapshot exposed on `/health`
     risk_snapshot: RwLock<RiskHealthSnapshot>,
+    /// Optional read-only Mode A basis observer health summary exposed on `/health`
+    basis_health: RwLock<Option<serde_json::Value>>,
     tg_client: Option<(reqwest::Client, String, String)>,
 }
 
@@ -248,6 +250,7 @@ impl Telemetry {
             gauges: RwLock::new(HashMap::new()),
             halt_info: RwLock::new(None),
             risk_snapshot: RwLock::new(RiskHealthSnapshot::default()),
+            basis_health: RwLock::new(None),
             tg_client,
         });
 
@@ -482,6 +485,10 @@ impl Telemetry {
         *self.risk_snapshot.write() = snap;
     }
 
+    pub fn update_basis_health(&self, summary: serde_json::Value) {
+        *self.basis_health.write() = Some(summary);
+    }
+
     pub fn notify_telegram(&self, text: String) {
         self.notify_telegram_key("arb.general", text);
     }
@@ -536,11 +543,13 @@ impl Telemetry {
             None => (None, None),
         };
         let risk_snap = self.risk_snapshot.read().clone();
+        let basis_health = self.basis_health.read().clone();
         serde_json::json!({
             "halted": c.halted.load(Ordering::Relaxed),
             "halt_reason": halt_reason,
             "halt_ts_us": halt_ts_us,
             "risk_snapshot": risk_snap,
+            "basis_health": basis_health,
             "maker_places": c.maker_places.load(Ordering::Relaxed),
             "maker_modifies": c.maker_modifies.load(Ordering::Relaxed),
             "maker_fills": c.maker_fills.load(Ordering::Relaxed),

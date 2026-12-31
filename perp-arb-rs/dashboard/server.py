@@ -140,6 +140,8 @@ ET_TZ = ZoneInfo("America/New_York")
 CST_TZ = ZoneInfo("Asia/Shanghai")
 BASELINES_PATH = LOGS_DIR / "daily_baselines.json"
 CARRY_STATE_PATH = LOGS_DIR / "carry_state.json"
+BASIS_OBSERVER_STATE_PATH = LOGS_DIR / "basis_observer_state.json"
+BASIS_LEDGER_PATH = LOGS_DIR / "basis_ledger.jsonl"
 LEDGER_DB_PATH = Path("/root/code/entropy/entropy-ledger/data/ledger.sqlite3")
 _LEDGER_VENUE_TO_ARB = {
     "backpack": "backpack",
@@ -161,6 +163,7 @@ _EQUITY_CACHE: dict = {"sig": None, "data": None}
 _TRADES_CACHE: dict = {"sig": None, "data": None}
 _LOG_TAIL_CACHE: dict = {"sig": None, "data": ([], {})}
 _CARRY_CACHE: dict = {"sig": None, "data": None}
+_BASIS_CACHE: dict = {"sig": None, "data": None}
 _STATE_PAYLOAD_CACHE: dict = {}
 _SNAPSHOT_LOCK = threading.Lock()
 _MAX_SNAPSHOT_AGE = 10.0
@@ -603,12 +606,16 @@ def _poll_realized_funding_once() -> None:
     now_dt = datetime.now(CST_TZ)
     today_str = now_dt.strftime("%Y-%m-%d")
     midnight_s = int(now_dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-    # Align realized funding start with today's opening equity baseline (`open_ts`, typically ~00:00:09 CST)
-    # and strictly after 00:01:00 CST so the 00:00:00 midnight settlement (already included in `open_total_usd`)
-    # is never counted against today's equity delta.
+    # Align realized funding start with today's opening equity baseline (`open_ts`):
+    # - When `open_ts <= midnight_s` (chained from yesterday's ~23:59:46 close, matching `entropy-ledger`),
+    #   the 00:00:00 midnight funding settlement IS part of today's equity delta -> include from `midnight_s`.
+    # - When `open_ts > midnight_s` (fresh first-day boot after midnight), skip pre-open settlements.
     base_today = _load_daily_baselines().get(today_str) or {}
     open_ts_s = int(float(base_today.get("open_ts") or 0))
-    today_start_s = max(midnight_s + 60, open_ts_s) if open_ts_s > midnight_s else (midnight_s + 60)
+    if open_ts_s > midnight_s:
+        today_start_s = max(midnight_s + 60, open_ts_s)
+    else:
+        today_start_s = midnight_s
     next_hour_ts = ((int(time.time()) // 3600) + 1) * 3600
 
     lm_id2sym, lrh_id2sym, pd_ivs = _refresh_venue_funding_meta()
@@ -1352,13 +1359,14 @@ def parse_daily_summary(current_equity: dict, *, verified_flows=None) -> dict:
         tr_paths = [LOGS_DIR / "trades.jsonl"]
         day_start_epoch = midnight.timestamp()
         day_start_us = day_start_epoch * 1e6
+        prev_day_start_us = day_start_us - 86_400_000_000
         day_end_us = day_start_us + 86_400_000_000
         try:
             for d in sorted(LOGS_DIR.iterdir()):
                 if d.is_dir() and d.name.startswith("archive-"):
-                    # Skip historical archives last modified before today's CST midnight
+                    # Include archives modified since yesterday's CST midnight so prior-day close chains cleanly
                     ep = d / "equity.jsonl"
-                    if ep.exists() and ep.stat().st_mtime >= day_start_epoch:
+                    if ep.exists() and ep.stat().st_mtime >= day_start_epoch - 86_400:
                         eq_paths.append(ep)
                     tp = d / "trades.jsonl"
                     if tp.exists() and tp.stat().st_mtime >= day_start_epoch:
@@ -1367,49 +1375,65 @@ def parse_daily_summary(current_equity: dict, *, verified_flows=None) -> dict:
             pass
 
         eq_rows = []
+        prev_close_row = None
+        prev_close_ts_us = -1.0
+        _core_pools = {"entropy-io", "arcus", "lighter-main", "lighter-rh", "popdex", "bulk"}
         for p in eq_paths:
             for r in read_jsonl(p):
                 ts_us = r.get("ts_us")
                 if not ts_us:
                     continue
-                if not day_start_us <= float(ts_us) < day_end_us:
+                ts_f = float(ts_us)
+                if not prev_day_start_us <= ts_f < day_end_us:
                     continue
                 venues = collapse_venues(r.get("venues") or {})
                 tot = float(r.get("total_equity_usd") or 0.0)
                 # Filter partial-venue snapshots or single-venue 429 drops (< $50 on core funded pools;
                 # never drop newly onboarded/smaller pools like backpack/ondo!)
-                _core_pools = {"entropy-io", "arcus", "lighter-main", "lighter-rh", "popdex", "bulk"}
                 if len(venues) < 3 or tot <= 100.0 or any(
                     float(v or 0.0) < 50.0 for k, v in venues.items() if k in _core_pools
                 ):
                     continue
-                eq_rows.append(r)
+                if ts_f < day_start_us:
+                    if ts_f > prev_close_ts_us:
+                        prev_close_ts_us = ts_f
+                        prev_close_row = r
+                else:
+                    eq_rows.append(r)
         eq_rows.sort(key=lambda r: float(r.get("ts_us") or 0.0))
 
-        # Persist earliest valid opening baseline for today (and seed any mid-day added venue like lighter-main!)
+        # Persist opening baseline for today chained continuously from yesterday's close (matching `entropy-ledger`)
+        # so 00:00:00 CST funding settlements are never dropped in the cross-day boundary!
         baselines = _load_daily_baselines()
         base = baselines.get(today_str)
+        prev_venues_map = collapse_venues(prev_close_row.get("venues") or {}) if prev_close_row is not None else {}
         if eq_rows:
             first = eq_rows[0]
             first_ts = float(first.get("ts_us") or 0.0) / 1e6
-            first_tot = float(first.get("total_equity_usd") or 0.0)
             first_venues = collapse_venues(first.get("venues") or {})
+            if prev_close_row is not None:
+                ref_ts = prev_close_ts_us / 1e6
+                ref_venues = {k: prev_venues_map.get(k, v) for k, v in first_venues.items()}
+            else:
+                ref_ts = first_ts
+                ref_venues = first_venues
+            ref_tot = sum(ref_venues.values())
             changed = False
-            if base is None or round(first_ts, 3) < float(base.get("open_ts", 1e18)):
+            if base is None or round(ref_ts, 3) < float(base.get("open_ts", 1e18)):
                 base = {
-                    "open_ts": round(first_ts, 3),
-                    "open_total_usd": round(first_tot, 4),
-                    "open_venues": {k: round(v, 4) for k, v in first_venues.items()},
+                    "open_ts": round(ref_ts, 3),
+                    "open_total_usd": round(ref_tot, 4),
+                    "open_venues": {k: round(v, 4) for k, v in ref_venues.items()},
                 }
                 changed = True
             # Detect any newly onboarded venue appearing later today (e.g. lighter-main) and baseline it
-            # at its first recorded value so daily PnL & chart stay continuous without fake capital jumps!
+            # at its prior-day close (if active yesterday) or first recorded value today so daily PnL stays continuous!
             ov = dict(base.get("open_venues") or {})
             for r in eq_rows:
                 cv = collapse_venues(r.get("venues") or {})
                 for vk, vv in cv.items():
                     if vk not in ov and vv > 1.0:
-                        ov[vk] = round(vv, 4)
+                        ov[vk] = round(prev_venues_map.get(vk, vv), 4)
                         changed = True
             if changed:
                 base["open_venues"] = ov
@@ -1473,32 +1497,55 @@ def parse_daily_summary(current_equity: dict, *, verified_flows=None) -> dict:
             sampled = eq_rows[::step]
             if sampled[-1] is not eq_rows[-1]:
                 sampled.append(eq_rows[-1])
-            series = [
+            if prev_close_row is not None and open_ts is not None:
+                series.append([round(open_ts, 1), round(open_tot, 4), 0.0])
+            series.extend(
                 [
                     round(float(r.get("ts_us") or 0.0) / 1e6, 1),
                     round(_norm_day_eq(r), 4),
                     round(_norm_day_eq(r) - open_tot, 4),
                 ]
                 for r in sampled
-            ]
+            )
 
-        # Full-day cumulative trades & volume across all restarts
+        # Full-day cumulative trades, volume & fee expenditure across all restarts
         t_total = 0
         t_ok = 0
         t_vol = 0.0
+        t_fees = 0.0
+        t_open_fees = 0.0
+        t_close_fees = 0.0
+        t_sniper_fees = 0.0
         net_num = 0.0
         net_den = 0.0
+        seen_trades: set[tuple[int, str, float]] = set()
         for p in tr_paths:
             for t in read_jsonl(p):
                 ts_us = t.get("ts_us")
                 if not ts_us:
                     continue
-                if not day_start_us <= float(ts_us) < day_end_us:
+                ts_f = float(ts_us)
+                if not day_start_us <= ts_f < day_end_us:
                     continue
+                sym = str(t.get("symbol") or "")
+                qty = abs(float(t.get("qty") or 0.0))
+                t_key = (int(ts_us), sym, round(qty, 8))
+                if t_key in seen_trades:
+                    continue
+                seen_trades.add(t_key)
                 t_total += 1
+                fee_usd = float(t.get("maker_fee_usd") or 0.0) + float(t.get("hedge_fee_usd") or 0.0)
+                t_fees += fee_usd
+                note = str(t.get("hedge_err") or "").strip()
+                if note.startswith("CARRY_OPEN"):
+                    t_open_fees += fee_usd
+                elif note.startswith("CARRY_CLOSE"):
+                    t_close_fees += fee_usd
+                else:
+                    t_sniper_fees += fee_usd
                 if t.get("hedge_ok"):
                     t_ok += 1
-                    ntl = float(t.get("qty") or 0.0) * float(t.get("maker_px") or 0.0)
+                    ntl = qty * float(t.get("maker_px") or 0.0)
                     t_vol += ntl
                     if t.get("net_edge_bps") is not None and ntl > 0:
                         net_num += float(t["net_edge_bps"]) * ntl
@@ -1517,6 +1564,10 @@ def parse_daily_summary(current_equity: dict, *, verified_flows=None) -> dict:
             "trades_total": t_total,
             "trades_ok": t_ok,
             "volume_usd": round(t_vol, 2),
+            "fees_usd": round(t_fees, 4),
+            "open_fees_usd": round(t_open_fees, 4),
+            "close_fees_usd": round(t_close_fees, 4),
+            "sniper_fees_usd": round(t_sniper_fees, 4),
             "avg_net_bps": round(net_num / net_den, 2) if net_den > 0 else None,
             "series": series,
         }
@@ -1684,6 +1735,7 @@ def parse_trades_and_markouts() -> tuple[dict, dict, dict]:
                 "apr_decay_live": "持续低息",
                 "apr_decay_zombie": "僵尸仓释放",
                 "basis_take_profit": "基差止盈",
+                "basis_convergence_tp": "基差收敛止盈",
                 "low_apr_take_profit": "低息止盈",
                 "smart_rotation": "智能换仓",
                 "funding_flip": "费率反转",
@@ -1834,6 +1886,179 @@ def read_carry_state() -> dict:
         return data
     except Exception:
         return {"enabled": False, "active_positions": [], "top_candidates": []}
+
+
+def read_basis_observer(cfg: dict | None = None, health: dict | None = None) -> dict:
+    """Read-only aggregator for Mode A basis observer snapshot & old-vs-new ledger diffs."""
+    state_path = LOGS_DIR / "basis_observer_state.json"
+    ledger_path = LOGS_DIR / "basis_ledger.jsonl"
+    cfg_basis = ((cfg or {}).get("carry") or {}).get("basis") or {}
+    cfg_mode = str(cfg_basis.get("mode") or "off").strip().lower()
+    state_sig = _file_sig(state_path)
+    ledger_sig = _file_sig(ledger_path)
+    bh = (health or {}).get("basis_health") if isinstance(health, dict) else None
+    bh_les = bh.get("live_exit_stats") if isinstance(bh, dict) and isinstance(bh.get("live_exit_stats"), dict) else None
+    bh_sig = (
+        bh.get("mode"),
+        bh.get("observation_ticks"),
+        bh.get("last_guard_detect_gap_sec"),
+        bh.get("max_guard_detect_gap_sec"),
+        (
+            bh_les.get("triggered"),
+            bh_les.get("filled_full"),
+            bh_les.get("filled_partial"),
+            bh_les.get("unfilled_maker"),
+            bh_les.get("skipped_busy"),
+            bh_les.get("skipped_stale"),
+            bh_les.get("skipped_rate_limit"),
+        ) if bh_les else None,
+    ) if isinstance(bh, dict) else None
+    sig = (state_sig, ledger_sig, cfg_mode, bh_sig)
+    if _BASIS_CACHE["sig"] == sig and _BASIS_CACHE["data"] is not None:
+        return _BASIS_CACHE["data"]
+
+    out: dict = {
+        "mode": cfg_mode,
+        "config_digest": "",
+        "updated_ts_us": 0,
+        "observe_interval_ms": int(cfg_basis.get("observe_interval_ms") or 1000),
+        "history_groups": 0,
+        "history_samples": 0,
+        "observation_ticks": 0,
+        "last_guard_detect_gap_sec": 0.0,
+        "max_guard_detect_gap_sec": 0.0,
+        "sink": {
+            "events_written": 0,
+            "ledger_written": 0,
+            "quote_coalesced": 0,
+            "quote_dropped": 0,
+            "fill_gaps": 0,
+            "fill_gap_active": False,
+            "write_errors": 0,
+            "last_write_error": None,
+        },
+        "live_exit_stats": {
+            "triggered": 0,
+            "filled_full": 0,
+            "filled_partial": 0,
+            "unfilled_maker": 0,
+            "skipped_busy": 0,
+            "skipped_stale": 0,
+            "skipped_rate_limit": 0,
+            "last_exit_symbol": None,
+            "last_exit_ts_us": None,
+            "last_exit_tier": None,
+        },
+        "active_exit_views": [],
+        "recent_entry_views": [],
+        "ledger_positions": [],
+        "recent_legacy_diffs": [],
+        "ledger_diff_summary": {
+            "close_count": 0,
+            "legacy_basis_net_usd": 0.0,
+            "ledger_basis_net_usd": 0.0,
+            "basis_diff_usd": 0.0,
+            "legacy_total_pnl_usd": 0.0,
+            "ledger_total_pnl_usd": 0.0,
+            "total_diff_usd": 0.0,
+        },
+    }
+
+    if state_sig is not None:
+        try:
+            snap = json.loads(state_path.read_text("utf-8"))
+            if isinstance(snap, dict):
+                out["mode"] = str(snap.get("mode") or out["mode"])
+                out["config_digest"] = str(snap.get("config_digest") or "")
+                out["updated_ts_us"] = int(snap.get("updated_ts_us") or 0)
+                out["observe_interval_ms"] = int(snap.get("observe_interval_ms") or out["observe_interval_ms"])
+                out["history_groups"] = int(snap.get("history_groups") or 0)
+                out["history_samples"] = int(snap.get("history_samples") or 0)
+                out["observation_ticks"] = int(snap.get("observation_ticks") or 0)
+                out["last_guard_detect_gap_sec"] = float(snap.get("last_guard_detect_gap_sec") or 0.0)
+                out["max_guard_detect_gap_sec"] = float(snap.get("max_guard_detect_gap_sec") or 0.0)
+                if isinstance(snap.get("sink"), dict):
+                    out["sink"] = {**out["sink"], **snap["sink"]}
+                if isinstance(snap.get("live_exit_stats"), dict):
+                    out["live_exit_stats"] = {**out["live_exit_stats"], **snap["live_exit_stats"]}
+                out["active_exit_views"] = list(snap.get("active_exit_views") or [])[:30]
+                out["recent_entry_views"] = list(snap.get("recent_entry_views") or [])[:12]
+                out["ledger_positions"] = list(snap.get("ledger_positions") or [])[:30]
+                out["recent_legacy_diffs"] = list(snap.get("recent_legacy_diffs") or [])[:20]
+        except Exception:
+            pass
+
+    if isinstance(bh, dict):
+        if bh.get("mode"):
+            out["mode"] = str(bh.get("mode"))
+        if bh.get("config_digest") and not out["config_digest"]:
+            out["config_digest"] = str(bh.get("config_digest"))
+        if int(bh.get("observation_ticks") or 0) > out["observation_ticks"]:
+            out["observation_ticks"] = int(bh.get("observation_ticks") or 0)
+        if bh.get("last_guard_detect_gap_sec") is not None:
+            out["last_guard_detect_gap_sec"] = float(bh.get("last_guard_detect_gap_sec") or 0.0)
+        if bh.get("max_guard_detect_gap_sec") is not None:
+            out["max_guard_detect_gap_sec"] = max(
+                out["max_guard_detect_gap_sec"],
+                float(bh.get("max_guard_detect_gap_sec") or 0.0),
+            )
+        if isinstance(bh.get("sink"), dict) and state_sig is None:
+            out["sink"] = {**out["sink"], **bh["sink"]}
+        if isinstance(bh.get("live_exit_stats"), dict):
+            if int(bh["live_exit_stats"].get("triggered") or 0) >= int(out["live_exit_stats"].get("triggered") or 0):
+                out["live_exit_stats"] = {**out["live_exit_stats"], **bh["live_exit_stats"]}
+
+    if ledger_sig is not None:
+        close_count = 0
+        leg_b = 0.0
+        new_b = 0.0
+        leg_t = 0.0
+        new_t = 0.0
+        tail_diffs: list[dict] = []
+        for row in read_jsonl(ledger_path):
+            if row.get("event_kind") != "close_legacy_diff":
+                continue
+            payload = row.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            close_count += 1
+            leg_b += float(payload.get("legacy_basis_net_usd") or 0.0)
+            new_b += float(payload.get("ledger_basis_net_usd") or 0.0)
+            leg_t += float(payload.get("legacy_total_pnl_usd") or 0.0)
+            new_t += float(payload.get("ledger_total_pnl_usd") or 0.0)
+            tail_diffs.append(payload)
+            if len(tail_diffs) > 20:
+                tail_diffs.pop(0)
+        out["ledger_diff_summary"] = {
+            "close_count": close_count,
+            "legacy_basis_net_usd": round(leg_b, 6),
+            "ledger_basis_net_usd": round(new_b, 6),
+            "basis_diff_usd": round(new_b - leg_b, 6),
+            "legacy_total_pnl_usd": round(leg_t, 6),
+            "ledger_total_pnl_usd": round(new_t, 6),
+            "total_diff_usd": round(new_t - leg_t, 6),
+        }
+        if not out["recent_legacy_diffs"] and tail_diffs:
+            out["recent_legacy_diffs"] = list(reversed(tail_diffs))
+    elif out["recent_legacy_diffs"]:
+        diffs = out["recent_legacy_diffs"]
+        leg_b = sum(float(d.get("legacy_basis_net_usd") or 0.0) for d in diffs)
+        new_b = sum(float(d.get("ledger_basis_net_usd") or 0.0) for d in diffs)
+        leg_t = sum(float(d.get("legacy_total_pnl_usd") or 0.0) for d in diffs)
+        new_t = sum(float(d.get("ledger_total_pnl_usd") or 0.0) for d in diffs)
+        out["ledger_diff_summary"] = {
+            "close_count": len(diffs),
+            "legacy_basis_net_usd": round(leg_b, 6),
+            "ledger_basis_net_usd": round(new_b, 6),
+            "basis_diff_usd": round(new_b - leg_b, 6),
+            "legacy_total_pnl_usd": round(leg_t, 6),
+            "ledger_total_pnl_usd": round(new_t, 6),
+            "total_diff_usd": round(new_t - leg_t, 6),
+        }
+
+    _BASIS_CACHE["sig"] = sig
+    _BASIS_CACHE["data"] = out
+    return out
 
 
 def compute_pnl_breakdown(equity: dict, daily: dict, carry: dict) -> dict:
@@ -2364,6 +2589,7 @@ def build_state() -> dict:
         q["long_funding_interval_h"] = _leg_iv(str(q.get("long_venue") or ""), sym_u)
 
     pnl_breakdown = compute_pnl_breakdown(equity, daily, carry)
+    basis_observer = read_basis_observer(cfg, health)
 
     # Merge config symbols with live positions & stats
     eq_sess = us_equity_session()
@@ -2403,6 +2629,7 @@ def build_state() -> dict:
         "maker_cfg": cfg.get("maker", {}),
         "carry_cfg": cfg.get("carry", {}),
         "carry": carry,
+        "basis_observer": basis_observer,
         "realized_funding": realized_funding,
         "pnl_breakdown": pnl_breakdown,
         "equity": equity,
@@ -2420,7 +2647,7 @@ def _portal_state(state: dict) -> dict:
         "service": state["service"],
         "us_equity_session": state["us_equity_session"],
         "health": {"toxic_defenses": (state.get("health") or {}).get("toxic_defenses")},
-        "daily": {k: state["daily"].get(k) for k in ("venues", "pnl_usd", "trades_total")},
+        "daily": {k: state["daily"].get(k) for k in ("venues", "pnl_usd", "trades_total", "fees_usd")},
         "carry": {k: carry.get(k) for k in (
             "pool_balances", "active_positions", "max_active_positions", "weighted_live_apr_pct",
             "est_daily_usd", "portfolio_notional_usd", "weighted_hist_apr_pct")},

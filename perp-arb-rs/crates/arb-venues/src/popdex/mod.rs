@@ -1613,18 +1613,6 @@ impl ExchangeAdapter for PopDexAdapter {
             return Err(anyhow!("PopDEX overview HTTP {}", ov_resp.status()));
         }
         let ov_body: Value = ov_resp.json().await?;
-        let ov_code = ov_body.get("code").and_then(|c| c.as_str()).unwrap_or("");
-        if ov_code != "200" {
-            let msg = ov_body
-                .get("msg")
-                .and_then(|m| m.as_str())
-                .unwrap_or("unknown");
-            return Err(anyhow!("PopDEX overview error {ov_code}: {msg}"));
-        }
-        let ov = ov_body.get("data").cloned().unwrap_or(Value::Null);
-        let equity_usd = parse_f64_val(ov.get("accountEquity"));
-        let free_margin_usd = parse_f64_val(ov.get("availableMargin"));
-        let used_margin_usd = parse_f64_val(ov.get("initialMargin"));
 
         let pos_url = format!("{POPDEX_REST_URL}/api/v1/account/{wallet}/positions");
         let pos_resp = self.http.get(&pos_url).send().await?;
@@ -1632,64 +1620,9 @@ impl ExchangeAdapter for PopDexAdapter {
             return Err(anyhow!("PopDEX positions HTTP {}", pos_resp.status()));
         }
         let pos_body: Value = pos_resp.json().await?;
-        let pos_rows = pos_body
-            .get("data")
-            .and_then(|d| d.as_array())
-            .cloned()
-            .unwrap_or_default();
 
-        let mut positions = Vec::new();
-        for row in pos_rows {
-            let hold = parse_f64_val(row.get("holdQty"));
-            if hold.abs() <= 1e-12 {
-                continue;
-            }
-            let side_str = row
-                .get("positionSide")
-                .and_then(|s| s.as_str())
-                .unwrap_or("Long");
-            let signed_qty = if side_str.eq_ignore_ascii_case("Short") {
-                -hold.abs()
-            } else {
-                hold.abs()
-            };
-            let venue_sym = row
-                .get("symbol")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_uppercase();
-            let canon = self
-                .venue_to_canon
-                .read()
-                .get(&venue_sym)
-                .cloned()
-                .unwrap_or_else(|| {
-                    venue_sym
-                        .trim_end_matches("USDT")
-                        .trim_end_matches("USDC")
-                        .to_string()
-                });
-            let liq_raw = parse_f64_val(row.get("liquidationPrice"));
-            let entry_raw = parse_f64_val(row.get("avgOpenPrice"));
-            let upnl_raw = parse_f64_val(row.get("unPnl"));
-            positions.push(VenuePosition {
-                symbol: canon,
-                size: signed_qty,
-                entry_px: if entry_raw > 0.0 { Some(entry_raw) } else { None },
-                unrealized_pnl: Some(upnl_raw),
-                liq_px: if liq_raw > 0.0 { Some(liq_raw) } else { None },
-            });
-        }
-
-        Ok(AccountSnapshot {
-            venue: Some(VenueId::PopDex),
-            equity_usd,
-            free_collateral_usd: free_margin_usd,
-            margin_used_usd: used_margin_usd,
-            positions,
-            ts_us: now_us(),
-        })
+        let v2c = self.venue_to_canon.read();
+        parse_popdex_account_snapshot(&ov_body, &pos_body, &v2c)
     }
 
     async fn audit_orphan_orders(&self, tracked_order_ids: &HashSet<String>) -> usize {
@@ -1940,4 +1873,201 @@ pub async fn approve_agent_on_chain(
         "[popdex-agent] SUCCESS! tx={tx_hash} main={main_addr_hex} agent={agent_hex_lower} name={agent_name}"
     );
     Ok(tx_hash)
+}
+
+fn parse_popdex_account_snapshot(
+    ov_body: &Value,
+    pos_body: &Value,
+    venue_to_canon: &HashMap<String, String>,
+) -> Result<AccountSnapshot> {
+    let ov_code = ov_body.get("code").and_then(|c| c.as_str()).unwrap_or("");
+    if ov_code != "200" {
+        let msg = ov_body
+            .get("msg")
+            .and_then(|m| m.as_str())
+            .unwrap_or("unknown");
+        return Err(anyhow!("PopDEX overview error {ov_code}: {msg}"));
+    }
+    let ov = ov_body
+        .get("data")
+        .filter(|d| d.is_object())
+        .ok_or_else(|| anyhow!("PopDEX overview missing data object"))?;
+    let equity_usd = parse_f64_val(ov.get("accountEquity"));
+    let free_margin_usd = parse_f64_val(ov.get("availableMargin"));
+    let used_margin_usd = parse_f64_val(ov.get("initialMargin"));
+
+    let pos_code = pos_body.get("code").and_then(|c| c.as_str()).unwrap_or("");
+    if pos_code != "200" {
+        let msg = pos_body
+            .get("msg")
+            .and_then(|m| m.as_str())
+            .unwrap_or("unknown");
+        return Err(anyhow!("PopDEX positions error {pos_code}: {msg}"));
+    }
+    let pos_rows = pos_body
+        .get("data")
+        .and_then(|d| d.as_array())
+        .ok_or_else(|| anyhow!("PopDEX positions missing data array"))?;
+
+    let mut positions = Vec::new();
+    for row in pos_rows {
+        let hold = parse_f64_val(row.get("holdQty"));
+        if hold.abs() <= 1e-12 {
+            continue;
+        }
+        let side_str = row
+            .get("positionSide")
+            .and_then(|s| s.as_str())
+            .unwrap_or("Long");
+        let signed_qty = if side_str.eq_ignore_ascii_case("Short") {
+            -hold.abs()
+        } else {
+            hold.abs()
+        };
+        let venue_sym = row
+            .get("symbol")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_uppercase();
+        let canon = venue_to_canon
+            .get(&venue_sym)
+            .cloned()
+            .unwrap_or_else(|| {
+                venue_sym
+                    .trim_end_matches("USDT")
+                    .trim_end_matches("USDC")
+                    .to_string()
+            });
+        let liq_raw = parse_f64_val(row.get("liquidationPrice"));
+        let entry_raw = parse_f64_val(row.get("avgOpenPrice"));
+        let upnl_raw = parse_f64_val(row.get("unPnl"));
+        positions.push(VenuePosition {
+            symbol: canon,
+            size: signed_qty,
+            entry_px: if entry_raw > 0.0 { Some(entry_raw) } else { None },
+            unrealized_pnl: Some(upnl_raw),
+            liq_px: if liq_raw > 0.0 { Some(liq_raw) } else { None },
+        });
+    }
+
+    // Cross-endpoint consistency guard: resting limit orders never create maintenance margin
+    // (`mmr`) or unrealized PnL (`balances[].upl`), so an empty positions list when overview
+    // reports active `mmr` or non-zero `upl` indicates an upstream stale/glitchy response.
+    let mmr = parse_f64_val(ov.get("mmr"));
+    let total_abs_upl: f64 = ov
+        .get("balances")
+        .and_then(|b| b.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|row| parse_f64_val(row.get("upl")).abs())
+                .filter(|v| v.is_finite())
+                .sum()
+        })
+        .unwrap_or(0.0);
+    if positions.is_empty() && (mmr > 1e-6 || total_abs_upl > 0.01) {
+        return Err(anyhow!(
+            "PopDEX inconsistent snapshot: empty positions while overview reports mmr={mmr:.6}, abs_upl=${total_abs_upl:.4}"
+        ));
+    }
+
+    Ok(AccountSnapshot {
+        venue: Some(VenueId::PopDex),
+        equity_usd,
+        free_collateral_usd: free_margin_usd,
+        margin_used_usd: used_margin_usd,
+        positions,
+        ts_us: now_us(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_overview(mmr: &str, upl: &str, initial_margin: &str) -> Value {
+        json!({
+            "code": "200",
+            "msg": "success",
+            "data": {
+                "accountEquity": "758.65",
+                "availableMargin": "620.00",
+                "initialMargin": initial_margin,
+                "mmr": mmr,
+                "balances": [{
+                    "token": "USDT",
+                    "upl": upl
+                }]
+            }
+        })
+    }
+
+    #[test]
+    fn popdex_snapshot_rejects_positions_error_code_and_missing_data() {
+        let ov = sample_overview("0.09", "32.15", "138.65");
+        let v2c = HashMap::new();
+
+        let pos_err = json!({
+            "code": "500",
+            "msg": "internal error",
+            "data": null
+        });
+        let err = parse_popdex_account_snapshot(&ov, &pos_err, &v2c).unwrap_err();
+        assert!(err.to_string().contains("PopDEX positions error 500"));
+
+        let pos_null = json!({
+            "code": "200",
+            "msg": "success",
+            "data": null
+        });
+        let err = parse_popdex_account_snapshot(&ov, &pos_null, &v2c).unwrap_err();
+        assert!(err.to_string().contains("missing data array"));
+
+        let ov_null = json!({
+            "code": "200",
+            "msg": "success",
+            "data": null
+        });
+        let pos_empty = json!({"code": "200", "msg": "success", "data": []});
+        let err = parse_popdex_account_snapshot(&ov_null, &pos_empty, &v2c).unwrap_err();
+        assert!(err.to_string().contains("overview missing data object"));
+    }
+
+    #[test]
+    fn popdex_snapshot_rejects_empty_positions_when_overview_shows_open_risk() {
+        let v2c = HashMap::new();
+        let pos_empty = json!({"code": "200", "msg": "success", "data": []});
+
+        // Overview shows active mmr/upl while positions returned [] -> must fail!
+        let ov_active = sample_overview("0.096385", "32.14", "129.60");
+        let err = parse_popdex_account_snapshot(&ov_active, &pos_empty, &v2c).unwrap_err();
+        assert!(err.to_string().contains("inconsistent snapshot"));
+
+        // Account with resting limit orders only (initialMargin > 0, mmr = 0, upl = 0) -> valid empty positions!
+        let ov_orders_only = sample_overview("0", "0", "50.0");
+        let snap = parse_popdex_account_snapshot(&ov_orders_only, &pos_empty, &v2c).unwrap();
+        assert!(snap.positions.is_empty());
+        assert!((snap.equity_usd - 758.65).abs() < 1e-6);
+    }
+
+    #[test]
+    fn popdex_snapshot_parses_valid_positions() {
+        let ov = sample_overview("0.096385", "32.14", "129.60");
+        let pos = json!({
+            "code": "200",
+            "msg": "success",
+            "data": [{
+                "symbol": "CRWVUSDT",
+                "holdQty": "7.62",
+                "positionSide": "Short",
+                "avgOpenPrice": "59.17",
+                "unPnl": "20.25",
+                "liquidationPrice": "120.5"
+            }]
+        });
+        let snap = parse_popdex_account_snapshot(&ov, &pos, &HashMap::new()).unwrap();
+        assert_eq!(snap.positions.len(), 1);
+        assert_eq!(snap.positions[0].symbol, "CRWV");
+        assert!((snap.positions[0].size - (-7.62)).abs() < 1e-9);
+    }
 }

@@ -194,9 +194,162 @@ pub struct CarryStrategyConfig {
     /// Cooldown duration (seconds) after hitting `maker_skip_cooldown_streak` so other candidates get the 55s Maker slot
     #[serde(default = "default_carry_maker_skip_cooldown_secs")]
     pub maker_skip_cooldown_secs: u64,
+    /// Mode A Basis-Convergence & Cashflow Ledger sidecar configuration (omitting `[carry.basis]` keeps it off).
+    #[serde(default)]
+    pub basis: CarryBasisConfig,
     /// Curated liquid Carry universe (strictly disjoint from Mode B & ignored_symbols)
     #[serde(default)]
     pub candidates: Vec<CarryCandidateConfig>,
+}
+
+/// Basis convergence sidecar mode: `off`, `observe` (read-only), or `exit_live` (live routine basis exits + read-only entry observation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BasisMode {
+    #[default]
+    Off,
+    Observe,
+    ExitLive,
+}
+
+impl BasisMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BasisMode::Off => "off",
+            BasisMode::Observe => "observe",
+            BasisMode::ExitLive => "exit_live",
+        }
+    }
+
+    /// True whenever the basis sidecar is active (`observe` or `exit_live`).
+    pub fn is_active(self) -> bool {
+        matches!(self, BasisMode::Observe | BasisMode::ExitLive)
+    }
+
+    pub fn is_observe(self) -> bool {
+        matches!(self, BasisMode::Observe)
+    }
+
+    /// True when live routine basis-convergence exit/partial-reduce execution is armed.
+    pub fn is_exit_live(self) -> bool {
+        matches!(self, BasisMode::ExitLive)
+    }
+}
+
+/// Optional `[carry.basis]` configuration for Mode A cashflow accounting, observation & live basis exits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CarryBasisConfig {
+    /// Sidecar operating mode: `"off"`, `"observe"`, or `"exit_live"`.
+    #[serde(default)]
+    pub mode: BasisMode,
+    /// Read-only observation cadence for open positions (ms, default 1000ms = 1Hz).
+    #[serde(default = "default_basis_observe_interval_ms")]
+    pub observe_interval_ms: u64,
+    /// Rolling history windows (hours) for same-direction, same-size exit spread distributions.
+    #[serde(default = "default_basis_history_hours")]
+    pub history_hours: Vec<u64>,
+    /// Fixed forward holding horizon (minutes) for round-1 exit-spread forecast (default 60m).
+    #[serde(default = "default_basis_forecast_minutes")]
+    pub forecast_minutes: u64,
+    /// Expected carry holding horizon (hours) used to credit funding against 4-leg fees in entry second-score observation (default 24h).
+    #[serde(default = "default_basis_entry_eval_hold_hours")]
+    pub entry_eval_hold_hours: f64,
+    /// Candidate partial-exit size tiers as percentages of safe reducible qty (default `[100, 50, 25]`).
+    #[serde(default = "default_basis_exit_sizes_pct")]
+    pub exit_sizes_pct: Vec<u8>,
+    /// Experimental take-profit net-basis thresholds (bps) recorded side-by-side (default `[5.0, 15.0]`).
+    #[serde(default = "default_basis_exit_tp_thresholds_bps")]
+    pub exit_tp_thresholds_bps: Vec<f64>,
+    /// Separate forecast error buffer (bps) required before recommending an early basis exit.
+    #[serde(default = "default_basis_exit_error_buffer_bps")]
+    pub exit_error_buffer_bps: f64,
+    /// Max L2 sweep impact constraint (bps vs BBO) on either leg for partial-exit candidate tiers.
+    #[serde(default = "default_basis_max_exit_impact_bps")]
+    pub max_exit_impact_bps: f64,
+    /// Maximum allowed timestamp skew (ms) between the two legs' order books.
+    #[serde(default = "default_basis_max_leg_skew_ms")]
+    pub max_leg_skew_ms: i64,
+    /// Maximum allowed age (ms) of USDT/USD FX quote for cross-currency pairs.
+    #[serde(default = "default_basis_fx_stale_ms")]
+    pub fx_stale_ms: i64,
+    /// Minimum completed historical horizon samples required before emitting a non-`insufficient_history` forecast.
+    #[serde(default = "default_basis_min_history_samples")]
+    pub min_history_samples: usize,
+    /// Bounded capacity of the coalescing quote/decision observation queue.
+    #[serde(default = "default_basis_quote_queue_capacity")]
+    pub quote_queue_capacity: usize,
+    /// Separate JSONL event file written under `telemetry.log_dir`.
+    #[serde(default = "default_basis_event_log_file")]
+    pub event_log_file: String,
+    /// Separate JSONL cashflow ledger file written under `telemetry.log_dir`.
+    #[serde(default = "default_basis_ledger_log_file")]
+    pub ledger_log_file: String,
+    /// Persisted 60s rolling spread history file under `telemetry.log_dir` (survives restarts).
+    #[serde(default = "default_basis_history_file")]
+    pub history_file: String,
+    /// Number of top scanned non-held candidates continuously sampled on the 60s history grid.
+    #[serde(default = "default_basis_candidate_history_limit")]
+    pub candidate_history_limit: usize,
+    /// Number of L2 levels captured per side on observation snapshots for offline replay.
+    #[serde(default = "default_basis_depth_levels_recorded")]
+    pub depth_levels_recorded: usize,
+    /// Optional expected re-entry cost (bps) when evaluating early take-profit on pairs likely to re-enter.
+    #[serde(default)]
+    pub reentry_cost_bps: f64,
+    /// Whether to require covering `reentry_cost_bps` in candidate TP evaluation.
+    #[serde(default)]
+    pub apply_reentry_cost: bool,
+    /// Minimum net basis (bps, after all fees) required to trigger a live basis exit in `exit_live` mode (default 10.0bp).
+    #[serde(default = "default_basis_live_exit_min_threshold_bps")]
+    pub live_exit_min_threshold_bps: f64,
+    /// Continuous confirmation duration (seconds) a `RecommendReduce` signal must hold before firing a live exit (default 3s).
+    #[serde(default = "default_basis_live_exit_confirm_secs")]
+    pub live_exit_confirm_secs: u64,
+    /// Per-position cooldown (seconds) after any live basis exit attempt (filled partial or unfilled maker) before retrying (default 90s).
+    #[serde(default = "default_basis_live_exit_retry_cooldown_sec")]
+    pub live_exit_retry_cooldown_sec: u64,
+    /// Per-symbol reopen cooldown (seconds) after a full live basis exit to prevent close->reopen fee churn (default 1800s = 30m).
+    #[serde(default = "default_basis_live_exit_reopen_cooldown_sec")]
+    pub live_exit_reopen_cooldown_sec: u64,
+    /// Hard rolling 60-minute cap on live basis exit executions across the portfolio (default 6/hr).
+    #[serde(default = "default_basis_live_exit_max_per_hour")]
+    pub live_exit_max_per_hour: u32,
+    /// Optional uppercase symbol whitelist for `exit_live` mode (empty = all active carry positions eligible).
+    #[serde(default)]
+    pub live_exit_whitelist: Vec<String>,
+}
+
+impl Default for CarryBasisConfig {
+    fn default() -> Self {
+        Self {
+            mode: BasisMode::Off,
+            observe_interval_ms: default_basis_observe_interval_ms(),
+            history_hours: default_basis_history_hours(),
+            forecast_minutes: default_basis_forecast_minutes(),
+            entry_eval_hold_hours: default_basis_entry_eval_hold_hours(),
+            exit_sizes_pct: default_basis_exit_sizes_pct(),
+            exit_tp_thresholds_bps: default_basis_exit_tp_thresholds_bps(),
+            exit_error_buffer_bps: default_basis_exit_error_buffer_bps(),
+            max_exit_impact_bps: default_basis_max_exit_impact_bps(),
+            max_leg_skew_ms: default_basis_max_leg_skew_ms(),
+            fx_stale_ms: default_basis_fx_stale_ms(),
+            min_history_samples: default_basis_min_history_samples(),
+            quote_queue_capacity: default_basis_quote_queue_capacity(),
+            event_log_file: default_basis_event_log_file(),
+            ledger_log_file: default_basis_ledger_log_file(),
+            history_file: default_basis_history_file(),
+            candidate_history_limit: default_basis_candidate_history_limit(),
+            depth_levels_recorded: default_basis_depth_levels_recorded(),
+            reentry_cost_bps: 0.0,
+            apply_reentry_cost: false,
+            live_exit_min_threshold_bps: default_basis_live_exit_min_threshold_bps(),
+            live_exit_confirm_secs: default_basis_live_exit_confirm_secs(),
+            live_exit_retry_cooldown_sec: default_basis_live_exit_retry_cooldown_sec(),
+            live_exit_reopen_cooldown_sec: default_basis_live_exit_reopen_cooldown_sec(),
+            live_exit_max_per_hour: default_basis_live_exit_max_per_hour(),
+            live_exit_whitelist: Vec::new(),
+        }
+    }
 }
 
 impl Default for CarryStrategyConfig {
@@ -262,6 +415,7 @@ impl Default for CarryStrategyConfig {
             idle_pool_max_adverse_basis_bps: default_carry_idle_pool_max_adverse_basis(),
             maker_skip_cooldown_streak: default_carry_maker_skip_cooldown_streak(),
             maker_skip_cooldown_secs: default_carry_maker_skip_cooldown_secs(),
+            basis: CarryBasisConfig::default(),
             candidates: Vec::new(),
         }
     }
@@ -587,5 +741,27 @@ fn default_carry_high_apr_max_adverse_basis() -> f64 { 3.5 }
 fn default_carry_idle_pool_max_adverse_basis() -> f64 { 4.0 }
 fn default_carry_maker_skip_cooldown_streak() -> u32 { 3 }
 fn default_carry_maker_skip_cooldown_secs() -> u64 { 900 }
+fn default_basis_observe_interval_ms() -> u64 { 1000 }
+fn default_basis_history_hours() -> Vec<u64> { vec![6, 24, 72] }
+fn default_basis_forecast_minutes() -> u64 { 60 }
+fn default_basis_entry_eval_hold_hours() -> f64 { 24.0 }
+fn default_basis_exit_sizes_pct() -> Vec<u8> { vec![100, 50, 25] }
+fn default_basis_exit_tp_thresholds_bps() -> Vec<f64> { vec![5.0, 15.0] }
+fn default_basis_exit_error_buffer_bps() -> f64 { 2.0 }
+fn default_basis_max_exit_impact_bps() -> f64 { 12.0 }
+fn default_basis_max_leg_skew_ms() -> i64 { 5_000 }
+fn default_basis_fx_stale_ms() -> i64 { 120_000 }
+fn default_basis_min_history_samples() -> usize { 24 }
+fn default_basis_quote_queue_capacity() -> usize { 512 }
+fn default_basis_event_log_file() -> String { "basis_events.jsonl".into() }
+fn default_basis_ledger_log_file() -> String { "basis_ledger.jsonl".into() }
+fn default_basis_history_file() -> String { "basis_history.json".into() }
+fn default_basis_candidate_history_limit() -> usize { 20 }
+fn default_basis_depth_levels_recorded() -> usize { 10 }
+fn default_basis_live_exit_min_threshold_bps() -> f64 { 10.0 }
+fn default_basis_live_exit_confirm_secs() -> u64 { 3 }
+fn default_basis_live_exit_retry_cooldown_sec() -> u64 { 90 }
+fn default_basis_live_exit_reopen_cooldown_sec() -> u64 { 1800 }
+fn default_basis_live_exit_max_per_hour() -> u32 { 6 }
 fn default_log_dir() -> String { "logs".into() }
 fn default_metrics_bind() -> String { "127.0.0.1:9100".into() }

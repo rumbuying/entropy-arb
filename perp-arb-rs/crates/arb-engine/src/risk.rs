@@ -73,6 +73,8 @@ pub struct RiskManager {
     exposure_breach_since_us: Option<i64>,
     /// Timestamp when daily loss first breached limit (requires >=10s persistence to prevent single-glitch false halts)
     daily_loss_breach_since_us: Option<i64>,
+    /// Consecutive unexpected empty-position snapshots per venue while tracked positions exist
+    empty_wipe_streak: HashMap<VenueId, u32>,
     day: crate::daily::DayBasis,
 }
 
@@ -95,6 +97,7 @@ impl RiskManager {
             halt_reason: None,
             exposure_breach_since_us: None,
             daily_loss_breach_since_us: None,
+            empty_wipe_streak: HashMap::new(),
             day: Default::default(),
         }
     }
@@ -212,12 +215,63 @@ impl RiskManager {
     }
 
     /// Adopt authoritative on-chain snapshot (respecting post-trade grace window).
-    pub fn adopt_snapshot(&mut self, snap: &AccountSnapshot, grace_sec: u64, tracked_symbols: &[String]) {
+    /// Adopt a reconciled exchange account snapshot.
+    ///
+    /// Returns `true` when an unexpected full-venue empty-position wipe is deferred pending a
+    /// second confirmation snapshot (preventing a single transient empty REST response from wiping
+    /// an entire venue's inventory and tripping the 10s Level-4 exposure breaker).
+    pub fn adopt_snapshot(
+        &mut self,
+        snap: &AccountSnapshot,
+        grace_sec: u64,
+        tracked_symbols: &[String],
+    ) -> bool {
         let Some(venue) = snap.venue else {
-            return;
+            return false;
         };
         let now = now_us();
         let grace_us = (grace_sec as i64) * 1_000_000;
+
+        let mut seen: HashMap<String, f64> = HashMap::new();
+        let mut seen_liq: HashMap<String, f64> = HashMap::new();
+        for p in &snap.positions {
+            if self.is_ignored_on_venue(venue, &p.symbol) {
+                continue;
+            }
+            seen.insert(p.symbol.clone(), p.size);
+            if let Some(lp) = p.liq_px {
+                if lp > 0.0 && lp.is_finite() {
+                    seen_liq.insert(p.symbol.clone(), lp);
+                }
+            }
+        }
+
+        // Guard against a single transient empty-positions snapshot wiping an entire venue's
+        // open tracked inventory while no local fill recently closed those positions.
+        let prev_open_tracked = tracked_symbols
+            .iter()
+            .filter(|sym| !self.is_ignored_on_venue(venue, sym))
+            .filter(|sym| {
+                let last_t = *self.last_fill_us.get(&(venue, (*sym).clone())).unwrap_or(&0);
+                now - last_t > grace_us && self.position(venue, sym).abs() > 1e-9
+            })
+            .count();
+        let snap_open_tracked = tracked_symbols
+            .iter()
+            .filter(|sym| !self.is_ignored_on_venue(venue, sym))
+            .filter(|sym| seen.get(*sym).copied().unwrap_or(0.0).abs() > 1e-9)
+            .count();
+
+        if prev_open_tracked > 0 && snap_open_tracked == 0 {
+            let streak = self.empty_wipe_streak.entry(venue).or_insert(0);
+            *streak += 1;
+            if *streak < 2 {
+                return true;
+            }
+            *streak = 0;
+        } else {
+            self.empty_wipe_streak.remove(&venue);
+        }
 
         // Compute live unrealized PnL belonging strictly to ignored/foreign symbols (e.g. perp-vol-rs ETH/SOL/XRP)
         let foreign_upnl: f64 = snap
@@ -253,19 +307,6 @@ impl RiskManager {
             acct.start_equity_usd = Some(isolated_eq);
         }
 
-        let mut seen: HashMap<String, f64> = HashMap::new();
-        let mut seen_liq: HashMap<String, f64> = HashMap::new();
-        for p in &snap.positions {
-            if self.is_ignored_on_venue(venue, &p.symbol) {
-                continue;
-            }
-            seen.insert(p.symbol.clone(), p.size);
-            if let Some(lp) = p.liq_px {
-                if lp > 0.0 && lp.is_finite() {
-                    seen_liq.insert(p.symbol.clone(), lp);
-                }
-            }
-        }
         for sym in tracked_symbols {
             if self.is_ignored_on_venue(venue, sym) {
                 continue;
@@ -282,6 +323,7 @@ impl RiskManager {
             let chain_pos = *seen.get(sym).unwrap_or(&0.0);
             self.positions.insert((venue, sym.clone()), chain_pos);
         }
+        false
     }
 
     /// Total arb-isolated equity across venues (excludes foreign ignored-symbol uPnL & external vol realized cashflow).
@@ -1302,5 +1344,134 @@ mod tests {
             ),
             Err("low_post_open_free_margin")
         );
+    }
+
+    #[test]
+    fn single_transient_empty_snapshot_does_not_wipe_venue_or_trip_level4_halt() {
+        use arb_core::VenuePosition;
+
+        // Reproduces 2026-12-30 12:24:48 CST PopDEX incident:
+        // 4 hedged PopDEX Carry legs (~$1,546) transiently vanished in one empty snapshot.
+        let cfg = toml::from_str::<RiskConfig>("max_global_exposure_usd = 700.0").unwrap();
+        let mut rm = RiskManager::new(cfg, vec![]);
+        let tracked = vec!["CRWV".into(), "MU".into(), "AAVE".into(), "KIOXIA".into()];
+        let t0 = now_us();
+
+        let popdex_full = AccountSnapshot {
+            venue: Some(VenueId::PopDex),
+            equity_usd: 758.65,
+            free_collateral_usd: 620.0,
+            margin_used_usd: 138.65,
+            positions: vec![
+                VenuePosition { symbol: "CRWV".into(), size: -7.62, entry_px: Some(59.0), unrealized_pnl: Some(15.0), liq_px: Some(120.0) },
+                VenuePosition { symbol: "MU".into(), size: -0.558, entry_px: Some(748.0), unrealized_pnl: Some(10.0), liq_px: Some(1500.0) },
+                VenuePosition { symbol: "AAVE".into(), size: 4.2, entry_px: Some(95.0), unrealized_pnl: Some(-5.0), liq_px: Some(40.0) },
+                VenuePosition { symbol: "KIOXIA".into(), size: -6.22, entry_px: Some(52.0), unrealized_pnl: Some(-10.0), liq_px: Some(110.0) },
+            ],
+            ts_us: t0,
+        };
+        let counter_full = AccountSnapshot {
+            venue: Some(VenueId::Arcus),
+            equity_usd: 1000.0,
+            free_collateral_usd: 700.0,
+            margin_used_usd: 300.0,
+            positions: vec![
+                VenuePosition { symbol: "CRWV".into(), size: 7.62, entry_px: Some(59.0), unrealized_pnl: Some(-15.0), liq_px: None },
+                VenuePosition { symbol: "MU".into(), size: 0.558, entry_px: Some(748.0), unrealized_pnl: Some(-10.0), liq_px: None },
+                VenuePosition { symbol: "AAVE".into(), size: -4.2, entry_px: Some(95.0), unrealized_pnl: Some(5.0), liq_px: None },
+                VenuePosition { symbol: "KIOXIA".into(), size: 6.22, entry_px: Some(52.0), unrealized_pnl: Some(10.0), liq_px: None },
+            ],
+            ts_us: t0,
+        };
+        assert!(!rm.adopt_snapshot(&popdex_full, 5, &tracked));
+        assert!(!rm.adopt_snapshot(&counter_full, 5, &tracked));
+
+        let mid = |s: &str| match s {
+            "CRWV" => Some(56.5),
+            "MU" => Some(713.6),
+            "AAVE" => Some(90.0),
+            "KIOXIA" => Some(54.6),
+            _ => None,
+        };
+
+        // Strike 1: transient empty snapshot on PopDEX MUST be deferred (preserve prior positions!)
+        let popdex_empty = AccountSnapshot {
+            venue: Some(VenueId::PopDex),
+            equity_usd: 758.65,
+            free_collateral_usd: 620.0,
+            margin_used_usd: 138.65,
+            positions: vec![],
+            ts_us: t0 + 15_000_000,
+        };
+        assert!(rm.adopt_snapshot(&popdex_empty, 5, &tracked));
+        assert!((rm.position(VenueId::PopDex, "CRWV") - (-7.62)).abs() < 1e-9);
+        assert!(rm.net_delta("CRWV").abs() < 1e-9);
+        assert_eq!(rm.accounts.get(&VenueId::PopDex).unwrap().last_sync_us, t0);
+        assert!(rm.check_global_breakers(&tracked, mid).is_none());
+        assert!(!rm.global_halted);
+
+        // Recovery fetch restores positions -> resets streak cleanly!
+        let popdex_recovered = AccountSnapshot {
+            ts_us: t0 + 16_000_000,
+            ..popdex_full.clone()
+        };
+        assert!(!rm.adopt_snapshot(&popdex_recovered, 5, &tracked));
+        assert_eq!(rm.accounts.get(&VenueId::PopDex).unwrap().last_sync_us, t0 + 16_000_000);
+
+        // Real liquidation / external close: 2 consecutive empty snapshots DO wipe positions!
+        assert!(rm.adopt_snapshot(&popdex_empty, 5, &tracked));
+        assert!((rm.position(VenueId::PopDex, "CRWV") - (-7.62)).abs() < 1e-9);
+        let popdex_empty_confirm = AccountSnapshot {
+            ts_us: t0 + 17_000_000,
+            ..popdex_empty
+        };
+        assert!(!rm.adopt_snapshot(&popdex_empty_confirm, 5, &tracked));
+        assert!(rm.position(VenueId::PopDex, "CRWV").abs() < 1e-9);
+        assert!(rm.position(VenueId::PopDex, "MU").abs() < 1e-9);
+        assert_eq!(rm.accounts.get(&VenueId::PopDex).unwrap().last_sync_us, t0 + 17_000_000);
+    }
+
+    #[test]
+    fn local_close_then_empty_snapshot_is_adopted_immediately() {
+        use arb_core::VenuePosition;
+
+        let cfg = toml::from_str::<RiskConfig>("").unwrap();
+        let mut rm = RiskManager::new(cfg, vec![]);
+        let tracked = vec!["KIOXIA".into()];
+        let t0 = now_us();
+
+        assert!(!rm.adopt_snapshot(
+            &AccountSnapshot {
+                venue: Some(VenueId::PopDex),
+                equity_usd: 750.0,
+                free_collateral_usd: 650.0,
+                margin_used_usd: 100.0,
+                positions: vec![VenuePosition {
+                    symbol: "KIOXIA".into(),
+                    size: -6.22,
+                    entry_px: Some(52.0),
+                    unrealized_pnl: Some(0.0),
+                    liq_px: None,
+                }],
+                ts_us: t0,
+            },
+            5,
+            &tracked,
+        ));
+
+        // Local fill closes position to 0 -> empty snapshot is expected and NOT deferred!
+        rm.apply_fill(VenueId::PopDex, "KIOXIA", Side::Buy, 6.22);
+        assert!(!rm.adopt_snapshot(
+            &AccountSnapshot {
+                venue: Some(VenueId::PopDex),
+                equity_usd: 750.0,
+                free_collateral_usd: 750.0,
+                margin_used_usd: 0.0,
+                positions: vec![],
+                ts_us: t0 + 10_000_000,
+            },
+            5,
+            &tracked,
+        ));
     }
 }

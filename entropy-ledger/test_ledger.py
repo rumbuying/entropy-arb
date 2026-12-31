@@ -406,6 +406,78 @@ class TestLedgerAccounting(unittest.TestCase):
         self.assertAlmostEqual(series[1][2], 0.0, places=2)
         self.assertAlmostEqual(series[2][2], 27.0, places=2)
 
+    def test_arb_daily_fees_in_report_csv_and_digest(self) -> None:
+        """Arb daily report, CSV export, and Telegram daily digest must expose daily fee expenditure."""
+        import server as srv
+
+        self._write_arb_equity([
+            {"ts_us": cst_ms("2026-07-01", 8) * 1000, "venues": {"arcus": 600.0, "entropy-io": 600.0}},
+            {"ts_us": cst_ms("2026-07-01", 20) * 1000, "venues": {"arcus": 603.0, "entropy-io": 599.5}},
+        ])
+        trades = [
+            {
+                "ts_us": cst_ms("2026-07-01", 10) * 1000,
+                "symbol": "AVAX",
+                "maker_venue": "hl-main",
+                "hedge_venue": "lighter-main",
+                "qty": 50.0,
+                "maker_px": 10.0,
+                "maker_fee_usd": 0.15,
+                "hedge_fee_usd": 0.25,
+                "hedge_ok": True,
+                "hedge_err": "CARRY_OPEN(maker) apr=+60.0%",
+            },
+            {
+                "ts_us": cst_ms("2026-07-01", 16) * 1000,
+                "symbol": "AVAX",
+                "maker_venue": "lighter-main",
+                "hedge_venue": "hl-main",
+                "qty": 50.0,
+                "maker_px": 10.0,
+                "maker_fee_usd": 0.0,
+                "hedge_fee_usd": 0.30,
+                "hedge_ok": True,
+                "hedge_err": "CARRY_CLOSE(low_apr_take_profit:maker)",
+                "realized_pnl_usd": 1.2,
+                "realized_funding_usd": 1.5,
+                "realized_basis_net_usd": -0.3,
+            },
+            {
+                "ts_us": cst_ms("2026-07-01", 18) * 1000,
+                "symbol": "NVDA",
+                "maker_venue": "arcus",
+                "hedge_venue": "entropy-io",
+                "qty": 1.0,
+                "maker_px": 140.0,
+                "maker_fee_usd": 0.0,
+                "hedge_fee_usd": 0.05,
+                "net_edge_bps": 2.0,
+                "hedge_ok": True,
+                "hedge_err": None,
+            },
+        ]
+        (self.arb_dir / "trades.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in trades) + "\n",
+            encoding="utf-8",
+        )
+
+        st = self._new_store()
+        st.rebuild_daily_ledger()
+
+        rep = st.get_daily_report("2026-07-01")
+        arb = rep["services"]["arb"]
+        self.assertAlmostEqual(arb["fees_usd"], 0.75, places=4)
+        self.assertAlmostEqual(arb["open_fees_usd"], 0.40, places=4)
+        self.assertAlmostEqual(arb["close_fees_usd"], 0.30, places=4)
+        self.assertAlmostEqual(arb["sniper_fees_usd"], 0.05, places=4)
+
+        csv_rows = list(csv.DictReader(io.StringIO(st.export_csv("day"))))
+        self.assertEqual(len(csv_rows), 1)
+        self.assertAlmostEqual(float(csv_rows[0]["arb_fees_usd"]), 0.75, places=4)
+
+        digest = srv.format_daily_digest(rep)
+        self.assertIn("手续费 -$0.75", digest)
+
 
 class TestTelegramPrefs(unittest.TestCase):
     def test_prefs_load_save_and_rule_evaluation(self) -> None:

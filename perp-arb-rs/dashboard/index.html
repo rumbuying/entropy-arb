@@ -80,37 +80,35 @@
   a { color: inherit; text-decoration: none; }
 
   header {
-    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
     min-height: 56px; padding: 8px 24px;
     border-bottom: 1px solid var(--border);
     background: var(--header-bg);
     backdrop-filter: blur(14px);
     -webkit-backdrop-filter: blur(14px);
-    position: sticky; top: 0; z-index: 20;
+    position: sticky; top: 0; z-index: 30;
   }
-  .back {
-    font-size: 12px; color: var(--dim); padding: 4px 10px;
-    border: 1px solid var(--border); border-radius: 7px;
-    background: var(--panel); transition: all .15s ease;
-  }
-  .back:hover { border-color: var(--border-strong); color: var(--text); background: var(--panel-soft); }
-  .brand { display: inline-flex; align-items: center; gap: 8px; }
+  .brand { display: inline-flex; align-items: center; gap: 8px; margin-right: 4px; }
   .mark {
-    width: 10px; height: 10px; border-radius: 3px;
+    width: 11px; height: 11px; border-radius: 3px;
     background: linear-gradient(135deg, var(--accent), var(--blue));
     flex: 0 0 auto;
   }
-  header b { font-size: 14.5px; font-weight: 600; letter-spacing: -.2px; }
+  header b { font-size: 15px; font-weight: 600; letter-spacing: -.2px; }
   header .sub { color: var(--muted); font-size: 12px; }
   .spacer { flex: 1; }
 
   .pill {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
     background: var(--panel-soft); border: 1px solid var(--border);
     font-family: var(--mono); font-variant-numeric: tabular-nums;
+    white-space: nowrap; transition: all .15s ease;
   }
-  .pill .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+  a.pill:hover { border-color: var(--border-strong); color: var(--text); }
+  .pill.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+  .pill.active .dot { background: currentColor; }
   .pill.on { background: var(--green-soft); border-color: transparent; color: var(--green); }
   .pill.on .dot { background: var(--green); }
   .pill.warn { background: var(--yellow-soft); border-color: transparent; color: var(--yellow); }
@@ -347,15 +345,21 @@
 <body>
 
 <header>
-  <a class="back" href="/">← 服务目录</a>
-  <span class="brand">
+  <a href="/" class="brand">
     <span class="mark"></span>
-    <b>perp-arb-rs</b>
-  </span>
-  <span class="sub">双模式 · 费率套利 (24/7) + 美股 20ms 狙击</span>
+    <b>entropy</b>
+    <span class="sub">双模式套利</span>
+  </a>
+  <a href="/" class="pill">门户</a>
+  <a href="/ledger/" class="pill">总账本</a>
+  <a href="/arb/" class="pill active"><span class="dot"></span>套利</a>
+  <a href="/grid/" class="pill">网格</a>
+  <a href="/vol/" class="pill">刷量</a>
+  <a href="/mev/" class="pill">清算</a>
+  <a href="/ledger/notifications" class="pill" title="配置 Telegram 通知开关">🔔 通知设置</a>
+  <a href="/arb/ops" class="pill" title="查看熔断原因、启停与重启各策略服务">⚙️ 运维管理</a>
   <span class="pill" id="svc-pill"><span class="dot"></span><span id="svc-text">连接中…</span></span>
   <span class="spacer"></span>
-  <a class="btn" href="ops" title="查看熔断原因、启停与重启服务">⚙️ 运维管理</a>
   <span class="clock" id="clock">--:--:--</span>
   <button class="btn" id="theme-toggle" type="button">深色模式</button>
 </header>
@@ -400,6 +404,10 @@
       <div class="subline">
         <span>今日实收总息 <b id="kpi-today-rf">--</b></span>
         <span>上整点 <b id="kpi-last-hr-rf">--</b></span>
+      </div>
+      <div class="subline">
+        <span>当日手续费 <b id="daily-fees-usd">--</b></span>
+        <span id="daily-fees-split">开/平 --</span>
       </div>
       <div class="subline">
         <span>在仓净息 <b id="kpi-carry-net">--</b></span>
@@ -574,6 +582,117 @@
           <tr><td colspan="9" style="text-align:center;color:var(--muted);padding:12px;font-family:var(--sans)">扫描数据加载中…</td></tr>
         </tbody>
       </table>
+    </div>
+  </div>
+
+  <!-- Row 2.7: Mode A Basis Convergence Exit & Exact Cashflow Ledger -->
+  <div class="card section" id="basis-section">
+    <div class="card-title">
+      <span id="basis-title">Mode A 价差核算与旁路观测 · Basis Observer</span>
+      <span class="card-meta" id="basis-meta">模式: off</span>
+    </div>
+    <div class="carry-kpis">
+      <div class="ckpi">
+        <div class="lbl">运行模式 / 配置摘要</div>
+        <div class="val" id="bo-mode">off</div>
+        <div class="sub" id="bo-digest">digest --</div>
+      </div>
+      <div class="ckpi">
+        <div class="lbl">15s 护栏独立检测间隔</div>
+        <div class="val" id="bo-guard-gap">--</div>
+        <div class="sub" id="bo-guard-max">峰值 -- · 不被 Maker 阻塞</div>
+      </div>
+      <div class="ckpi">
+        <div class="lbl">60s 网格历史库</div>
+        <div class="val" id="bo-history">0 / 0</div>
+        <div class="sub" id="bo-ticks">观测 tick 0</div>
+      </div>
+      <div class="ckpi">
+        <div class="lbl">旁路落盘与缺口健康</div>
+        <div class="val" id="bo-sink">0 / 0</div>
+        <div class="sub" id="bo-sink-sub">丢弃 0 · 缺口 0 · 错 0</div>
+      </div>
+      <div class="ckpi">
+        <div class="lbl" id="bo-exit-lbl">平仓旁路信号</div>
+        <div class="val" id="bo-exit-sig">0 / 0</div>
+        <div class="sub" id="bo-exit-sub">仅记录对比 · 零发单</div>
+      </div>
+      <div class="ckpi">
+        <div class="lbl">新旧口径平仓差异</div>
+        <div class="val" id="bo-diff-usd">$0.0000</div>
+        <div class="sub" id="bo-diff-sub">已对账 0 笔平仓</div>
+      </div>
+    </div>
+    <div id="basis-tables">
+      <div class="sub-hd">
+        <span>在仓平仓观测（当前平 vs 等 1 小时 · 分批 100%/50%/25% + 冲击上限）</span>
+        <span class="mono" id="bo-exit-meta">按原平仓规则与旁路建议并行记录</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>标的</th>
+              <th>配对 (S → L)</th>
+              <th class="r">持仓 / 可安全减 / 冲击上限</th>
+              <th>原决策</th>
+              <th>旁路观测建议</th>
+              <th class="r">全量净基差 / 等1h增量(p75)</th>
+              <th class="r">首信号等待</th>
+              <th>历史预测</th>
+            </tr>
+          </thead>
+          <tbody id="bo-exit-tbody">
+            <tr><td colspan="8" style="text-align:center;color:var(--muted);padding:12px;font-family:var(--sans)">等待观测数据…</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="sub-hd">
+        <span>最近入场二评（含决策点复查 · 首腿成交后无条件放行对冲）</span>
+        <span class="mono" id="bo-entry-meta">最近 8 条</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>时间 (CST)</th>
+              <th>标的</th>
+              <th>决策点</th>
+              <th>配对 (S → L)</th>
+              <th class="r">目标量</th>
+              <th class="r">实际入场价差</th>
+              <th class="r">预期净值 P50 / P75</th>
+              <th>旁路结论</th>
+            </tr>
+          </thead>
+          <tbody id="bo-entry-tbody">
+            <tr><td colspan="8" style="text-align:center;color:var(--muted);padding:12px;font-family:var(--sans)">等待入场扫描观测…</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="sub-hd">
+        <span>新旧口径平仓对账（现金流账本 vs 旧 trades.jsonl 口径）</span>
+        <span class="mono" id="bo-diff-meta">最近 8 笔</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>时间 (CST)</th>
+              <th>标的</th>
+              <th class="r">平仓量</th>
+              <th class="r">旧口径净基差</th>
+              <th class="r">现金流净基差</th>
+              <th class="r">口径差异</th>
+              <th class="r">总净盈亏 (新)</th>
+              <th>来源 / 状态</th>
+            </tr>
+          </thead>
+          <tbody id="bo-diff-tbody">
+            <tr><td colspan="8" style="text-align:center;color:var(--muted);padding:12px;font-family:var(--sans)">尚无新平仓对账记录（运行期间自动累积）</td></tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </div>
 
@@ -849,6 +968,7 @@
       const rf = d.realized_funding || {};
       const pb = d.pnl_breakdown || {};
       const ccfg = d.carry_cfg || {};
+      const bo = d.basis_observer || {};
       const ivBadge = (h) => {
         const hrs = Number(h || 1);
         return `<span class="iv-tag${hrs > 1 ? " slow" : ""}">${hrs}h</span>`;
@@ -956,6 +1076,18 @@
       const lossLimit = risk.daily_loss_limit_usd || 20;
       $("loss-limit").textContent = `-$${lossLimit}`;
       $("daily-vol-usd").textContent = `${fmtUsd(day.volume_usd || 0)} · ${day.trades_ok || 0}笔`;
+      const dailyFees = Number(day.fees_usd || 0);
+      const dailyOpenFees = Number(day.open_fees_usd || 0);
+      const dailyCloseFees = Number(day.close_fees_usd || 0);
+      const dailySniperFees = Number(day.sniper_fees_usd || 0);
+      const dfEl = $("daily-fees-usd");
+      dfEl.textContent = Math.abs(dailyFees) > 1e-6 ? fmtUsd(-dailyFees, true) : "$0.00";
+      dfEl.className = dailyFees > 1e-6 ? "neg" : (dailyFees < -1e-6 ? "pos" : "neu");
+      dfEl.title = `开仓 ${fmtUsd4(-dailyOpenFees)} · 平仓 ${fmtUsd4(-dailyCloseFees)}` +
+        (Math.abs(dailySniperFees) > 1e-6 ? ` · 狙击 ${fmtUsd4(-dailySniperFees)}` : "");
+      const splitParts = [`开 <b>$${dailyOpenFees.toFixed(2)}</b>`, `平 <b>$${dailyCloseFees.toFixed(2)}</b>`];
+      if (Math.abs(dailySniperFees) > 1e-6) splitParts.push(`狙 <b>$${dailySniperFees.toFixed(2)}</b>`);
+      $("daily-fees-split").innerHTML = splitParts.join(" / ");
       const ddPct = Math.min(100, Math.max(0, (-dailyPnlUsd / lossLimit) * 100));
       const ddBar = $("dd-bar");
       ddBar.style.width = `${ddPct.toFixed(1)}%`;
@@ -1133,6 +1265,133 @@
             <td>${stBadge}</td>
           </tr>`;
         }).join("");
+      }
+
+      // Render Mode A Basis Engine / Observer
+      const boMode = String(bo.mode || "off").toLowerCase();
+      const boSink = bo.sink || {};
+      const boLive = bo.live_exit_stats || {};
+      const boExits = bo.active_exit_views || [];
+      const boEntries = bo.recent_entry_views || [];
+      const boDiffs = bo.recent_legacy_diffs || [];
+      const boSum = bo.ledger_diff_summary || {};
+      const isExitLive = boMode === "exit_live";
+      $("basis-title").textContent = isExitLive
+        ? "Mode A 价差收敛退出（实盘）· 入场二评（旁路观测）"
+        : (boMode === "observe"
+          ? "Mode A 价差核算与旁路观测 · Basis Observer（只读零发单）"
+          : "Mode A 价差核算与旁路观测 · Basis Observer");
+      $("bo-mode").textContent = isExitLive ? "exit_live (退出实盘)" : boMode;
+      $("bo-mode").className = "val " + (isExitLive || boMode === "observe" ? "pos" : "neu");
+      $("bo-digest").textContent = bo.config_digest ? `digest ${bo.config_digest.slice(0, 12)}` : "未启用旁路";
+      $("basis-meta").textContent = isExitLive
+        ? `mode=exit_live（退出实盘 / 入场仅观测） · 周期 ${bo.observe_interval_ms || 1000}ms · ${bo.updated_ts_us ? "更新于 " + fmtCst(bo.updated_ts_us / 1e6) : "等待首拍"}`
+        : (boMode === "observe"
+          ? `mode=observe · 周期 ${bo.observe_interval_ms || 1000}ms · ${bo.updated_ts_us ? "更新于 " + fmtCst(bo.updated_ts_us / 1e6) : "等待首拍"}`
+          : "mode=off（如需开启请在 strategy.toml 设置 [carry.basis].mode = \"observe\" 或 \"exit_live\"）");
+
+      const lastGap = Number(bo.last_guard_detect_gap_sec || g.arb_carry_guard_detect_gap_sec || 0);
+      const maxGap = Number(bo.max_guard_detect_gap_sec || lastGap);
+      $("bo-guard-gap").textContent = lastGap > 0 ? `${lastGap.toFixed(1)}s` : "--";
+      $("bo-guard-gap").className = "val " + (lastGap > 30 ? "neg" : (lastGap > 20 ? "neu" : (lastGap > 0 ? "pos" : "neu")));
+      $("bo-guard-max").textContent = maxGap > 0 ? `峰值 ${maxGap.toFixed(1)}s · 目标 ~15s` : "等待护栏检测…";
+
+      $("bo-history").textContent = `${bo.history_groups || 0} 组 / ${bo.history_samples || 0} 点`;
+      $("bo-ticks").textContent = `观测 tick ${(bo.observation_ticks || 0).toLocaleString()}`;
+
+      const sinkHealthy = !boSink.fill_gap_active && (boSink.write_errors || 0) === 0;
+      $("bo-sink").textContent = `${(boSink.events_written || 0).toLocaleString()} / ${(boSink.ledger_written || 0).toLocaleString()}`;
+      $("bo-sink").className = "val " + (sinkHealthy ? "pos" : "neg");
+      $("bo-sink-sub").textContent = `合并 ${boSink.quote_coalesced || 0} · 丢 ${boSink.quote_dropped || 0} · 缺口 ${boSink.fill_gaps || 0} · 错 ${boSink.write_errors || 0}`;
+
+      const recExits = boExits.filter((v) => v.observed_action && v.observed_action.action === "recommend_reduce").length;
+      $("bo-exit-lbl").textContent = isExitLive ? "平仓收敛信号 / 实盘执行" : "平仓旁路信号";
+      $("bo-exit-sig").textContent = `${recExits} / ${boExits.length}`;
+      $("bo-exit-sig").className = "val " + (recExits > 0 ? "pos" : "neu");
+      if (isExitLive) {
+        const lastTag = boLive.last_exit_symbol ? ` · 最近 ${boLive.last_exit_symbol}(${boLive.last_exit_tier || ""})` : "";
+        $("bo-exit-sub").textContent = `触发 ${boLive.triggered || 0} · 全平 ${boLive.filled_full || 0} · 分批 ${boLive.filled_partial || 0} · 未成 ${boLive.unfilled_maker || 0}${lastTag}`;
+        $("bo-exit-meta").textContent = "退出实盘已开启（仅 Maker+Hedge · ≥10bp + 高息动态换仓保护 · 护栏绝对优先）";
+      } else {
+        $("bo-exit-sub").textContent = "仅记录对比 · 零发单";
+        $("bo-exit-meta").textContent = "按原平仓规则与旁路建议并行记录";
+      }
+
+      const diffTotal = Number(boSum.total_diff_usd || 0);
+      $("bo-diff-usd").textContent = fmtUsd4(diffTotal, true);
+      $("bo-diff-usd").className = "val " + clsSign(diffTotal);
+      $("bo-diff-sub").textContent = `已对账 ${boSum.close_count || 0} 笔 · 基差差 ${fmtUsd4(Number(boSum.basis_diff_usd || 0), true)}`;
+
+      $("basis-tables").style.display = boMode === "off" && boExits.length === 0 && boEntries.length === 0 && boDiffs.length === 0 ? "none" : "block";
+
+      if (boExits.length > 0) {
+        $("bo-exit-tbody").innerHTML = boExits.map((v) => {
+          const oa = v.observed_action || {};
+          let actHtml = '<span class="badge cls">wait</span>';
+          if (oa.action === "recommend_reduce") {
+            actHtml = `<span class="badge reg">减仓 ${esc(oa.tier_label || "")}</span> <span class="mono">${Number(oa.qty || 0).toFixed(4)}</span>`;
+          } else if (oa.reason) {
+            actHtml = `<span class="badge cls">wait</span> <span class="neu" style="font-size:11px">${esc(oa.reason)}</span>`;
+          }
+          const nb = v.full_tier_net_basis_bps != null ? fmtBps(v.full_tier_net_basis_bps) : "--";
+          const hd = v.full_tier_hold_delta_p75_usd != null ? fmtUsd4(v.full_tier_hold_delta_p75_usd, true) : "--";
+          const waitS = Number(v.wait_secs_since_first_signal || 0);
+          return `<tr>
+            <td><b>${esc(v.symbol)}</b></td>
+            <td><span class="neg">S</span> ${esc(v.short_venue)} → <span class="pos">L</span> ${esc(v.long_venue)}</td>
+            <td class="r">${Number(v.qty || 0).toFixed(4)} / ${Number(v.safe_reducible_cap_qty || 0).toFixed(4)} / ${Number(v.max_impact_feasible_qty || 0).toFixed(4)}</td>
+            <td><span class="badge">${esc(v.original_decision || "hold")}</span></td>
+            <td>${actHtml}</td>
+            <td class="r"><span class="${clsSign(v.full_tier_net_basis_bps)}">${nb}</span> / <span class="${clsSign(v.full_tier_hold_delta_p75_usd)}">${hd}</span></td>
+            <td class="r">${waitS > 0 ? waitS.toFixed(0) + "s" : "--"}</td>
+            <td><span class="neu" style="font-size:11px">${esc(v.forecast_status || "--")}</span></td>
+          </tr>`;
+        }).join("");
+      } else {
+        $("bo-exit-tbody").innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:12px;font-family:var(--sans)">当前无在仓观测记录（建仓后每秒自动刷新）</td></tr>';
+      }
+
+      if (boEntries.length > 0) {
+        $("bo-entry-tbody").innerHTML = boEntries.slice(0, 8).map((e) => {
+          const sa = e.shadow_action || {};
+          let saHtml = '<span class="badge reg">proceed</span>';
+          if (sa.action === "would_skip_or_cancel") {
+            saHtml = `<span class="badge ext">skip/cancel</span> <span class="neu" style="font-size:11px">${esc(sa.reason || "")}</span>`;
+          } else if (sa.action === "proceed_hedge") {
+            saHtml = `<span class="badge equity">proceed_hedge</span>`;
+          }
+          const p50 = e.expected_net_p50_bps != null ? fmtBps(e.expected_net_p50_bps) : "--";
+          const p75 = e.expected_net_p75_bps != null ? fmtBps(e.expected_net_p75_bps) : "--";
+          return `<tr>
+            <td>${e.ts_us ? fmtCst(e.ts_us / 1e6) : "--"}</td>
+            <td><b>${esc(e.symbol)}</b>${e.is_topup ? ' <span class="badge">加仓</span>' : ""}</td>
+            <td><span class="badge">${esc(e.decision_point || "")}</span></td>
+            <td>${esc(e.short_venue)} → ${esc(e.long_venue)}</td>
+            <td class="r">${Number(e.target_qty || 0).toFixed(4)}</td>
+            <td class="r ${clsSign(e.exec_entry_spread_bps)}">${fmtBps(e.exec_entry_spread_bps)}</td>
+            <td class="r">${p50} / <span class="${clsSign(e.expected_net_p75_bps)}">${p75}</span></td>
+            <td>${saHtml}</td>
+          </tr>`;
+        }).join("");
+      } else {
+        $("bo-entry-tbody").innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:12px;font-family:var(--sans)">等待下一轮入场候选二评…</td></tr>';
+      }
+
+      if (boDiffs.length > 0) {
+        $("bo-diff-tbody").innerHTML = boDiffs.slice(0, 8).map((df) => {
+          return `<tr>
+            <td>${df.close_ts_us ? fmtCst(df.close_ts_us / 1e6) : "--"}</td>
+            <td><b>${esc(df.symbol || "")}</b></td>
+            <td class="r">${Number(df.matched_qty || 0).toFixed(4)}</td>
+            <td class="r ${clsSign(df.legacy_basis_net_usd)}">${fmtUsd4(Number(df.legacy_basis_net_usd || 0), true)}</td>
+            <td class="r ${clsSign(df.ledger_basis_net_usd)}">${fmtUsd4(Number(df.ledger_basis_net_usd || 0), true)}</td>
+            <td class="r ${clsSign(df.basis_diff_usd)}"><b>${fmtUsd4(Number(df.basis_diff_usd || 0), true)}</b></td>
+            <td class="r ${clsSign(df.ledger_total_pnl_usd)}">${fmtUsd4(Number(df.ledger_total_pnl_usd || 0), true)}</td>
+            <td><span class="neu" style="font-size:11px">${esc(df.fee_source || "")}/${esc(df.funding_source || "")} · ${esc(df.status || "")}</span></td>
+          </tr>`;
+        }).join("");
+      } else {
+        $("bo-diff-tbody").innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:12px;font-family:var(--sans)">尚无新平仓对账记录（运行期间自动累积）</td></tr>';
       }
 
       $("sym-count").textContent = `${syms.length} 个活跃标的`;

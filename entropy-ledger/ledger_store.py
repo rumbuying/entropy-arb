@@ -80,6 +80,7 @@ ARB_CLOSE_REASON_CN = {
     "apr_decay_live": "持续低息",
     "apr_decay_zombie": "僵尸仓释放",
     "basis_take_profit": "基差止盈",
+    "basis_convergence_tp": "基差收敛止盈",
     "low_apr_take_profit": "低息止盈",
     "smart_rotation": "智能换仓",
     "funding_flip": "费率反转",
@@ -1782,6 +1783,7 @@ class LedgerStore:
             "portfolio_close_equity_usd",
             "arb_pnl_usd",
             "arb_roi_pct",
+            "arb_fees_usd",
             "vol_pnl_usd",
             "vol_volume_usd",
             "grid_pnl_usd",
@@ -1810,6 +1812,7 @@ class LedgerStore:
                 p["close_equity_usd"],
                 a["pnl_usd"],
                 a["roi_pct"],
+                a["fees_usd"],
                 v["pnl_usd"],
                 v["volume_usd"],
                 g["pnl_usd"],
@@ -1858,11 +1861,13 @@ class LedgerStore:
         if live_tf.exists():
             trades_files.append(live_tf)
 
-        seen_ts: set[tuple[int, str]] = set()
+        seen_ts: set[tuple[int, str, float]] = set()
         open_cnt = 0
         close_cnt = 0
         sniper_cnt = 0
         open_fees = 0.0
+        close_fees = 0.0
+        sniper_fees = 0.0
         sniper_pnl = 0.0
         by_sym: dict[str, dict[str, Any]] = {}
         close_events: list[dict[str, Any]] = []
@@ -1883,11 +1888,11 @@ class LedgerStore:
                         if not (start_ms <= ts_ms < end_ms):
                             continue
                         sym = str(t.get("symbol") or "").upper()
-                        key = (ts_us, sym)
-                        if key in seen_ts:
+                        qty = abs(float(t.get("qty") or 0.0))
+                        key = (ts_us, sym, round(qty, 8))
+                        if ts_us <= 0 or key in seen_ts:
                             continue
                         seen_ts.add(key)
-                        qty = float(t.get("qty") or 0.0)
                         px = float(t.get("maker_px") or 0.0)
                         ntl = qty * px
                         fees = float(t.get("maker_fee_usd") or 0.0) + float(t.get("hedge_fee_usd") or 0.0)
@@ -1898,6 +1903,7 @@ class LedgerStore:
                             open_fees += fees
                         elif note.startswith("CARRY_CLOSE"):
                             close_cnt += 1
+                            close_fees += fees
                             inner = note[len("CARRY_CLOSE"):].strip().strip("()")
                             reason_raw = inner.split(":", 1)[0].strip()
                             exec_mode = inner.split(":", 1)[1].strip() if ":" in inner else ""
@@ -1950,6 +1956,7 @@ class LedgerStore:
                                 agg["reasons"].append(reason_cn)
                         else:
                             sniper_cnt += 1
+                            sniper_fees += fees
                             net_bps = t.get("net_edge_bps")
                             if ntl > 0 and net_bps is not None:
                                 sniper_pnl += ntl * float(net_bps) / 1e4
@@ -1991,6 +1998,9 @@ class LedgerStore:
             "open_count": open_cnt,
             "close_count": close_cnt,
             "sniper_count": sniper_cnt,
+            "open_fees_usd": round(open_fees, 4),
+            "close_fees_usd": round(close_fees, 4),
+            "sniper_fees_usd": round(sniper_fees, 4),
             "closed_pnl_usd": round(closed_pnl_sum, 4),
             "closed_funding_usd": round(closed_fund_sum, 4),
             "closed_basis_net_usd": round(closed_basis_sum, 4),
@@ -2506,6 +2516,16 @@ class LedgerStore:
         strat_sum = round(a_row["pnl_usd"] + v_row["pnl_usd"] + g_row["pnl_usd"] + m_row["pnl_usd"], 4)
         reconcile_gap = round(p_row["pnl_usd"] - strat_sum, 4)
 
+        arb_service = {**a_row, **arb_attr}
+        attr_fees_sum = round(
+            float(arb_attr.get("open_fees_usd") or 0.0)
+            + float(arb_attr.get("close_fees_usd") or 0.0)
+            + float(arb_attr.get("sniper_fees_usd") or 0.0),
+            4,
+        )
+        if abs(float(arb_service.get("fees_usd") or 0.0)) <= 1e-9 and abs(attr_fees_sum) > 1e-9:
+            arb_service["fees_usd"] = attr_fees_sum
+
         return {
             "date_cst": target,
             "today_cst": today,
@@ -2525,7 +2545,7 @@ class LedgerStore:
                 "intraday_series": intraday_series,
             },
             "services": {
-                "arb": {**a_row, **arb_attr},
+                "arb": arb_service,
                 "vol": {**v_row, **vol_attr},
                 "grid": {**g_row, **grid_attr},
                 "mev": {**m_row, **mev_attr},

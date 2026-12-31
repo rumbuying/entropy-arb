@@ -631,6 +631,7 @@
             <th class="num">整体账户 PnL</th>
             <th class="num">整体 ROI</th>
             <th class="num">套利 (Arb)</th>
+            <th class="num">套利手续费</th>
             <th class="num">刷量 (Vol)</th>
             <th class="num">网格 (Grid)</th>
             <th class="num">清算 (MEV)</th>
@@ -900,11 +901,15 @@ function renderSummary(s) {
   const cats = ['portfolio', 'arb', 'vol', 'grid', 'mev'];
   document.getElementById('catCards').innerHTML = cats.map(c => {
     const m = CAT_META[c];
-    const empty = { pnl_usd: 0, roi_pct: 0, volume_usd: 0, trades_count: 0, win_rate_pct: 0, active_days: 0, max_drawdown_usd: 0 };
+    const empty = { pnl_usd: 0, roi_pct: 0, fees_usd: 0, volume_usd: 0, trades_count: 0, win_rate_pct: 0, active_days: 0, max_drawdown_usd: 0 };
     const d0 = s.today[c] || empty, dm = s.month[c] || empty, dy = s.year[c] || empty, da = s.all_time[c] || empty;
+    const fmtFeeLine = (obj) => {
+      const f = Number(obj.fees_usd || 0);
+      return `<br>费 <span class="${f > 1e-6 ? 'neg' : 'muted'}">${f > 1e-6 ? fmtUsd(-f, 2) : '$0.00'}</span>`;
+    };
     const fmtSub = (obj) => c === 'vol'
       ? `量 ${fmtUsd(obj.volume_usd, 0)}`
-      : (c === 'mev' ? `${obj.trades_count || 0} 笔成交` : `ROI ${fmtPct(obj.roi_pct)}`);
+      : (c === 'mev' ? `${obj.trades_count || 0} 笔成交` : `ROI ${fmtPct(obj.roi_pct)}${c === 'arb' ? fmtFeeLine(obj) : ''}`);
     return `
       <div class="card cat-card">
         <div class="cat-head">
@@ -930,7 +935,7 @@ function renderSummary(s) {
           <div class="cat-cell">
             <div class="k">累计 (All-Time)</div>
             <div class="v ${pnlCls(da.pnl_usd)}">${fmtSignUsd(da.pnl_usd, 2)}</div>
-            <div class="s">回撤 ${fmtUsd(-da.max_drawdown_usd, 2)}</div>
+            <div class="s">回撤 ${fmtUsd(-da.max_drawdown_usd, 2)}${c === 'arb' ? fmtFeeLine(da) : ''}</div>
           </div>
         </div>
       </div>`;
@@ -1041,7 +1046,8 @@ function renderCharts(data) {
   const barCat = STATE.barCategory;
   document.getElementById('barTitle').textContent = `分周期盈亏柱状图（${CAT_META[barCat].label}）`;
   const totObj = (data.totals && data.totals[barCat]) || {};
-  document.getElementById('barMeta').textContent = `区间合计 ${fmtSignUsd(totObj.pnl_usd || 0, 2)} · 胜率 ${totObj.win_rate_pct || 0}%`;
+  const barFeeMeta = (totObj.fees_usd || 0) > 1e-6 ? ` · 手续费 ${fmtUsd(-totObj.fees_usd, 2)}` : '';
+  document.getElementById('barMeta').textContent = `区间合计 ${fmtSignUsd(totObj.pnl_usd || 0, 2)}${barFeeMeta} · 胜率 ${totObj.win_rate_pct || 0}%`;
 
   const barSvg = document.getElementById('barSvg');
   if (!periods.length) {
@@ -1093,10 +1099,11 @@ function renderCharts(data) {
       btip.style.display = 'block';
       btip.style.left = Math.min(rect.width - 180, Math.max(8, ev.clientX - rect.left + 12)) + 'px';
       btip.style.top = Math.max(8, ev.clientY - rect.top - 10) + 'px';
+      const cFee = Number(c.fees_usd || 0);
       btip.innerHTML = `<b>${p.period} (${CAT_META[barCat].label})</b><br>`
         + `当期 PnL: <b class="${pnlCls(c.pnl_usd)}">${fmtSignUsd(c.pnl_usd, 2)}</b><br>`
         + `当期 ROI: <span class="${pnlCls(c.roi_pct)}">${fmtPct(c.roi_pct)}</span><br>`
-        + `成交量: ${fmtUsd(c.volume_usd, 0)} · 手续费: ${fmtUsd(c.fees_usd, 2)}`;
+        + `成交量: ${fmtUsd(c.volume_usd, 0)} · 手续费: <span class="${cFee > 1e-6 ? 'neg' : 'muted'}">${cFee > 1e-6 ? fmtUsd(-cFee, 2) : '$0.00'}</span>`;
     });
     el.addEventListener('mouseleave', () => { btip.style.display = 'none'; });
   });
@@ -1125,6 +1132,7 @@ function renderTable(data) {
         <td class="num ${pnlCls(p.pnl_usd)}"><b>${fmtSignUsd(p.pnl_usd, 2)}</b></td>
         <td class="num ${pnlCls(p.roi_pct)}">${fmtPct(p.roi_pct)}</td>
         <td class="num ${pnlCls(a.pnl_usd)}">${fmtSignUsd(a.pnl_usd, 2)}</td>
+        <td class="num ${(a.fees_usd || 0) > 1e-6 ? 'neg' : 'muted'}">${(a.fees_usd || 0) > 1e-6 ? fmtUsd(-a.fees_usd, 2) : '--'}</td>
         <td class="num ${pnlCls(v.pnl_usd)}">${fmtSignUsd(v.pnl_usd, 2)}</td>
         <td class="num ${pnlCls(g.pnl_usd)}">${fmtSignUsd(g.pnl_usd, 2)}</td>
         <td class="num ${pnlCls(m.pnl_usd)}">${fmtSignUsd(m.pnl_usd, 2)}</td>
@@ -1134,7 +1142,7 @@ function renderTable(data) {
         <td class="num">${fmtUsd(p.fees_usd, 2)}</td>
         <td class="num"><b>${fmtUsd(p.close_equity_usd, 2)}</b></td>
       </tr>`;
-  }).join('') || '<tr><td colspan="13" class="muted">当前时间范围内暂无记录</td></tr>';
+  }).join('') || '<tr><td colspan="14" class="muted">当前时间范围内暂无记录</td></tr>';
 
   const t = data.totals || {};
   const tp = t.portfolio || {}, ta = t.arb || {}, tv = t.vol || {}, tg = t.grid || {}, tm = t.mev || {};
@@ -1147,6 +1155,7 @@ function renderTable(data) {
       <td class="num ${pnlCls(tp.pnl_usd)}">${fmtSignUsd(tp.pnl_usd || 0, 2)}</td>
       <td class="num ${pnlCls(tp.roi_pct)}">${fmtPct(tp.roi_pct || 0)}</td>
       <td class="num ${pnlCls(ta.pnl_usd)}">${fmtSignUsd(ta.pnl_usd || 0, 2)}</td>
+      <td class="num ${(ta.fees_usd || 0) > 1e-6 ? 'neg' : 'muted'}">${(ta.fees_usd || 0) > 1e-6 ? fmtUsd(-(ta.fees_usd || 0), 2) : '--'}</td>
       <td class="num ${pnlCls(tv.pnl_usd)}">${fmtSignUsd(tv.pnl_usd || 0, 2)}</td>
       <td class="num ${pnlCls(tg.pnl_usd)}">${fmtSignUsd(tg.pnl_usd || 0, 2)}</td>
       <td class="num ${pnlCls(tm.pnl_usd)}">${fmtSignUsd(tm.pnl_usd || 0, 2)}</td>
@@ -1330,13 +1339,20 @@ function renderDailyReport(rep) {
 
   renderDailySparkline(rep);
 
-  // Row 2: Three Services Cards
+  // Row 2: Four Services Cards
   const aEl = document.getElementById('dArbPnl');
   aEl.textContent = fmtSignUsd(arb.pnl_usd || 0, 2);
   aEl.className = 'svc-pnl ' + pnlCls(arb.pnl_usd);
+  const arbFees = Number(arb.fees_usd || 0);
+  const arbOpenFees = Number(arb.open_fees_usd || 0);
+  const arbCloseFees = Number(arb.close_fees_usd || 0);
+  const arbSniperFees = Number(arb.sniper_fees_usd || 0);
+  const arbFeeTip = `当日手续费支出：开仓 ${fmtUsd(-arbOpenFees, 2)} · 平仓 ${fmtUsd(-arbCloseFees, 2)}` +
+    (arbSniperFees > 1e-6 ? ` · 狙击 ${fmtUsd(-arbSniperFees, 2)}` : '');
   document.getElementById('dArbMetrics').innerHTML =
     `<span>已平 <b class="${pnlCls(arb.closed_pnl_usd)}">${fmtSignUsd(arb.closed_pnl_usd || 0, 2)}</b></span>` +
     `<span>在仓浮盈 <b class="${pnlCls(arb.open_mtm_residual_usd)}">${fmtSignUsd(arb.open_mtm_residual_usd || 0, 2)}</b></span>` +
+    `<span title="${escHtml(arbFeeTip)}">手续费 <b class="${arbFees > 1e-6 ? 'neg' : 'muted'}">${arbFees > 1e-6 ? fmtUsd(-arbFees, 2) : '$0.00'}</b></span>` +
     `<span>开 <b>${arb.open_count || 0}</b> / 平 <b>${arb.close_count || 0}</b></span>` +
     `<span>ROI <b class="${pnlCls(arb.roi_pct)}">${fmtPct(arb.roi_pct || 0)}</b></span>`;
   renderServiceSources('dArbSources', arb.sources, '当日无套利平仓或显著波动');

@@ -364,9 +364,10 @@ def format_daily_digest(report: dict) -> str:
     lines.append(f"真实净收益: ${pnl:+,.2f} (ROI {roi:+.2f}%)")
     lines.append("")
     lines.append("四大服务明细:")
+    arb_fees = float(arb.get("fees_usd") or 0.0)
     lines.append(
         f"• 套利: ${float(arb.get('pnl_usd') or 0.0):+.2f} "
-        f"(已平 ${float(arb.get('closed_pnl_usd') or 0.0):+.2f} · 浮盈 ${float(arb.get('open_mtm_residual_usd') or 0.0):+.2f})"
+        f"(已平 ${float(arb.get('closed_pnl_usd') or 0.0):+.2f} · 浮盈 ${float(arb.get('open_mtm_residual_usd') or 0.0):+.2f} · 手续费 -${arb_fees:.2f})"
     )
     lines.append(
         f"• 刷量: ${float(vol.get('pnl_usd') or 0.0):+.2f} "
