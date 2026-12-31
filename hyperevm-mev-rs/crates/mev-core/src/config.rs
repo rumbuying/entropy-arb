@@ -51,6 +51,9 @@ pub struct ExecutionConfig {
     /// Gas limit for HyperLend (Aave V3) flash-liquidations
     #[serde(default = "default_gas_limit_aave")]
     pub gas_limit_aave: u64,
+    /// Gas limit for HypurrFi (Euler V2 EVK + EVC batch) flash-liquidations
+    #[serde(default = "default_gas_limit_euler")]
+    pub gas_limit_euler: u64,
     /// Max live transactions broadcast per rolling 60-second window
     #[serde(default = "default_max_tx_per_minute")]
     pub max_tx_per_minute: usize,
@@ -99,6 +102,9 @@ fn default_gas_limit_morpho() -> u64 {
 fn default_gas_limit_aave() -> u64 {
     1_200_000
 }
+fn default_gas_limit_euler() -> u64 {
+    1_600_000
+}
 fn default_max_tx_per_minute() -> usize {
     5
 }
@@ -129,6 +135,7 @@ impl Default for ExecutionConfig {
             min_priority_fee_gwei: default_min_priority_fee_gwei(),
             gas_limit_morpho: default_gas_limit_morpho(),
             gas_limit_aave: default_gas_limit_aave(),
+            gas_limit_euler: default_gas_limit_euler(),
             max_tx_per_minute: default_max_tx_per_minute(),
             borrower_cooldown_secs: default_borrower_cooldown_secs(),
             trigger_hf_threshold: default_trigger_hf_threshold(),
@@ -155,7 +162,11 @@ pub struct NetworkConfig {
     /// pool metadata refreshes so paid Alchemy RPC is reserved strictly for fast hot-list & execution!
     #[serde(default)]
     pub cold_rpc_url: Option<String>,
-    /// Enable EVM WebSocket `newHeads` subscription (disable on PAYG to save ~$345/mo WSS byte billing!)
+    /// Optional free/public WebSocket URL for zero-CU `eth_subscribe("newHeads")` block wakeups.
+    /// When set alongside `use_evm_ws = true`, takes precedence over paid `ws_env_var`.
+    #[serde(default)]
+    pub cold_ws_url: Option<String>,
+    /// Enable EVM WebSocket `newHeads` subscription (prefer free `cold_ws_url` for $0 CU!)
     #[serde(default = "default_true")]
     pub use_evm_ws: bool,
     /// In liquidation-only mode (empty `eval_sizes_usd`), only refresh DEX pool states periodically
@@ -459,8 +470,10 @@ mod tests {
             .join("../../config/arbitrum.toml");
         let cfg = ShadowConfig::load(&path).expect("config/arbitrum.toml should load cleanly");
         assert_eq!(cfg.network.chain_id, 42161);
-        assert!(!cfg.execution.enabled, "Arbitrum shadow config must keep execution disabled");
-        assert!(cfg.execution.dry_run, "Arbitrum shadow config must keep dry_run=true");
+        assert!(
+            !cfg.execution.enabled || !cfg.execution.liquidator_contract.trim().is_empty(),
+            "enabled Arbitrum config must specify liquidator_contract"
+        );
         let pools = cfg.resolve_pools().expect("all Arbitrum pools should resolve");
         assert!(pools.len() >= 30, "expected >=30 Arbitrum pools, got {}", pools.len());
     }

@@ -66,10 +66,18 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| cfg.network.default_rpc_url.clone());
 
     let evm_ws_url = if cfg.network.use_evm_ws {
-        std::env::var(&cfg.network.ws_env_var)
-            .ok()
-            .map(|s| s.trim().to_string())
+        cfg.network
+            .cold_ws_url
+            .as_deref()
+            .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                std::env::var(&cfg.network.ws_env_var)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
     } else {
         None
     };

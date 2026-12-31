@@ -97,13 +97,13 @@ pub(super) fn checkpoint_path(log: &Path, pool: &[u8; 20]) -> PathBuf {
 }
 
 pub(super) fn validate_log(
-    log: &EthLog, pool: &str, topic: &str, from: u64, to: u64, words: usize,
+    log: &EthLog, pool: &str, topic: &str, from: u64, to: u64, expected_topics: usize, words: usize,
 ) -> Result<(u64, u64)> {
     let block = u64::from_str_radix(log.block_number.trim_start_matches("0x"), 16)?;
     let index = u64::from_str_radix(log.log_index.trim_start_matches("0x"), 16)?;
     ensure!(
         (from..=to).contains(&block) && log.address.eq_ignore_ascii_case(pool)
-        && log.topics.len() == 4 && log.topics[0].eq_ignore_ascii_case(topic)
+        && log.topics.len() == expected_topics && log.topics[0].eq_ignore_ascii_case(topic)
         && log.topics.iter().all(|s| mev_core::abi::parse_bytes32(s).is_ok())
         && mev_core::abi::parse_bytes32(&log.transaction_hash).is_ok()
         && hex::decode(log.data.trim_start_matches("0x"))?.len() == words * 32,

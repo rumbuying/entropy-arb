@@ -152,11 +152,19 @@ pub async fn sync_block_snapshot(
     let (results, rpc_ms) = rpc.multicall3_aggregate3(&calls).await?;
 
     let block_number = read_u64_word(&results[0].return_data, 0)?;
-    let basefee_wei = if results[1].success && results[1].return_data.len() >= 32 {
+    let mut basefee_wei = if results[1].success && results[1].return_data.len() >= 32 {
         read_u64_word(&results[1].return_data, 0).unwrap_or(0)
     } else {
         0
     };
+    // HyperEVM `eth_call` sets the BASEFEE opcode to 0 even when blocks have high baseFeePerGas.
+    if basefee_wei == 0 {
+        if let Ok(bf) = rpc.eth_latest_basefee_wei().await {
+            if bf > 0 {
+                basefee_wei = bf;
+            }
+        }
+    }
 
     let mut pool_states = HashMap::with_capacity(pools.len());
     for (i, p) in pools.iter().enumerate() {

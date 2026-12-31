@@ -30,21 +30,31 @@ pub const SEL_LIQUIDITY: [u8; 4] = [0x1a, 0x68, 0x65, 0x02]; // liquidity()
 pub const SEL_TOKEN0: [u8; 4] = [0x0d, 0xfe, 0x16, 0x81]; // token0()
 pub const SEL_GET_USER_ACCOUNT_DATA: [u8; 4] = [0xbf, 0x92, 0x85, 0x7c]; // getUserAccountData(address)
 pub const SEL_EULER_ACCOUNT_LIQUIDITY: [u8; 4] = [0xa8, 0x24, 0xbf, 0x67]; // accountLiquidity(address,bool)
+pub const SEL_EULER_EVC: [u8; 4] = [0xa7, 0x03, 0x54, 0xa1]; // EVC()
+pub const SEL_EULER_ASSET: [u8; 4] = [0x38, 0xd5, 0x2e, 0x0f]; // asset()
+pub const SEL_EULER_CASH: [u8; 4] = [0x96, 0x1b, 0xe3, 0x91]; // cash()
+pub const SEL_EULER_CHECK_LIQUIDATION: [u8; 4] = [0x88, 0xaa, 0x6f, 0x12]; // checkLiquidation(address,address,address)
+pub const SEL_EULER_CONVERT_TO_ASSETS: [u8; 4] = [0x07, 0xa2, 0xd1, 0x3a]; // convertToAssets(uint256)
+pub const SEL_EVC_GET_COLLATERALS: [u8; 4] = [0xa4, 0xd2, 0x5d, 0x1e]; // getCollaterals(address)
 pub const SEL_MORPHO_ID_TO_MARKET_PARAMS: [u8; 4] = [0x2c, 0x3c, 0x91, 0x57]; // idToMarketParams(bytes32)
 pub const SEL_MORPHO_MARKET: [u8; 4] = [0x5c, 0x60, 0xe3, 0x9a]; // market(bytes32)
 pub const SEL_MORPHO_POSITION: [u8; 4] = [0x93, 0xc5, 0x20, 0x62]; // position(bytes32,address)
 pub const SEL_MORPHO_ORACLE_PRICE: [u8; 4] = [0xa0, 0x35, 0xb1, 0xfe]; // price()
+pub const SEL_MORPHO_IRM_BORROW_RATE_VIEW: [u8; 4] = [0x8c, 0x00, 0xbf, 0x6b]; // borrowRateView(MarketParams,Market)
 pub const SEL_ERC20_SYMBOL: [u8; 4] = [0x95, 0xd8, 0x9b, 0x41]; // symbol()
 pub const SEL_ERC20_DECIMALS: [u8; 4] = [0x31, 0x3c, 0xe5, 0x67]; // decimals()
 pub const SEL_ERC20_BALANCE_OF: [u8; 4] = [0x70, 0xa0, 0x82, 0x31]; // balanceOf(address)
 pub const SEL_AAVE_GET_RESERVES_LIST: [u8; 4] = [0xd1, 0x94, 0x6d, 0xbc]; // getReservesList()
 pub const SEL_AAVE_GET_RESERVE_DATA: [u8; 4] = [0x35, 0xea, 0x6a, 0x75]; // getReserveData(address)
 pub const SEL_AAVE_GET_USER_CONFIGURATION: [u8; 4] = [0x44, 0x17, 0xa5, 0x83]; // getUserConfiguration(address)
+pub const SEL_AAVE_GET_USER_EMODE: [u8; 4] = [0xed, 0xdf, 0x1b, 0x79]; // getUserEMode(address)
 pub const SEL_OWNER: [u8; 4] = [0x8d, 0xa5, 0xcb, 0x5b]; // owner()
 /// HyperLiquidator.liquidateMorpho((address,address,address,address,uint256),address,uint256,uint256,(address,address,bool)[],uint256)
 pub const SEL_LIQUIDATE_MORPHO: [u8; 4] = [0x92, 0xd7, 0x6b, 0x3a];
 /// HyperLiquidator.liquidateAave(address,address,address,uint256,bool,(address,address,bool)[],uint256)
 pub const SEL_LIQUIDATE_AAVE: [u8; 4] = [0x50, 0x71, 0x33, 0xe9];
+/// HyperLiquidator.liquidateEuler(address,address,address,address,uint256,uint256,bool,(address,address,bool)[],uint256)
+pub const SEL_LIQUIDATE_EULER: [u8; 4] = [0x4c, 0x61, 0xa2, 0xe2];
 
 /// Mirrors `HyperLiquidator.SwapStep` struct: `(address pool, address tokenIn, bool zeroForOne)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +88,9 @@ pub const TOPIC_EULER_V2_BORROW: &str =
 /// Repay(address indexed account, uint256 assets)
 pub const TOPIC_EULER_V2_REPAY: &str =
     "0x5c16de4f8b59bd9caf0f49a545f25819a895ed223294290b408242e72a594231";
+/// Liquidate(address indexed liquidator, address indexed violator, address collateral, uint256 repayAssets, uint256 yieldBalance)
+pub const TOPIC_EULER_V2_LIQUIDATE: &str =
+    "0x8246cc71ab01533b5bebc672a636df812f10637ad720797319d5741d5ebb3962";
 
 /// Morpho Blue (Felix) event topic0 hashes (topics[1] = bytes32 marketId, topics[2] = address onBehalf)
 /// Borrow(bytes32 indexed id, address caller, address indexed onBehalf, address indexed receiver, uint256 assets, uint256 shares)
@@ -241,6 +254,41 @@ pub fn encode_liquidate_aave(
     out
 }
 
+/// Encodes `HyperLiquidator.liquidateEuler(address,address,address,address,uint256,uint256,bool,SwapStep[],uint256)`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_liquidate_euler(
+    evc: &[u8; 20],
+    liability_vault: &[u8; 20],
+    collateral_vault: &[u8; 20],
+    violator: &[u8; 20],
+    repay_assets: u128,
+    min_yield_balance: u128,
+    use_morpho_flash_loan: bool,
+    steps: &[SwapStep],
+    min_profit: u128,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 288 + 32 + steps.len() * 96);
+    out.extend_from_slice(&SEL_LIQUIDATE_EULER);
+    // 9 head words (288 bytes = 0x120)
+    out.extend_from_slice(&encode_address_word(evc));
+    out.extend_from_slice(&encode_address_word(liability_vault));
+    out.extend_from_slice(&encode_address_word(collateral_vault));
+    out.extend_from_slice(&encode_address_word(violator));
+    out.extend_from_slice(&encode_u256_u128(repay_assets));
+    out.extend_from_slice(&encode_u256_u128(min_yield_balance));
+    out.extend_from_slice(&encode_u256_u64(u64::from(use_morpho_flash_loan)));
+    out.extend_from_slice(&encode_u256_u64(288));
+    out.extend_from_slice(&encode_u256_u128(min_profit));
+    // Dynamic SwapStep[] tail
+    out.extend_from_slice(&encode_u256_u64(steps.len() as u64));
+    for st in steps {
+        out.extend_from_slice(&encode_address_word(&st.pool));
+        out.extend_from_slice(&encode_address_word(&st.token_in));
+        out.extend_from_slice(&encode_u256_u64(u64::from(st.zero_for_one)));
+    }
+    out
+}
+
 pub fn encode_address_word(addr: &[u8; 20]) -> [u8; 32] {
     let mut word = [0u8; 32];
     word[12..32].copy_from_slice(addr);
@@ -263,6 +311,29 @@ pub fn encode_aave_get_user_configuration(user: &[u8; 20]) -> Vec<u8> {
     out.extend_from_slice(&SEL_AAVE_GET_USER_CONFIGURATION);
     out.extend_from_slice(&encode_address_word(user));
     out
+}
+
+pub fn encode_aave_get_user_emode(user: &[u8; 20]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&SEL_AAVE_GET_USER_EMODE);
+    out.extend_from_slice(&encode_address_word(user));
+    out
+}
+
+/// Checks Aave V3 `UserConfigurationMap` bitmask: bit `reserve_id * 2` is set iff
+/// the user is borrowing `reserve_id`.
+pub fn aave_user_is_borrowing(config_word: &[u8], reserve_id: u16) -> bool {
+    if config_word.len() < 32 {
+        return false;
+    }
+    let bit_idx = (reserve_id as usize).saturating_mul(2);
+    if bit_idx >= 256 {
+        return false;
+    }
+    let byte_from_right = bit_idx / 8;
+    let bit_in_byte = bit_idx % 8;
+    let byte = config_word[31 - byte_from_right];
+    (byte & (1u8 << bit_in_byte)) != 0
 }
 
 /// Checks Aave V3 `UserConfigurationMap` bitmask: bit `reserve_id * 2 + 1` is set iff
@@ -289,6 +360,44 @@ pub fn encode_euler_account_liquidity(user: &[u8; 20], liquidation: bool) -> Vec
     out
 }
 
+pub fn encode_evc_get_collaterals(account: &[u8; 20]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&SEL_EVC_GET_COLLATERALS);
+    out.extend_from_slice(&encode_address_word(account));
+    out
+}
+
+pub fn encode_euler_check_liquidation(
+    liquidator: &[u8; 20],
+    violator: &[u8; 20],
+    collateral_vault: &[u8; 20],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(100);
+    out.extend_from_slice(&SEL_EULER_CHECK_LIQUIDATION);
+    out.extend_from_slice(&encode_address_word(liquidator));
+    out.extend_from_slice(&encode_address_word(violator));
+    out.extend_from_slice(&encode_address_word(collateral_vault));
+    out
+}
+
+pub fn encode_euler_convert_to_assets(shares: u128) -> Vec<u8> {
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&SEL_EULER_CONVERT_TO_ASSETS);
+    out.extend_from_slice(&encode_u256_u128(shares));
+    out
+}
+
+/// Decodes Euler V2 EVK `checkLiquidation(address,address,address)` returning `(maxRepay, maxYield)`.
+pub fn decode_euler_check_liquidation(raw: &[u8]) -> Result<(u128, u128)> {
+    if raw.len() < 64 {
+        return Err(anyhow!(
+            "euler checkLiquidation too short: {} bytes",
+            raw.len()
+        ));
+    }
+    Ok((read_u128_word(raw, 0)?, read_u128_word(raw, 32)?))
+}
+
 pub fn encode_morpho_id_to_market_params(market_id: &[u8; 32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(36);
     out.extend_from_slice(&SEL_MORPHO_ID_TO_MARKET_PARAMS);
@@ -309,6 +418,25 @@ pub fn encode_morpho_position(market_id: &[u8; 32], user: &[u8; 20]) -> Vec<u8> 
     out.extend_from_slice(market_id);
     out.extend_from_slice(&encode_address_word(user));
     out
+}
+
+/// Encodes Morpho IRM `borrowRateView(MarketParams, Market)` using the raw 192-byte `market(id)` output.
+pub fn encode_morpho_borrow_rate_view(
+    mp: &DecodedMorphoMarketParams,
+    market_raw: &[u8],
+) -> Option<Vec<u8>> {
+    if market_raw.len() < 192 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(4 + 160 + 192);
+    out.extend_from_slice(&SEL_MORPHO_IRM_BORROW_RATE_VIEW);
+    out.extend_from_slice(&encode_address_word(&mp.loan_token));
+    out.extend_from_slice(&encode_address_word(&mp.collateral_token));
+    out.extend_from_slice(&encode_address_word(&mp.oracle));
+    out.extend_from_slice(&encode_address_word(&mp.irm));
+    out.extend_from_slice(&encode_u256_u128(mp.lltv_raw));
+    out.extend_from_slice(&market_raw[..192]);
+    Some(out)
 }
 
 /// Encodes Multicall3 `aggregate3((address target, bool allowFailure, bytes callData)[])`.
@@ -945,6 +1073,8 @@ mod tests {
         let w_2100 = encode_u256_u64(0x2100);
         assert!(!aave_user_using_as_collateral(&w_2100, 0)); // WETH not collateral
         assert!(!aave_user_using_as_collateral(&w_2100, 4)); // USDC borrowing only (bit 8, not bit 9)
+        assert!(aave_user_is_borrowing(&w_2100, 4));         // USDC borrowing (bit 8)
+        assert!(!aave_user_is_borrowing(&w_2100, 6));        // cbBTC collateral only
         assert!(aave_user_using_as_collateral(&w_2100, 6));  // cbBTC collateral (bit 13)
 
         let w_2102 = encode_u256_u64(0x2102);
@@ -966,5 +1096,48 @@ mod tests {
         assert_eq!(base.target, mc3);
         assert_eq!(base.call_data, SEL_GET_BLOCK_NUMBER.to_vec());
         assert!(base.allow_failure);
+    }
+
+    #[test]
+    fn test_encode_liquidate_euler_and_helpers() {
+        let evc = [0x10u8; 20];
+        let liab = [0x20u8; 20];
+        let coll = [0x30u8; 20];
+        let violator = [0x40u8; 20];
+        let step = SwapStep {
+            pool: [0x50u8; 20],
+            token_in: [0x60u8; 20],
+            zero_for_one: false,
+        };
+        let cd = encode_liquidate_euler(
+            &evc,
+            &liab,
+            &coll,
+            &violator,
+            1_500_000_000_000_000_000,
+            0,
+            true,
+            &[step],
+            50_000_000_000_000_000,
+        );
+        assert_eq!(&cd[0..4], &SEL_LIQUIDATE_EULER);
+        assert_eq!(cd.len(), 4 + 288 + 32 + 96);
+        assert_eq!(read_address_word(&cd, 4).unwrap(), evc);
+        assert_eq!(read_address_word(&cd, 4 + 32).unwrap(), liab);
+        assert_eq!(read_address_word(&cd, 4 + 64).unwrap(), coll);
+        assert_eq!(read_address_word(&cd, 4 + 96).unwrap(), violator);
+        assert_eq!(read_u128_word(&cd, 4 + 128).unwrap(), 1_500_000_000_000_000_000);
+        assert_eq!(read_u64_word(&cd, 4 + 192).unwrap(), 1); // useMorphoFlashLoan
+        assert_eq!(read_u64_word(&cd, 4 + 224).unwrap(), 288); // steps offset
+        assert_eq!(read_u128_word(&cd, 4 + 256).unwrap(), 50_000_000_000_000_000);
+        assert_eq!(read_u64_word(&cd, 4 + 288).unwrap(), 1); // steps.len()
+
+        let chk = encode_euler_check_liquidation(&evc, &violator, &coll);
+        assert_eq!(chk.len(), 100);
+        assert_eq!(&chk[0..4], &SEL_EULER_CHECK_LIQUIDATION);
+        let mut chk_ret = Vec::new();
+        chk_ret.extend_from_slice(&encode_u256_u128(12345));
+        chk_ret.extend_from_slice(&encode_u256_u128(67890));
+        assert_eq!(decode_euler_check_liquidation(&chk_ret).unwrap(), (12345, 67890));
     }
 }

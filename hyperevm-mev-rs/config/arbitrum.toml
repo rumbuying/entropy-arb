@@ -10,7 +10,8 @@ native_token_symbol = "WETH"
 rpc_env_var = "ARB_RPC_URL"
 ws_env_var = "ARB_WS_URL"
 cold_rpc_url = "https://arb1.arbitrum.io/rpc"
-use_evm_ws = false
+cold_ws_url = "wss://arbitrum-one-rpc.publicnode.com"
+use_evm_ws = true
 pool_refresh_interval_secs = 300
 cold_chunk_delay_ms = 120
 hypercore_enabled = true
@@ -53,7 +54,7 @@ hf_watch_threshold = 1.15
 hf_liq_threshold = 1.00
 default_liq_bonus_bps = 500.0
 liq_swap_slippage_bps = 30.0
-liq_gas_usd = 1.5
+liq_gas_usd = 0.15
 
 [[lending.protocols]]
 name = "Arb-AaveV3"
@@ -61,22 +62,24 @@ kind = "aave_v3"
 pool_address = "0x794a61358D6845594F94dc1DB02A252b5b4814aD"
 flashloan_fee_bps = 0.0
 logs_block_span = 20000
-max_backfill_blocks = 1500000
+max_backfill_blocks = 10000000
 
 # ---------------------------------------------------------------------------
 # Stage 0 Shadow Execution Config (strictly read-only: enabled=false, dry_run=true)
 # Calibrated from 200-sample historical contract replay (2026-12-26-arb-poly-replay).
 # ---------------------------------------------------------------------------
 [execution]
-enabled = false
-dry_run = true
-liquidator_contract = ""
+enabled = true
+dry_run = false
+liquidator_contract = "0xdc7De29ee05519f7a491BFd1b7289027FDA6B5b4"
 morpho_flashloan_address = "0x6c247b1F6182318877311737BaC0844bAa518F5e"
 owner_address = "0x5ba92fbcF76cD31B0eC03490dBc497b0A881186d"
 min_net_profit_usd = 2.0
-max_gas_cost_share_pct = 35.0
-max_priority_fee_gwei = 2.0
-min_priority_fee_gwei = 0.01
+# Arbitrum Nitro uses FCFS + Timeboost (NOT Priority Gas Auction), yet still charges baseFee + tip!
+# Keep priority fee tiny (~0.001-0.005 gwei) so we never burn PGA tips with zero ordering benefit.
+max_gas_cost_share_pct = 20.0
+max_priority_fee_gwei = 0.005
+min_priority_fee_gwei = 0.001
 gas_limit_morpho = 900000
 gas_limit_aave = 2200000
 max_tx_per_minute = 5
@@ -85,7 +88,7 @@ trigger_hf_threshold = 1.0005
 hot_watch_hf_threshold = 1.06
 hot_poll_interval_secs = 10
 min_wallet_gas_warn = 0.005
-telegram_notify_script = ""
+telegram_notify_script = "/root/code/entropy/hyperevm-mev-rs/scripts/tg_notify.py"
 
 # Live HyperCore L1 WS Price Feeds for Sub-100ms Price-Shock Triggers
 [[precompiles]]
@@ -184,6 +187,40 @@ address = "0x912ce59144191c1204e64559fe8253a0e49e6548"
 decimals = 18
 is_stable = false
 hc_symbol = "ARB"
+
+[[tokens]]
+symbol = "weETH"
+address = "0x35751007a407ca6feffe80b3cb397736d2cf4dbe"
+decimals = 18
+is_stable = false
+hc_symbol = "ETH"
+
+[[tokens]]
+symbol = "rsETH"
+address = "0x4186bfc76e2e237523cbc30fd220fe055156b41f"
+decimals = 18
+is_stable = false
+hc_symbol = "ETH"
+
+[[tokens]]
+symbol = "rETH"
+address = "0xec70dcb4a1efa46b8f2d97c310c9c4790ba5ffa8"
+decimals = 18
+is_stable = false
+hc_symbol = "ETH"
+
+[[tokens]]
+symbol = "GHO"
+address = "0x7dff72693f6a4149b17e7c6314655f6a9f7c8b33"
+decimals = 18
+is_stable = true
+
+[[tokens]]
+symbol = "tBTC"
+address = "0x6c84a8f1c29108f47a79964b5fe888d4f4d0de40"
+decimals = 18
+is_stable = false
+hc_symbol = "BTC"
 
 # Verified Top 45 Deep Arbitrum DEX Pools (UniV3 / PancakeV3 / Sushi3 / Algebra)
 [[pools]]
@@ -590,3 +627,103 @@ address = "0x7f580f8a02b759c350e6b8340e7c2d4b8162b6a9"
 token_a = "DAI"
 token_b = "USDT"
 fee_bps = 1.0
+
+# High-TVL Arbitrum Aave V3 LST / GHO / tBTC Routing Pools (verified on-chain)
+[[pools]]
+name = "UNIV3-weETH-WETH-1bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x14353445c8329df76e6f15e9ead18fa2d45a8bb6"
+token_a = "weETH"
+token_b = "WETH"
+fee_bps = 1.0
+
+[[pools]]
+name = "CAMELOT-weETH-WETH-alg"
+dex = "CAMELOT"
+kind = "algebra"
+address = "0x293dfd996d5cd72bed712b0eeab96dbe400c0416"
+token_a = "weETH"
+token_b = "WETH"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-weETH-WETH-30bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0xa169d1ab5c948555954d38700a6cdaa7a4e0c3a0"
+token_a = "weETH"
+token_b = "WETH"
+fee_bps = 30.0
+
+[[pools]]
+name = "UNIV3-rsETH-WETH-1bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x48b0ab72c2591849e678e7d6f272b75ef9b863f7"
+token_a = "rsETH"
+token_b = "WETH"
+fee_bps = 1.0
+
+[[pools]]
+name = "CAMELOT-rsETH-WETH-alg"
+dex = "CAMELOT"
+kind = "algebra"
+address = "0xb355cce5cbaf411bd56e3b092f5aa10a894083ae"
+token_a = "rsETH"
+token_b = "WETH"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-rETH-WETH-5bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x09ba302a3f5ad2bf8853266e271b005a5b3716fe"
+token_a = "rETH"
+token_b = "WETH"
+fee_bps = 5.0
+
+[[pools]]
+name = "PCS3-rETH-WETH-1bp"
+dex = "PCS3"
+kind = "v3"
+address = "0xc75908421566ea77a73b14d9cd0479c568f2b7a7"
+token_a = "rETH"
+token_b = "WETH"
+fee_bps = 1.0
+
+[[pools]]
+name = "UNIV3-GHO-USDC-5bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0xa8ba6d8cfc317a8ba8d71efb185dfa34162ec47e"
+token_a = "GHO"
+token_b = "USDC"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-GHO-USDT-5bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0x68d3f3a31bc4c8fae6325a580fe51fb1632c491e"
+token_a = "GHO"
+token_b = "USDT"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-tBTC-WETH-5bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0xcb198a55e2a88841e855be4eacaad99422416b33"
+token_a = "tBTC"
+token_b = "WETH"
+fee_bps = 5.0
+
+[[pools]]
+name = "UNIV3-tBTC-WBTC-5bp"
+dex = "UNIV3"
+kind = "v3"
+address = "0xe9e6b9aaafaf6816c3364345f6ef745ccfc8660a"
+token_a = "tBTC"
+token_b = "WBTC"
+fee_bps = 5.0

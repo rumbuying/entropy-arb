@@ -1173,6 +1173,7 @@ function renderAll(st) {
     `<span class="chip"><b class="warn-c">未入索引</b> ${rec.not_indexed_borrower || 0}</span>`,
     `<span class="chip"><b>待核实</b> ${rec.needs_review || 0}</span>`,
     `<span class="chip"><b>低于利润门槛</b> ${rec.below_threshold || 0}</span>`,
+    `<span class="chip muted"><b>不可路由市场</b> ${rec.unroutable_market || 0}</span>`,
     `<span class="chip muted"><b>非白名单市场</b> ${rec.not_in_allowlist || 0}</span>`,
   ].join('');
   const clsMap = {
@@ -1182,6 +1183,7 @@ function renderAll(st) {
     small_repayment: ['watch', '小额偿还，原债务待核实'],
     unpriced: ['watch', '缺少估值'],
     below_min_profit: ['watch', '毛利<$2'],
+    unroutable_market: ['hypurrfi', '不可路由市场'],
     not_in_allowlist: ['hypurrfi', '非白名单市场'],
   };
   const recRows = rec.recent || [];

@@ -13,7 +13,7 @@ class CoverageTest(unittest.TestCase):
             log = Path(directory) / "reconcile_8453.jsonl"
             cfg = {"lending": {"protocols": [
                 {"kind": "morpho_blue", "pool_address": "0xAB", "name": "Morpho"},
-                {"kind": "euler_v2", "pool_address": "0xcd", "name": "Monitor"},
+                {"kind": "euler_v2", "pool_address": "0xcd", "name": "EulerVault"},
             ]}}
             old = {"tx_hash": "0x1", "borrower": "a", "market_id": "x",
                    "classification": "missed_in_scope"}
@@ -21,6 +21,7 @@ class CoverageTest(unittest.TestCase):
             other = dict(old, log_index=1, classification="ours_executed")
             log.write_text("".join(json.dumps(r) + "\n" for r in [old, event, other, event]))
             checkpoint = log.with_suffix(".ab.cursor.json")
+            euler_ckpt = log.with_suffix(".cd.cursor.json")
             summary = lambda: _read_reconcile_summary(log, cfg)
             self.assertEqual(summary()["total"], 2)
             self.assertIsNone(summary()["capture_rate_pct"])
@@ -29,10 +30,18 @@ class CoverageTest(unittest.TestCase):
             progress = dict(start_block=101, next_block=151, safe_head=200,
                             updated_ms=int(time.time() * 1000))
             checkpoint.write_text(json.dumps(progress))
+            euler_ckpt.write_text(json.dumps(dict(progress, next_block=201)))
             self.assertEqual(summary()["coverage"][0]["pending_blocks"], 50)
             self.assertIsNone(summary()["capture_rate_pct"])
             progress["next_block"] = 201
             checkpoint.write_text(json.dumps(progress))
+            self.assertEqual(summary()["capture_rate_pct"], 50)
+            # Dust sweep (est_bonus_usd < $2) classified as small_repayment becomes below_threshold (not needs_review)
+            with log.open("a") as f:
+                f.write(json.dumps(dict(old, log_index=9, classification="small_repayment",
+                                        repaid_usd=0.51, est_bonus_usd=0.02)) + "\n")
+            self.assertEqual(summary()["below_threshold"], 1)
+            self.assertEqual(summary()["needs_review"], 0)
             self.assertEqual(summary()["capture_rate_pct"], 50)
             with log.open("a") as f:
                 for idx, usd in [(2, 69.0), (3, 0.0)]:
@@ -40,7 +49,7 @@ class CoverageTest(unittest.TestCase):
                                             repaid_usd=usd)) + "\n")
             self.assertEqual(summary()["needs_review"], 2)
             self.assertIsNone(summary()["capture_rate_pct"])
-            self.assertEqual(summary()["below_threshold"], 0)
+            self.assertEqual(summary()["below_threshold"], 1)
             progress["updated_ms"] -= 700_000
             checkpoint.write_text(json.dumps(progress))
             self.assertIsNone(summary()["capture_rate_pct"])
@@ -145,6 +154,45 @@ class ValidationScorecardTest(unittest.TestCase):
             checkpoint.write_text("{")
             sc_bad = _read_validation_scorecard(exec_log, reconcile_log, cfg)
             self.assertIsNone(sc_bad["overall"]["recognition_rate_pct"])
+
+    def test_unroutable_market_excluded_from_missed_in_scope(self):
+        with tempfile.TemporaryDirectory() as directory:
+            reconcile_log = Path(directory) / "reconcile_999.jsonl"
+            exec_log = Path(directory) / "executions_999.jsonl"
+            cfg = {
+                "network": {"chain_id": 999},
+                "tokens": [{"symbol": "WHYPE"}, {"symbol": "USDT0"}, {"symbol": "USDC"}],
+                "lending": {"protocols": [
+                    {"kind": "morpho_blue", "pool_address": "0xAB", "name": "Felix"},
+                ]},
+            }
+            checkpoint = reconcile_log.with_suffix(".ab.cursor.json")
+            checkpoint.write_text(json.dumps({
+                "start_block": 100, "next_block": 201, "safe_head": 200,
+                "updated_ms": int(time.time() * 1000),
+            }))
+            now_ms = int(time.time() * 1000)
+            rows = [
+                # Legacy unroutable market (hwHLP not in configured tokens) -> reclassified!
+                {"ts_ms": now_ms, "block": 150, "tx_hash": "0x1", "log_index": 3, "protocol": "Felix",
+                 "market_id": "0xm1", "pair": "hwHLP/USDT0", "borrower": "0xb1", "repaid_usd": 772.14,
+                 "classification": "missed_in_scope"},
+                # Explicit new-format unroutable_market
+                {"ts_ms": now_ms, "block": 155, "tx_hash": "0x2", "log_index": 3, "protocol": "Felix",
+                 "market_id": "0xm2", "pair": "FOO/USDT0", "borrower": "0xb2", "repaid_usd": 500.0,
+                 "is_routable": False, "classification": "unroutable_market"},
+                # Routable market -> remains missed_in_scope
+                {"ts_ms": now_ms, "block": 160, "tx_hash": "0x3", "log_index": 3, "protocol": "Felix",
+                 "market_id": "0xm3", "pair": "WHYPE/USDC", "borrower": "0xb3", "repaid_usd": 500.0,
+                 "is_routable": True, "classification": "missed_in_scope"},
+            ]
+            reconcile_log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            rec = _read_reconcile_summary(reconcile_log, cfg)
+            self.assertEqual(rec["unroutable_market"], 2)
+            self.assertEqual(rec["missed_in_scope"], 1)
+            self.assertEqual(rec["in_scope_denominator"], 1)
+            sc = _read_validation_scorecard(exec_log, reconcile_log, cfg)
+            self.assertEqual(sc["observed_opportunities"], 1)
 
 
 if __name__ == "__main__":

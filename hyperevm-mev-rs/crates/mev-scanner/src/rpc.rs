@@ -152,6 +152,26 @@ impl EvmRpcClient {
         Ok((decode_hex_bytes(hex_str)?, ms))
     }
 
+    pub async fn eth_estimate_gas(
+        &self,
+        from: Option<&str>,
+        to: &str,
+        data: &[u8],
+        gas: Option<u64>,
+    ) -> Result<(u64, f64)> {
+        let tx_obj = call_object(from, to, data, gas);
+        let (val, ms) = self.call_raw("eth_estimateGas", json!([tx_obj])).await?;
+        let hex_str = val
+            .as_str()
+            .ok_or_else(|| anyhow!("eth_estimateGas result is not hex"))?;
+        let trimmed = hex_str
+            .trim()
+            .strip_prefix("0x")
+            .or_else(|| hex_str.trim().strip_prefix("0X"))
+            .unwrap_or(hex_str.trim());
+        Ok((u64::from_str_radix(trimmed, 16)?, ms))
+    }
+
     pub async fn eth_get_transaction_count(&self, addr: &str, block_tag: &str) -> Result<u64> {
         let (val, _) = self
             .call_raw("eth_getTransactionCount", json!([addr, block_tag]))
@@ -182,6 +202,26 @@ impl EvmRpcClient {
         Ok(u128::from_str_radix(trimmed, 16)?)
     }
 
+    pub fn rpc_url(&self) -> &str {
+        &self.rpc_url
+    }
+
+    pub async fn eth_latest_basefee_wei(&self) -> Result<u64> {
+        if let Ok((val, _)) = self
+            .call_raw("eth_getBlockByNumber", json!(["latest", false]))
+            .await
+        {
+            if let Some(bf) = parse_hex_u64(val.get("baseFeePerGas").and_then(|v| v.as_str())) {
+                if bf > 0 {
+                    return Ok(bf);
+                }
+            }
+        }
+        let (val, _) = self.call_raw("eth_gasPrice", json!([])).await?;
+        parse_hex_u64(val.as_str())
+            .ok_or_else(|| anyhow!("eth_gasPrice result is not hex"))
+    }
+
     pub async fn eth_send_raw_transaction(&self, raw_tx: &[u8]) -> Result<String> {
         let raw_hex = format!("0x{}", hex::encode(raw_tx));
         let (val, _) = self
@@ -193,9 +233,72 @@ impl EvmRpcClient {
         Ok(hash.to_string())
     }
 
+    /// Races `eth_sendRawTransaction` concurrently across primary RPC and an optional backup RPC
+    /// (e.g. official HyperEVM / Arbitrum sequencer endpoint), returning immediately on the first
+    /// `Ok(tx_hash)` while allowing the secondary request to finish in the background for
+    /// redundant mempool propagation.
+    pub async fn eth_send_raw_transaction_fast(
+        &self,
+        raw_tx: &[u8],
+        backup_rpc: Option<&EvmRpcClient>,
+    ) -> Result<(String, &'static str)> {
+        let Some(backup) = backup_rpc else {
+            let h = self.eth_send_raw_transaction(raw_tx).await?;
+            return Ok((h, "primary"));
+        };
+        let (tx, mut rx) = mpsc::channel::<(&'static str, Result<String>)>(2);
+
+        let primary_cli = self.clone();
+        let primary_bytes = raw_tx.to_vec();
+        let tx_p = tx.clone();
+        tokio::spawn(async move {
+            let res = primary_cli.eth_send_raw_transaction(&primary_bytes).await;
+            let _ = tx_p.send(("primary", res)).await;
+        });
+
+        let backup_cli = backup.clone();
+        let backup_bytes = raw_tx.to_vec();
+        tokio::spawn(async move {
+            let res = backup_cli.eth_send_raw_transaction(&backup_bytes).await;
+            let _ = tx.send(("backup", res)).await;
+        });
+
+        let mut primary_err: Option<anyhow::Error> = None;
+        let mut backup_err: Option<anyhow::Error> = None;
+        for _ in 0..2 {
+            let Some((src, res)) = rx.recv().await else {
+                break;
+            };
+            match res {
+                Ok(hash) => return Ok((hash, src)),
+                Err(e) => {
+                    if src == "primary" {
+                        primary_err = Some(e);
+                    } else {
+                        backup_err = Some(e);
+                    }
+                }
+            }
+        }
+        Err(primary_err
+            .or(backup_err)
+            .unwrap_or_else(|| anyhow!("all broadcast RPC endpoints failed")))
+    }
+
     pub async fn eth_get_transaction_receipt(&self, tx_hash: &str) -> Result<Option<Value>> {
         let (val, _) = self
             .call_raw("eth_getTransactionReceipt", json!([tx_hash]))
+            .await?;
+        if val.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(val))
+        }
+    }
+
+    pub async fn eth_get_transaction_by_hash(&self, tx_hash: &str) -> Result<Option<Value>> {
+        let (val, _) = self
+            .call_raw("eth_getTransactionByHash", json!([tx_hash]))
             .await?;
         if val.is_null() {
             Ok(None)
@@ -256,17 +359,50 @@ impl EvmRpcClient {
     }
 }
 
-/// Optional push-based HyperEVM WebSocket `newHeads` subscriber (for Alchemy WSS or self-hosted node).
+/// Parsed EVM WebSocket `newHeads` block header notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WsBlockHead {
+    pub number: u64,
+    pub base_fee_per_gas: Option<u64>,
+    pub timestamp: Option<u64>,
+}
+
+fn parse_hex_u64(val: Option<&str>) -> Option<u64> {
+    let s = val?.trim();
+    let trimmed = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    u64::from_str_radix(trimmed, 16).ok()
+}
+
+pub fn parse_ws_block_head(v: &Value) -> Option<WsBlockHead> {
+    let res = v.pointer("/params/result")?;
+    let number = parse_hex_u64(res.get("number").and_then(|x| x.as_str()))?;
+    let base_fee_per_gas = parse_hex_u64(res.get("baseFeePerGas").and_then(|x| x.as_str()));
+    let timestamp = parse_hex_u64(res.get("timestamp").and_then(|x| x.as_str()));
+    Some(WsBlockHead {
+        number,
+        base_fee_per_gas,
+        timestamp,
+    })
+}
+
+/// Optional push-based EVM WebSocket `newHeads` subscriber with read-timeout watchdog
+/// and bounded exponential reconnect backoff (supports free PublicNode WSS at $0 CU!).
 pub fn spawn_evm_ws_new_heads(
     ws_url: String,
-    tx: mpsc::Sender<u64>,
+    tx: mpsc::Sender<WsBlockHead>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut backoff_secs = 2u64;
         loop {
-            info!("connecting HyperEVM WSS newHeads stream...");
-            match tokio_tungstenite::connect_async(&ws_url).await {
-                Ok((ws_stream, _)) => {
-                    info!("HyperEVM WSS connected, subscribing to newHeads");
+            info!(ws_url = %ws_url, "connecting EVM WSS newHeads stream...");
+            match tokio::time::timeout(
+                Duration::from_secs(12),
+                tokio_tungstenite::connect_async(&ws_url),
+            )
+            .await
+            {
+                Ok(Ok((ws_stream, _))) => {
+                    info!("EVM WSS connected, subscribing to newHeads");
                     let (mut write, mut read) = ws_stream.split();
                     let sub = json!({
                         "jsonrpc": "2.0",
@@ -275,44 +411,51 @@ pub fn spawn_evm_ws_new_heads(
                         "params": ["newHeads"]
                     });
                     if let Err(e) = write.send(Message::Text(sub.to_string())).await {
-                        warn!("HyperEVM WSS subscribe error: {}", e);
-                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        warn!("EVM WSS subscribe error: {}", e);
+                        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                        backoff_secs = (backoff_secs * 2).min(15);
                         continue;
                     }
-                    while let Some(msg) = read.next().await {
-                        match msg {
-                            Ok(Message::Text(txt)) => {
+                    loop {
+                        match tokio::time::timeout(Duration::from_secs(45), read.next()).await {
+                            Ok(Some(Ok(Message::Text(txt)))) => {
                                 if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                                    if let Some(num_hex) = v
-                                        .pointer("/params/result/number")
-                                        .and_then(|x| x.as_str())
-                                    {
-                                        if let Ok(blk) =
-                                            u64::from_str_radix(num_hex.trim_start_matches("0x"), 16)
-                                        {
-                                            debug!(block = blk, "WSS newHead");
-                                            let _ = tx.try_send(blk);
-                                        }
+                                    if let Some(head) = parse_ws_block_head(&v) {
+                                        backoff_secs = 2;
+                                        debug!(
+                                            block = head.number,
+                                            basefee = ?head.base_fee_per_gas,
+                                            "WSS newHead"
+                                        );
+                                        let _ = tx.try_send(head);
                                     }
                                 }
                             }
-                            Ok(Message::Ping(p)) => {
+                            Ok(Some(Ok(Message::Ping(p)))) => {
                                 let _ = write.send(Message::Pong(p)).await;
                             }
-                            Ok(Message::Close(_)) => break,
-                            Err(e) => {
-                                warn!("HyperEVM WSS read error: {}", e);
+                            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => break,
+                            Ok(Some(Err(e))) => {
+                                warn!("EVM WSS read error: {}", e);
+                                break;
+                            }
+                            Err(_) => {
+                                warn!("EVM WSS idle timeout (45s without message), reconnecting");
                                 break;
                             }
                             _ => {}
                         }
                     }
                 }
-                Err(e) => {
-                    warn!("HyperEVM WSS connect failed: {}", e);
+                Ok(Err(e)) => {
+                    warn!("EVM WSS connect failed: {}", e);
+                }
+                Err(_) => {
+                    warn!("EVM WSS connect timed out");
                 }
             }
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            backoff_secs = (backoff_secs * 2).min(15);
         }
     })
 }
@@ -345,5 +488,23 @@ mod tests {
         assert_eq!(pending.result, Some(Value::Null));
         let missing: JsonRpcResp = serde_json::from_value(json!({})).unwrap();
         assert!(missing.result.is_none());
+    }
+
+    #[test]
+    fn parses_ws_block_head_with_basefee_and_timestamp() {
+        let msg = json!({
+            "method": "eth_subscription",
+            "params": {
+                "result": {
+                    "number": "0x4937001",
+                    "baseFeePerGas": "0x5f5e100",
+                    "timestamp": "0x67710000"
+                }
+            }
+        });
+        let h = parse_ws_block_head(&msg).unwrap();
+        assert_eq!(h.number, 0x4937001);
+        assert_eq!(h.base_fee_per_gas, Some(100_000_000));
+        assert_eq!(h.timestamp, Some(0x67710000));
     }
 }

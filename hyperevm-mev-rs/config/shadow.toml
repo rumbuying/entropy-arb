@@ -105,28 +105,29 @@ logs_block_span = 900
 max_backfill_blocks = 2600000
 
 # ---------------------------------------------------------------------------
-# Stage 1 Atomic Flash-Liquidation Executor (ARMED: Felix + HyperLend)
+# Stage 1 Atomic Flash-Liquidation Executor (ARMED: Felix + HyperLend + HypurrFi Euler V2)
 # ---------------------------------------------------------------------------
 [execution]
 # Master switch for Stage 1 execution
 enabled = true
 # false = real EIP-1559 broadcast after pre-flight eth_call profit verification
 dry_run = false
-liquidator_contract = "0xdc7De29ee05519f7a491BFd1b7289027FDA6B5b4"
+liquidator_contract = "0xDBDC02D8f965f3441D8D058e83bB27187821a405"
 owner_address = "0x5ba92fbcF76cD31B0eC03490dBc497b0A881186d"
 min_net_profit_usd = 2.0
-max_gas_cost_share_pct = 35.0
-max_priority_fee_gwei = 50.0
+max_gas_cost_share_pct = 45.0
+max_priority_fee_gwei = 200.0
 min_priority_fee_gwei = 0.15
 gas_limit_morpho = 750000
 gas_limit_aave = 1200000
+gas_limit_euler = 1200000
 max_tx_per_minute = 5
 borrower_cooldown_secs = 15
 trigger_hf_threshold = 1.0005
 # 15s Alchemy hot-list cadence (~4.5M CU/mo = ~$2.25/mo) + instant <250ms HyperCore shock wakeup!
 hot_watch_hf_threshold = 1.08
 hot_poll_interval_secs = 15
-telegram_notify_script = "/root/.gemini/antigravity-cli/brain/733ae5fd-a8fe-4c2c-ace6-627396c7d7ee/scratch/tg_notify.py"
+telegram_notify_script = "/root/code/entropy/hyperevm-mev-rs/scripts/tg_notify.py"
 
 # ---------------------------------------------------------------------------
 # HyperEVM Read Precompiles (0x0807 oraclePx, 0x080e bbo)
@@ -319,7 +320,7 @@ hc_symbol = "ETH"
 symbol = "hbUSDT"
 address = "0x5e105266db42f78fa814322bce7f388b4c2e61eb"
 decimals = 18
-is_stable = true
+is_stable = false
 
 [[tokens]]
 symbol = "hbHYPE"

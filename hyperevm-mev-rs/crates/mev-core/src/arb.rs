@@ -166,7 +166,21 @@ pub struct ArbOpportunity {
     pub detail: String,
 }
 
+fn is_canonical_hc_anchor(symbol: &str, hc_symbol: &str) -> bool {
+    let s = symbol.trim().to_ascii_uppercase();
+    let h = hc_symbol.trim().to_ascii_uppercase();
+    if s == h || s == format!("W{h}") || s == format!("U{h}") {
+        return true;
+    }
+    // Coinbase 1:1 wrapped assets (cbBTC/cbXRP/cbDOGE/cbZEC/cbHYPE/cbADA) track spot 1:1,
+    // whereas cbETH is a yield-bearing LST (~1.12 ETH) and must derive its price from pools.
+    s == format!("CB{h}") && h != "ETH"
+}
+
 /// Builds USD reference prices for all configured tokens from HyperCore oracle/BBO + on-chain pools.
+/// Yield-bearing LSTs / vault tokens (`wstETH`, `cbETH`, `weETH`, `kHYPE`, `hbUSDT`, etc.) are
+/// derived from the highest-liquidity active pool anchored to a canonical asset rather than being
+/// pinned 1:1 to their underlying `hc_symbol` (which would underprice them by 5-25%).
 pub fn build_usd_prices(
     tokens: &[TokenConfig],
     pools: &[ResolvedPool],
@@ -174,33 +188,85 @@ pub fn build_usd_prices(
     hc_oracles: &HashMap<String, f64>,
 ) -> HashMap<String, f64> {
     let mut prices = HashMap::new();
+    // Pass 1: Seed stablecoins and 1:1 canonical/wrapped HyperCore anchors (never yield-bearing LSTs).
+    for (hc_sym, &px) in hc_oracles {
+        if px > 0.0 && px.is_finite() {
+            prices.entry(hc_sym.clone()).or_insert(px);
+        }
+    }
     for t in tokens {
         if t.is_stable {
             prices.insert(t.symbol.clone(), 1.0);
         } else if let Some(ref hc) = t.hc_symbol {
-            if let Some(&px) = hc_oracles.get(hc) {
-                if px > 0.0 {
-                    prices.insert(t.symbol.clone(), px);
-                    prices.entry(hc.clone()).or_insert(px);
+            if is_canonical_hc_anchor(&t.symbol, hc) {
+                if let Some(&px) = hc_oracles.get(hc) {
+                    if px > 0.0 && px.is_finite() {
+                        prices.insert(t.symbol.clone(), px);
+                        prices.entry(hc.clone()).or_insert(px);
+                    }
                 }
             }
         }
     }
-    // Refine LST / token prices from highest-liquidity pools if anchored to a known USD token
-    for _ in 0..2 {
+    // Pass 2: Derive LSTs & non-anchored tokens from the deepest active pool linked to a known USD token.
+    for _ in 0..3 {
+        let mut best_derived: HashMap<String, (f64, f64)> = HashMap::new();
         for p in pools {
             let Some(st) = states.get(&p.id) else {
                 continue;
             };
+            if st.liquidity <= 0.0 {
+                continue;
+            }
             let p0 = prices.get(&p.token0.symbol).copied();
             let p1 = prices.get(&p.token1.symbol).copied();
             if p0.is_none() {
                 if let Some(u1) = p1 {
-                    prices.insert(p.token0.symbol.clone(), st.price_0_in_1 * u1);
+                    let derived = st.price_0_in_1 * u1;
+                    let depth = st.virtual_res1 * u1;
+                    if derived.is_finite() && derived > 0.0 && depth.is_finite() {
+                        best_derived
+                            .entry(p.token0.symbol.clone())
+                            .and_modify(|cur| {
+                                if depth > cur.0 {
+                                    *cur = (depth, derived);
+                                }
+                            })
+                            .or_insert((depth, derived));
+                    }
                 }
             } else if p1.is_none() {
                 if let Some(u0) = p0 {
-                    prices.insert(p.token1.symbol.clone(), st.price_1_in_0 * u0);
+                    let derived = st.price_1_in_0 * u0;
+                    let depth = st.virtual_res0 * u0;
+                    if derived.is_finite() && derived > 0.0 && depth.is_finite() {
+                        best_derived
+                            .entry(p.token1.symbol.clone())
+                            .and_modify(|cur| {
+                                if depth > cur.0 {
+                                    *cur = (depth, derived);
+                                }
+                            })
+                            .or_insert((depth, derived));
+                    }
+                }
+            }
+        }
+        if best_derived.is_empty() {
+            break;
+        }
+        for (sym, (_depth, px)) in best_derived {
+            prices.insert(sym, px);
+        }
+    }
+    // Pass 3: Fallback to `hc_symbol` oracle only if an LST had no synced active pool.
+    for t in tokens {
+        if !prices.contains_key(&t.symbol) {
+            if let Some(ref hc) = t.hc_symbol {
+                if let Some(&px) = hc_oracles.get(hc) {
+                    if px > 0.0 && px.is_finite() {
+                        prices.insert(t.symbol.clone(), px);
+                    }
                 }
             }
         }
@@ -1044,5 +1110,40 @@ mod tests {
             opps[0].best_net_usd
         );
         assert!(opps[0].detail.contains("hc_l1_usd=$141"));
+    }
+
+    #[test]
+    fn test_build_usd_prices_derives_lst_and_yield_vault_ratios_from_deepest_pool() {
+        let mut weth = tok("WETH", "0x82af49447d8a07e3bd95bd0d56f35241523fbab1", 18, false);
+        weth.hc_symbol = Some("ETH".into());
+        let mut wsteth = tok("wstETH", "0x5979d7b546e38e414f7e9822514be443a4800529", 18, false);
+        wsteth.hc_symbol = Some("ETH".into());
+        let mut reth = tok("rETH", "0xec70dcb4a1efa46b8f2d97c310c9c4790ba5ffa8", 18, false);
+        reth.hc_symbol = Some("ETH".into());
+        let usdt0 = tok("USDT0", "0xb8ce59fc3717ada4c02eadf9682a9e934f625ebb", 6, true);
+        let hbusdt = tok("hbUSDT", "0x5e105266db42f78fa814322bce7f388b4c2e61eb", 18, false);
+
+        // Pool 0 (shallow stale): 1 wstETH = 1.05 WETH; Pool 1 (deep): 1 wstETH = 1.25 WETH
+        let p_shallow = mk_pool(0, "wstETH-WETH-shallow", wsteth.clone(), weth.clone(), 30.0);
+        let p_deep = mk_pool(1, "wstETH-WETH-deep", wsteth.clone(), weth.clone(), 1.0);
+        // Pool 2: 1 hbUSDT = 1.13 USDT0
+        let p_hb = mk_pool(2, "hbUSDT-USDT0-1bp", hbusdt.clone(), usdt0.clone(), 1.0);
+        let pools = vec![p_shallow.clone(), p_deep.clone(), p_hb.clone()];
+
+        let mut states = HashMap::new();
+        states.insert(0, mk_state(&p_shallow, 1.05, 10.0));
+        states.insert(1, mk_state(&p_deep, 1.25, 5_000.0));
+        states.insert(2, mk_state(&p_hb, 1.13, 1_000_000.0));
+
+        let hc = HashMap::from([("ETH".to_string(), 2000.0)]);
+        let prices = build_usd_prices(&[weth, wsteth, reth, usdt0, hbusdt], &pools, &states, &hc);
+
+        assert!((prices["WETH"] - 2000.0).abs() < 1e-6);
+        // Must pick deep pool 1.25 * 2000 = $2500 (NOT 1.0 * $2000 and NOT shallow $2100)!
+        assert!((prices["wstETH"] - 2500.0).abs() < 1.0, "got {}", prices["wstETH"]);
+        // Yield-bearing vault token derived from USDT0 pool ($1.13)
+        assert!((prices["hbUSDT"] - 1.13).abs() < 1e-3, "got {}", prices["hbUSDT"]);
+        // Unpooled LST cleanly falls back to ETH oracle ($2000)
+        assert!((prices["rETH"] - 2000.0).abs() < 1e-6);
     }
 }

@@ -33,6 +33,23 @@ pub struct AccruedMarket {
     assets: u128,
     shares: u128,
     price: U256,
+    market_raw: [u8; 192],
+}
+
+/// Estimates seconds until pure interest accrual pushes a healthy Morpho position (`hf >= 1.0`)
+/// below `1.0`, given `borrow_rate_per_sec` (continuous WAD rate per second, i.e. raw / 1e18).
+pub fn eta_to_liquidation_secs(hf: f64, borrow_rate_per_sec: f64) -> Option<f64> {
+    if !hf.is_finite()
+        || !borrow_rate_per_sec.is_finite()
+        || borrow_rate_per_sec <= 0.0
+        || hf < 1.0
+    {
+        return None;
+    }
+    if hf == 1.0 {
+        return Some(0.0);
+    }
+    Some(hf.ln() / borrow_rate_per_sec)
 }
 
 impl AccruedMarket {
@@ -44,11 +61,18 @@ impl AccruedMarket {
         ensure!(market.len() == 192 && price.len() == 32, "invalid market or price");
         let price = U256::from_be_slice(price);
         ensure!(price != U256::ZERO, "zero oracle price");
+        let mut market_raw = [0u8; 192];
+        market_raw.copy_from_slice(market);
         Ok(Self {
             assets: read_u128_word(market, 64)?,
             shares: read_u128_word(market, 96)?,
             price,
+            market_raw,
         })
+    }
+
+    pub fn market_raw(&self) -> &[u8; 192] {
+        &self.market_raw
     }
 
     /// Returns raw debt, collateral value in loan units and HF. Keep the exact
@@ -95,7 +119,7 @@ mod tests {
     #[test]
     fn virtual_shares_and_rounding_match_health_boundary() {
         let wad = 10u128.pow(18);
-        let market = AccruedMarket { assets: 100, shares: 1_000_000, price: U256::from(wad * wad) };
+        let market = AccruedMarket { assets: 100, shares: 1_000_000, price: U256::from(wad * wad), market_raw: [0; 192] };
         // 101 * 1,000,000 / 2,000,000 rounds up to 51.
         let (debt, _, hf) = market.health(&position(1_000_000, 101), wad / 2).unwrap();
         assert_eq!(debt, 51.0);
@@ -107,10 +131,21 @@ mod tests {
     fn one_raw_unit_shortfall_survives_float_conversion() {
         let assets = 10u128.pow(22);
         let shares = assets * 1_000_000;
-        let market = AccruedMarket { assets, shares, price: U256::from(10u128.pow(36)) };
+        let market = AccruedMarket { assets, shares, price: U256::from(10u128.pow(36)), market_raw: [0; 192] };
         let hf = |c| market.health(&position(shares, c), 500_000_000_000_000_000).unwrap().2;
         assert_eq!(hf(assets * 2), 1.0);
         assert!(hf(assets * 2 - 1) < 1.0);
+    }
+
+    #[test]
+    fn interest_eta_predicts_high_apr_crossing() {
+        // 346.27% APR -> ~1.098e-7 per second: 0.001% headroom (HF=1.00001) crosses in ~91s
+        let rate = 109_800_478_456f64 / 1e18;
+        let eta = eta_to_liquidation_secs(1.00001, rate).unwrap();
+        assert!(eta > 85.0 && eta < 96.0, "unexpected eta={eta}");
+        assert_eq!(eta_to_liquidation_secs(1.0, rate), Some(0.0));
+        assert_eq!(eta_to_liquidation_secs(0.9999, rate), None);
+        assert_eq!(eta_to_liquidation_secs(1.01, 0.0), None);
     }
 
     #[test]

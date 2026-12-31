@@ -81,7 +81,7 @@ CHAINS = {
         "executions_path": ROOT / "logs" / "executions_42161.jsonl",
         "service": "arbitrum-mev-shadow.service",
         "rpc_env": "ARB_RPC_URL",
-        "deploy_block": 0,
+        "deploy_block": 537746020,
         "native_fallback_px": 1600.0,
         "log_chunk_span": 20_000,
     },
@@ -363,8 +363,8 @@ def _proto_group(proto: str) -> str:
 
 
 def _is_executable_proto(proto: str) -> bool:
-    """Euler V2 (HypurrFi) is monitor-only; Aave V3 and Morpho Blue are executable."""
-    return not proto.startswith("HypurrFi")
+    """Aave V3, Morpho Blue, and Euler V2 (HypurrFi) are all live-executable via HyperLiquidator."""
+    return bool(proto)
 
 
 def _asset_family(sym: str) -> str:
@@ -396,7 +396,7 @@ def _audit_coverage(path: Path, cfg: dict) -> list[dict]:
     coverage = []
     now_ms = int(time.time() * 1000)
     for proto in cfg.get("lending", {}).get("protocols", []):
-        if proto.get("kind", "aave_v3") not in ("morpho_blue", "aave_v3"):
+        if proto.get("kind", "aave_v3") not in ("morpho_blue", "aave_v3", "euler_v2"):
             continue
         pool = proto["pool_address"].lower().removeprefix("0x")
         checkpoint = path.with_suffix(f".{pool}.cursor.json")
@@ -417,8 +417,13 @@ def _audit_coverage(path: Path, cfg: dict) -> list[dict]:
     return coverage
 
 
-def _load_dedup_reconcile_items(path: Path) -> list[dict]:
+def _load_dedup_reconcile_items(path: Path, cfg: dict | None = None) -> list[dict]:
     rows = _tail_jsonl(path, max_bytes=1_600_000)
+    configured_syms = {
+        str(t.get("symbol", "")).strip().lower()
+        for t in (cfg or {}).get("tokens", [])
+        if str(t.get("symbol", "")).strip()
+    }
     # After a crash a page can be replayed. Keep distinct events from the
     # same transaction, and replace legacy records when indexed events exist.
     dedup = {}
@@ -428,6 +433,23 @@ def _load_dedup_reconcile_items(path: Path) -> list[dict]:
         # the ledger but do not present that inference as a verified exclusion.
         if r.get("classification") == "below_min_debt":
             r["classification"] = "small_repayment" if r.get("repaid_usd") else "unpriced"
+        # Dust repayments whose verified liquidation bonus is strictly below our $2 min profit
+        # guardrail (e.g. $0.0002-$30 sweeps) are below_min_profit rather than needs_review.
+        if r.get("classification") == "small_repayment" and r.get("est_bonus_usd") is not None:
+            try:
+                if float(r.get("est_bonus_usd")) < 2.0:
+                    r["classification"] = "below_min_profit"
+            except (TypeError, ValueError):
+                pass
+        # Legacy records predating is_routable classified unconfigured-token markets
+        # (e.g. Felix hwHLP/USDT0) as missed_in_scope even though the scanner skips them.
+        if configured_syms and r.get("is_routable") is None and r.get("classification") in ("missed_in_scope", "unpriced"):
+            pair = str(r.get("pair") or "")
+            if "/" in pair and not pair.startswith("mkt:"):
+                c_sym, l_sym = [p.strip().lower() for p in pair.split("/", 1)]
+                if c_sym and l_sym and (c_sym not in configured_syms or l_sym not in configured_syms):
+                    r["classification"] = "unroutable_market"
+                    r["is_routable"] = False
         tx = str(r.get("tx_hash", "")).lower()
         legacy = (tx, str(r.get("borrower", "")).lower(),
                   str(r.get("market_id") or r.get("pair") or "").lower())
@@ -443,7 +465,7 @@ def _load_dedup_reconcile_items(path: Path) -> list[dict]:
 def _read_reconcile_summary(path: Path, cfg: dict) -> dict:
     coverage = _audit_coverage(path, cfg)
     complete = bool(coverage) and all(c["state"] == "ok" for c in coverage)
-    items = _load_dedup_reconcile_items(path)
+    items = _load_dedup_reconcile_items(path, cfg)
     counts = {
         "ours_executed": 0,
         "missed_in_scope": 0,
@@ -451,6 +473,7 @@ def _read_reconcile_summary(path: Path, cfg: dict) -> dict:
         "below_threshold": 0,
         "needs_review": 0,
         "not_in_allowlist": 0,
+        "unroutable_market": 0,
     }
     for x in items:
         c = str(x.get("classification", ""))
@@ -466,6 +489,8 @@ def _read_reconcile_summary(path: Path, cfg: dict) -> dict:
             counts["below_threshold"] += 1
         elif c == "not_in_allowlist":
             counts["not_in_allowlist"] += 1
+        elif c == "unroutable_market":
+            counts["unroutable_market"] += 1
     denom = counts["ours_executed"] + counts["missed_in_scope"] + counts["not_indexed_borrower"]
     return {
         "total": len(items),
@@ -497,12 +522,12 @@ def _read_validation_scorecard(
 ) -> dict:
     """Compute Phase-1 observation scorecard strictly following plan.md acceptance metrics."""
     rec = reconcile_summary if reconcile_summary is not None else _read_reconcile_summary(reconcile_path, cfg)
-    rec_items = _load_dedup_reconcile_items(reconcile_path)
+    rec_items = _load_dedup_reconcile_items(reconcile_path, cfg)
     exec_rows = _tail_jsonl(exec_path, max_bytes=2_000_000)
 
     chain_id = int(cfg.get("network", {}).get("chain_id", 8453) or 8453)
-    # Consecutive-block merge window (~60s: 300 blocks on Base 200ms, 60 blocks on HyperEVM 1s)
-    merge_block_span = 300 if chain_id == 8453 else 60
+    # Consecutive-block merge window (~60s: 300 blocks on Base/Arb 200-250ms, 60 blocks on HyperEVM 1s)
+    merge_block_span = 300 if chain_id in (8453, 42161) else 60
 
     sim_attempts: list[dict] = []
     receipts_by_tx: dict[str, dict] = {}
@@ -530,7 +555,7 @@ def _read_validation_scorecard(
         ts_ms = int(a.get("ts_ms", 0) or 0)
         hr_bucket = ts_ms // 3_600_000 if ts_ms > 0 else 0
         trig = str(a.get("trigger_source") or "unknown")
-        if trig in ("shock_immediate", "shock_burst") and hr_bucket > 0:
+        if trig in ("shock_immediate", "shock_burst", "ws_shock_head") and hr_bucket > 0:
             shock_hours.add(hr_bucket)
 
         bor = str(a.get("borrower", "")).lower()
@@ -741,7 +766,17 @@ def _read_validation_scorecard(
     peak = _summarize_period("peak")
     quiet = _summarize_period("quiet")
 
-    trigger_order = ("shock_immediate", "shock_burst", "critical_1s", "periodic_hot", "cold_sweep")
+    trigger_order = (
+        "shock_immediate",
+        "ws_shock_head",
+        "shock_burst",
+        "ws_eta_head",
+        "eta_imminent",
+        "ws_critical_head",
+        "critical_1s",
+        "periodic_hot",
+        "cold_sweep",
+    )
     triggers_out = []
     for k in list(trigger_order) + [x for x in sorted(trigger_stats) if x not in trigger_order]:
         if k not in trigger_stats:
@@ -1166,7 +1201,9 @@ def _fetch_onchain_state_blocking(chain_def: dict, cfg: dict, native_px: float) 
                         if len(topics) < 3 or len(data_bytes) < 160:
                             continue
                         proto_kind = int(topics[1], 16)
-                        proto_name = "Morpho Blue" if proto_kind == 1 else "Aave V3"
+                        proto_name = {1: "Morpho Blue", 2: "Aave V3", 3: "Euler V2"}.get(
+                            proto_kind, f"Protocol#{proto_kind}"
+                        )
                         borrower = "0x" + topics[2][-40:].lower()
                         coll_addr = "0x" + data_bytes[12:32].hex()
                         debt_addr = "0x" + data_bytes[44:64].hex()

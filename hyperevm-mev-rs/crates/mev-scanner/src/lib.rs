@@ -24,7 +24,7 @@ use crate::executor::LiquidationExecutor;
 use crate::hypercore_ws::{spawn_hypercore_ws, HyperCoreFeedState};
 use crate::lending_sync::LendingScanner;
 use crate::pool_sync::{sync_block_snapshot, verify_pool_token0_ordering};
-use crate::rpc::{spawn_evm_ws_new_heads, EvmRpcClient};
+use crate::rpc::{spawn_evm_ws_new_heads, EvmRpcClient, WsBlockHead};
 use crate::telemetry::ShadowTelemetry;
 
 pub async fn run_shadow_scanner(
@@ -79,6 +79,9 @@ pub async fn run_shadow_scanner(
         .as_deref()
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
+    if cold_rpc.rpc_url() != rpc.rpc_url() {
+        executor.set_backup_broadcast_rpc(cold_rpc.clone());
+    }
     let lean_liq_only =
         cfg.scanner.eval_sizes_usd.is_empty() && cfg.network.pool_refresh_interval_secs > 0;
     info!(
@@ -92,12 +95,15 @@ pub async fn run_shadow_scanner(
         "initialized RPC split & CU-saving cadence"
     );
 
-    // 1. One-time startup verification of pool token0 ordering + Aave reserves pre-warm (on free cold_rpc)
+    // 1. One-time startup verification of pool token0 ordering + Aave/Euler metadata pre-warm (on free cold_rpc)
     //    + HyperLiquidator owner/balance (on fast rpc)
     verify_pool_token0_ordering(&cold_rpc, &pools).await?;
     executor.startup_verify(&rpc).await?;
     executor
         .prewarm_aave_reserves(&cold_rpc, &cfg.lending.protocols)
+        .await;
+    executor
+        .prewarm_euler_vaults(&cold_rpc, &cfg.lending.protocols)
         .await;
 
     // 2. Spawn live HyperCore L1 WebSocket BBO streamer when enabled (6-8ms RTT from Tokyo, $0 RPC cost!)
@@ -112,8 +118,8 @@ pub async fn run_shadow_scanner(
         None
     };
 
-    // 3. Optional EVM WSS newHeads push trigger (disabled when `use_evm_ws = false` to save PAYG WSS CU!)
-    let mut ws_head_rx: Option<mpsc::Receiver<u64>> = if let Some(ws_url) = evm_ws_url {
+    // 3. Optional EVM WSS newHeads push trigger (uses free `cold_ws_url` at $0 Alchemy CU!)
+    let mut ws_head_rx: Option<mpsc::Receiver<WsBlockHead>> = if let Some(ws_url) = evm_ws_url {
         let (tx, rx) = mpsc::channel(64);
         let _ws_handle = spawn_evm_ws_new_heads(ws_url, tx);
         Some(rx)
@@ -173,22 +179,48 @@ pub async fn run_shadow_scanner(
             }
         }
 
-        // Trigger on either WSS newHead or lightweight local timer (pure RAM when lean_liq_only!)
+        // Trigger on either WSS newHead or lightweight local timer (pure RAM when lean_liq_only!).
+        // Never block longer than `poll_dur` (250ms) so HyperCore WS shocks always preempt promptly.
+        let mut ws_latest_head: Option<WsBlockHead> = None;
         let should_exit = tokio::select! {
             _ = tokio::signal::ctrl_c() => true,
-            _ = async {
+            head_opt = async {
                 if let Some(rx) = ws_head_rx.as_mut() {
-                    let _ = tokio::time::timeout(Duration::from_millis(cfg.network.poll_interval_ms.max(3000)), rx.recv()).await;
-                    while rx.try_recv().is_ok() {}
+                    if let Ok(Some(mut latest)) = tokio::time::timeout(poll_dur, rx.recv()).await {
+                        while let Ok(newer) = rx.try_recv() {
+                            if newer.number >= latest.number {
+                                latest = newer;
+                            }
+                        }
+                        Some(latest)
+                    } else {
+                        None
+                    }
                 } else {
                     tokio::time::sleep(poll_dur).await;
+                    None
                 }
-            } => false,
+            } => {
+                ws_latest_head = head_opt;
+                false
+            }
         };
         if should_exit {
             info!("shutdown signal received, flushing shadow telemetry...");
             break;
         }
+        let ws_new_head = if let Some(h) = ws_latest_head {
+            let is_new = h.number > last_synced_block;
+            last_synced_block = last_synced_block.max(h.number);
+            if let Some(bf) = h.base_fee_per_gas {
+                if bf > 0 {
+                    last_basefee_wei = bf;
+                }
+            }
+            is_new
+        } else {
+            false
+        };
 
         // Sync DEX pools every block ONLY when Track A is enabled; in lean liquidation-only mode,
         // refresh pools every `pool_refresh_interval_secs` on FREE `cold_rpc` (+ on-demand on fast `rpc` right before execution!).
@@ -341,6 +373,7 @@ pub async fn run_shadow_scanner(
                     &rpc,
                     &cold_rpc,
                     last_synced_block,
+                    ws_new_head,
                     &shocked_assets,
                     &usd_prices,
                     cfg.execution.trigger_hf_threshold,
@@ -356,7 +389,9 @@ pub async fn run_shadow_scanner(
                         last_synced_block = last_synced_block.max(b);
                     }
                     if let Some(bf) = outcome.hot_basefee_wei {
-                        last_basefee_wei = bf;
+                        if bf > 0 {
+                            last_basefee_wei = bf;
+                        }
                     }
                     if lean_liq_only {
                         if let Some(ms) = outcome.hot_rpc_ms {

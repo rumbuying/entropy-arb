@@ -12,7 +12,8 @@ ws_env_var = "BASE_WS_URL"
 # - Free public cold_rpc handles background full sweeps, eth_getLogs, and 5m pool metadata ($0 Alchemy CU!)
 # - Paid Alchemy RPC reserved strictly for fast 10s hot-list + instant HyperCore shock scans + HF < 1.0 execution (~$3.4/mo!)
 cold_rpc_url = "https://base-rpc.publicnode.com"
-use_evm_ws = false
+cold_ws_url = "wss://base-rpc.publicnode.com"
+use_evm_ws = true
 pool_refresh_interval_secs = 300
 cold_chunk_delay_ms = 80
 hypercore_enabled = true
@@ -99,7 +100,7 @@ kind = "aave_v3"
 pool_address = "0xA238Dd80C259a72e81d7e4664a9801593F98d1c5"
 flashloan_fee_bps = 0.0
 logs_block_span = 20000
-max_backfill_blocks = 800000
+max_backfill_blocks = 15000000
 
 # ---------------------------------------------------------------------------
 # Stage 1 Execution Config for Base Mainnet (armed once ETH lands & contract deployed)
@@ -107,12 +108,13 @@ max_backfill_blocks = 800000
 [execution]
 enabled = true
 dry_run = false
-liquidator_contract = "0x77f3181F782188e6Ccd7E1400c97CF3696Ae822A"
+liquidator_contract = "0xF9c49D7B3DB1604f1d64324Fda68A0a84c6c0C23"
 owner_address = "0x5ba92fbcF76cD31B0eC03490dBc497b0A881186d"
 min_net_profit_usd = 2.0
-max_gas_cost_share_pct = 35.0
-# Safe cap for ~$10 initial Base ETH gas budget (~$3.50 max tip per tx; raise once topped up)
-max_priority_fee_gwei = 2.0
+max_gas_cost_share_pct = 45.0
+# Dynamic profit-tiered cap: small profits stay <=35% share; larger liquidations can beat 25+ gwei whale competitors
+# (auto-clamped to live wallet ETH balance in executor; keep >=0.08 ETH on Base wallet to unlock full 60 gwei)
+max_priority_fee_gwei = 60.0
 min_priority_fee_gwei = 0.02
 gas_limit_morpho = 700000
 gas_limit_aave = 1150000
@@ -123,7 +125,7 @@ hot_watch_hf_threshold = 1.06
 # 10s Alchemy hot-list cadence (~6.7M CU/mo = ~$3.37/mo) + instant 0ms HyperCore shock wakeup!
 hot_poll_interval_secs = 10
 min_wallet_gas_warn = 0.0008
-telegram_notify_script = "/root/.gemini/antigravity-cli/brain/733ae5fd-a8fe-4c2c-ace6-627396c7d7ee/scratch/tg_notify.py"
+telegram_notify_script = "/root/code/entropy/hyperevm-mev-rs/scripts/tg_notify.py"
 
 # ---------------------------------------------------------------------------
 # Live HyperCore L1 WS Price Feeds for Sub-100ms Base Price-Shock Triggers
@@ -315,6 +317,25 @@ address = "0x63706e401c06ac8513145b7687a14804d17f814b"
 decimals = 18
 is_stable = false
 hc_symbol = "AAVE"
+
+[[tokens]]
+symbol = "GHO"
+address = "0x6bb7a212910682dcfdbd5bcbb3e28fb4e8da10ee"
+decimals = 18
+is_stable = true
+
+[[tokens]]
+symbol = "USDbC"
+address = "0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca"
+decimals = 6
+is_stable = true
+
+[[tokens]]
+symbol = "wrsETH"
+address = "0xedfa23602d0ec14714057867a78d01e94176bea0"
+decimals = 18
+is_stable = false
+hc_symbol = "ETH"
 
 # ---------------------------------------------------------------------------
 # Verified Deep Base Mainnet Pools (Uniswap V3 + Aerodrome Slipstream)
@@ -660,4 +681,41 @@ kind = "v3"
 address = "0x2e86514cfd61fb19c5cf2b879d536d273d6e693d"
 token_a = "WETH"
 token_b = "AAVE"
+fee_bps = 30.0
+
+# Verified Base Aave V3 GHO / USDbC / wrsETH Routing Pools
+[[pools]]
+name = "UNIV3-GHO-USDC-30bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0xbaf56aed39b4583c526971ab51f8f2d4d8e59eb7"
+token_a = "GHO"
+token_b = "USDC"
+fee_bps = 30.0
+
+[[pools]]
+name = "UNIV3-USDbC-WETH-5bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0x4c36388be6f416a29c8d8eee81c771ce6be14b18"
+token_a = "USDbC"
+token_b = "WETH"
+fee_bps = 5.0
+
+[[pools]]
+name = "AERO-USDbC-USDC-1bp"
+dex = "AeroSlipstream"
+kind = "v3"
+address = "0x98c7a2338336d2d354663246f64676009c7bda97"
+token_a = "USDbC"
+token_b = "USDC"
+fee_bps = 1.0
+
+[[pools]]
+name = "UNIV3-wrsETH-WETH-30bp"
+dex = "UniswapV3"
+kind = "v3"
+address = "0x16e25facba67a40da3436ab9e2e00c30dab0dd97"
+token_a = "wrsETH"
+token_b = "WETH"
 fee_bps = 30.0
