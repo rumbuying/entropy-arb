@@ -412,6 +412,7 @@ def format_daily_digest(report: dict) -> str:
         "ondo": "Ondo",
         "mev-hyperevm": "HyperEVM-清算",
         "mev-base": "Base-清算",
+        "mev-arbitrum": "Arbitrum-清算",
     }
     venues = report.get("venues") or []
     if venues:
@@ -589,11 +590,12 @@ _LOW_GAS_LAST_SENT: dict[str, float] = {}
 _LOW_GAS_THRESHOLDS = {
     "hyperevm": (0.15, "HYPE"),
     "base": (0.0008, "ETH"),
+    "arbitrum": (0.001, "ETH"),
 }
 
 
 def maybe_alert_mev_low_gas() -> None:
-    """Check HyperEVM + Base hot wallet gas balances and push TG alert if below threshold (6h cooldown)."""
+    """Check HyperEVM + Base + Arbitrum hot wallet gas balances and push TG alert if below threshold (6h cooldown)."""
     if not load_telegram_credentials() or not is_telegram_rule_enabled("mev.low_gas"):
         return
     try:

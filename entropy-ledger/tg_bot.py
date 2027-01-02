@@ -41,14 +41,15 @@ SHORT_VENUE = {
     "ondo": "Ondo",
     "mev-hyperevm": "HyperEVM-清算",
     "mev-base": "Base-清算",
+    "mev-arbitrum": "Arbitrum-清算",
 }
 
 BOT_COMMANDS = [
-    {"command": "today", "description": "今日实时盈利与四大服务明细"},
+    {"command": "today", "description": "今日实时盈利与各大服务明细"},
     {"command": "yesterday", "description": "昨日完整复盘日报"},
     {"command": "summary", "description": "总资产、本月/今年累计与全资金池余额"},
-    {"command": "pos", "description": "套利Carry、刷量、网格与双链清算概览"},
-    {"command": "mev", "description": "HyperEVM + Base 双链清算实时状态"},
+    {"command": "pos", "description": "套利Carry、刷量、网格与多链清算概览"},
+    {"command": "mev", "description": "HyperEVM / Base / Arbitrum 多链清算实时状态"},
     {"command": "health", "description": "全部服务健康度、空闲保证金与Gas余额"},
     {"command": "day", "description": "查指定日期复盘 (例: /day 2026-12-19)"},
     {"command": "help", "description": "显示全部查询指令"},
@@ -224,10 +225,10 @@ def format_mev_reply(mev_overview: dict | None, public_url: str) -> str:
     mev_url = public_url.replace("/ledger/", "/mev/") if "/ledger/" in public_url else public_url
     if not isinstance(mev_overview, dict) or not mev_overview:
         return "⚡ 【链上闪电清算】⚠️ 无法连接 hyperevm-mev-web (9103)"
-    lines = ["⚡ Entropy 双链闪电清算状态 (HyperEVM + Base)"]
+    lines = ["⚡ Entropy 多链闪电清算状态 (HyperEVM + Base + Arbitrum)"]
     tot_claim = 0.0
     tot_liqs = 0
-    for k in ("hyperevm", "base"):
+    for k in ("hyperevm", "base", "arbitrum"):
         c = mev_overview.get(k)
         if not isinstance(c, dict):
             continue
@@ -244,7 +245,7 @@ def format_mev_reply(mev_overview: dict | None, public_url: str) -> str:
         lines.append(f"• 合约可提: ${float(c.get('claimable_usd') or 0.0):.2f} ({int(c.get('liquidations_count') or 0)} 笔成交)")
         lines.append(f"• 热钱包 Gas: {w_nat:.5f} {sym} (${w_usd:.2f}) · RPC P50 {float(c.get('rpc_p50_ms') or 0.0):.1f}ms")
         lines.append(f"• 盯盘: {int(c.get('active_debt_borrowers') or 0)} 负债 · {int(c.get('hot_count') or 0)} 高危 · {hf_s}")
-    lines.extend(["", f"双链合计: 可提取 ${tot_claim:.2f} · 累计 {tot_liqs} 笔成交", f"清算控制台: {mev_url}"])
+    lines.extend(["", f"多链合计: 可提取 ${tot_claim:.2f} · 累计 {tot_liqs} 笔成交", f"清算控制台: {mev_url}"])
     return "\n".join(lines)
 
 
@@ -346,7 +347,7 @@ def format_positions_reply(
         tot_claim = sum(float((c or {}).get("claimable_usd") or 0.0) for c in mev_overview.values())
         tot_liqs = sum(int((c or {}).get("liquidations_count") or 0) for c in mev_overview.values())
         lines.append(f"【链上清算】合约待提 ${tot_claim:.2f} · 累计 {tot_liqs} 笔")
-        for k in ("hyperevm", "base"):
+        for k in ("hyperevm", "base", "arbitrum"):
             c = mev_overview.get(k)
             if not isinstance(c, dict):
                 continue
@@ -425,7 +426,7 @@ def format_health_reply(
     if isinstance(mev_overview, dict) and mev_overview:
         lines.append("")
         lines.append("链上清算引擎 (模式 / Gas / RPC):")
-        for k in ("hyperevm", "base"):
+        for k in ("hyperevm", "base", "arbitrum"):
             c = mev_overview.get(k)
             if not isinstance(c, dict):
                 continue

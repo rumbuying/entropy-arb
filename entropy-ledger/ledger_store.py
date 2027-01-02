@@ -70,7 +70,14 @@ VENUE_LABELS = {
     "ondo": "Ondo (套利独立)",
     "mev-hyperevm": "HyperEVM 清算 (钱包+合约)",
     "mev-base": "Base 清算 (钱包+合约)",
+    "mev-arbitrum": "Arbitrum 清算 (钱包+合约)",
 }
+
+MEV_CHAINS: tuple[tuple[str, str], ...] = (
+    ("hyperevm", "mev-hyperevm"),
+    ("base", "mev-base"),
+    ("arbitrum", "mev-arbitrum"),
+)
 
 # Exact epoch-us boundary when perp-arb-rs switched VenueId::Bulk from shared Grid Bulk wallet to dedicated Bulk-Arb wallet
 BULK_ARB_SPLIT_TS_US = 1797780711012399
@@ -118,6 +125,68 @@ def _http_json(url: str, timeout: float = 2.5) -> dict | None:
             return json.loads(resp.read().decode("utf-8"))
     except Exception:
         return None
+
+
+def _resolve_first_day_open(
+    first_val: float,
+    first_ts_ms: int | None,
+    series: list[tuple[int, float]],
+    day_flows: list[tuple[int, float]],
+    day_start_ms: int,
+    day_end_ms: int,
+) -> float:
+    """Compute a newly-onboarded venue's opening equity before day cash flows.
+
+    Shared by sub-ledgers (`mm`, `mev`) and `portfolio` so an initial deposit already
+    reflected in the venue's first snapshot is never subtracted twice, while an intraday
+    top-up onto a pre-existing balance preserves the pre-existing opening equity.
+    """
+    if not day_flows:
+        return first_val
+    sorted_s = sorted(series, key=lambda x: x[0]) if series else []
+    step_deltas = [
+        sorted_s[i][1] - sorted_s[i - 1][1] for i in range(1, len(sorted_s))
+    ]
+    net_intraday = (sorted_s[-1][1] - sorted_s[0][1]) if len(sorted_s) >= 2 else 0.0
+
+    def _has_matching_intraday_jump(amt: float) -> bool:
+        tol = max(20.0, amt * 0.25)
+        if any(d > 0.0 and abs(d - amt) <= tol for d in step_deltas):
+            return True
+        if len(sorted_s) >= 2 and net_intraday >= amt * 0.70:
+            return True
+        return False
+
+    pre_dep = 0.0
+    for ft, amt in sorted(day_flows, key=lambda x: x[0]):
+        if amt <= 1e-6:
+            if first_ts_ms is not None and ft <= first_ts_ms:
+                pre_dep += amt
+            continue
+        if first_ts_ms is not None and ft <= first_ts_ms:
+            # Chronologically before or at the first snapshot -> already baked into first_val.
+            pre_dep += amt
+        elif first_ts_ms is None or ft < day_start_ms or ft >= day_end_ms:
+            # Historical backfill (flow logged on another calendar day): only treat as baked into
+            # first_val when no intraday jump matches +amt and first_val already covers it.
+            if not _has_matching_intraday_jump(amt) and first_val >= (pre_dep + amt) * 0.85:
+                pre_dep += amt
+        else:
+            # Same-day flow logged after first_ts_ms: normally an intraday top-up on existing funds.
+            # Only treat as a late-recorded initial funding when no intraday jump matches +amt
+            # AND first_val closely equals the cumulative pre-snapshot funding.
+            if (
+                not _has_matching_intraday_jump(amt)
+                and abs(first_val - (pre_dep + amt)) <= max(20.0, (pre_dep + amt) * 0.15)
+            ):
+                pre_dep += amt
+
+    if pre_dep > 1e-6:
+        residual = first_val - pre_dep
+        if residual <= max(20.0, pre_dep * 0.15):
+            return 0.0
+        return residual
+    return first_val
 
 
 def collapse_arb_venues(raw_venues: dict) -> dict[str, float]:
@@ -399,17 +468,23 @@ class LedgerStore:
 
     def _cash_flows_by_date(
         self,
-    ) -> tuple[dict[tuple[str, str], float], dict[tuple[str, str], float], dict[tuple[str, str], float]]:
-        """Return (net_deposits[(date, cat)], adjustments[(date, cat)], venue_deposits[(date, venue)]).
+    ) -> tuple[
+        dict[tuple[str, str], float],
+        dict[tuple[str, str], float],
+        dict[tuple[str, str], float],
+        dict[tuple[str, str], list[tuple[int, float]]],
+    ]:
+        """Return (net_deposits[(date, cat)], adjustments[(date, cat)], venue_deposits[(date, venue)], venue_flow_events[(date, venue)]).
         Any category deposit/withdrawal also rolls up into `portfolio` unless category == `portfolio`.
         Any category adjustment also rolls up into `portfolio` unless category == `portfolio`.
         """
         deps: dict[tuple[str, str], float] = defaultdict(float)
         adjs: dict[tuple[str, str], float] = defaultdict(float)
         venue_deps: dict[tuple[str, str], float] = defaultdict(float)
+        venue_events: dict[tuple[str, str], list[tuple[int, float]]] = defaultdict(list)
         with self._lock:
             rows = self.conn.execute(
-                "SELECT date_cst, flow_type, category, venue, amount_usd FROM cash_flows"
+                "SELECT ts_ms, date_cst, flow_type, category, venue, amount_usd FROM cash_flows ORDER BY ts_ms ASC, id ASC"
             ).fetchall()
         # Dedicated single-category venues: if a user logs a deposit/withdrawal under default
         # `category='portfolio'`, auto-attribute it to its owning strategy category too so
@@ -423,34 +498,40 @@ class LedgerStore:
             "bulk": "grid",
             "mev-hyperevm": "mev",
             "mev-base": "mev",
+            "mev-arbitrum": "mev",
         }
         for r in rows:
+            ts_m = int(r["ts_ms"] or 0)
             d = r["date_cst"]
             ft = r["flow_type"]
             cat = r["category"]
             vslug = str(r["venue"] or "").strip().lower()
             amt = float(r["amount_usd"])
+            # Single-venue MM category: map blank/'other' venue to canonical `hl-mm`
+            eff_vslug = "hl-mm" if (cat == "mm" and vslug in ("", "other")) else vslug
             if ft == "deposit":
                 deps[(d, cat)] += amt
                 if cat != "portfolio":
                     deps[(d, "portfolio")] += amt
-                elif vslug in dedicated_cat:
-                    deps[(d, dedicated_cat[vslug])] += amt
-                if vslug:
-                    venue_deps[(d, vslug)] += amt
+                elif eff_vslug in dedicated_cat:
+                    deps[(d, dedicated_cat[eff_vslug])] += amt
+                if eff_vslug:
+                    venue_deps[(d, eff_vslug)] += amt
+                    venue_events[(d, eff_vslug)].append((ts_m, amt))
             elif ft == "withdrawal":
                 deps[(d, cat)] -= amt
                 if cat != "portfolio":
                     deps[(d, "portfolio")] -= amt
-                elif vslug in dedicated_cat:
-                    deps[(d, dedicated_cat[vslug])] -= amt
-                if vslug:
-                    venue_deps[(d, vslug)] -= amt
+                elif eff_vslug in dedicated_cat:
+                    deps[(d, dedicated_cat[eff_vslug])] -= amt
+                if eff_vslug:
+                    venue_deps[(d, eff_vslug)] -= amt
+                    venue_events[(d, eff_vslug)].append((ts_m, -amt))
             elif ft == "adjustment":
                 adjs[(d, cat)] += amt
                 if cat != "portfolio":
                     adjs[(d, "portfolio")] += amt
-        return deps, adjs, venue_deps
+        return deps, adjs, venue_deps, venue_events
 
     # ==================== Live Sampling ====================
 
@@ -463,7 +544,8 @@ class LedgerStore:
         grid_ls = _http_json(GRID_LIST_URL, timeout=2.5)
         mev_he = _http_json(f"{MEV_STATE_URL}?chain=hyperevm", timeout=2.5)
         mev_bs = _http_json(f"{MEV_STATE_URL}?chain=base", timeout=2.5)
-        if not any([arb, mm, vol, grid_st, mev_he, mev_bs]):
+        mev_arb = _http_json(f"{MEV_STATE_URL}?chain=arbitrum", timeout=2.5)
+        if not any([arb, mm, vol, grid_st, mev_he, mev_bs, mev_arb]):
             return None
 
         ts = now_ms()
@@ -554,7 +636,7 @@ class LedgerStore:
                     mm_volume_usd = float(mm_st.get("total_volume_usd") or 0.0)
                     mm_fills = int(mm_st.get("total_fills") or 0)
 
-        # 4. From hyperevm-mev-web (HyperEVM + Base on-chain liquidation wallets + claimable profits)
+        # 4. From hyperevm-mev-web (HyperEVM + Base + Arbitrum on-chain liquidation wallets + claimable profits)
         mev_equity_usd: float | None = None
         mev_claimable_usd: float | None = None
         mev_cum_profit_usd: float | None = None
@@ -563,14 +645,36 @@ class LedgerStore:
         mev_wallet_usd: float | None = None
         mev_detail: dict[str, Any] = {}
         mev_has_any = False
-        for ckey, vslug, st_obj in (
+        mev_states = (
             ("hyperevm", "mev-hyperevm", mev_he),
             ("base", "mev-base", mev_bs),
-        ):
+            ("arbitrum", "mev-arbitrum", mev_arb),
+        )
+        mev_any_response = any(isinstance(st_obj, dict) for _, _, st_obj in mev_states)
+        for ckey, vslug, st_obj in mev_states:
             if not isinstance(st_obj, dict):
+                if mev_any_response:
+                    mev_detail[ckey] = {
+                        "venue": vslug,
+                        "label": "HyperEVM" if ckey == "hyperevm" else ckey.capitalize(),
+                        "native_symbol": "HYPE" if ckey == "hyperevm" else "ETH",
+                        "rpc_ok": False,
+                        "data_missing": True,
+                        "error": "state_unreachable",
+                    }
                 continue
             oc = st_obj.get("onchain") or {}
+            ch_meta = st_obj.get("chain") or {}
             if not oc.get("rpc_ok"):
+                mev_detail[ckey] = {
+                    "venue": vslug,
+                    "label": str(ch_meta.get("label") or ckey.capitalize()),
+                    "native_symbol": str(ch_meta.get("native_symbol") or ("HYPE" if ckey == "hyperevm" else "ETH")),
+                    "rpc_ok": False,
+                    "data_missing": True,
+                    "live_armed": bool(st_obj.get("live_armed")),
+                    "error": str(oc.get("error") or "rpc_unavailable"),
+                }
                 continue
             mev_has_any = True
             w_usd = float(oc.get("wallet_usd") or 0.0)
@@ -582,13 +686,14 @@ class LedgerStore:
             eq_c = w_usd + c_usd
             if eq_c > 0.0:
                 venues[vslug] = eq_c
-            ch_meta = st_obj.get("chain") or {}
             sc = st_obj.get("scanner") or {}
             ls = sc.get("lending") or {}
             mev_detail[ckey] = {
                 "venue": vslug,
                 "label": str(ch_meta.get("label") or ckey),
                 "native_symbol": str(ch_meta.get("native_symbol") or ""),
+                "rpc_ok": True,
+                "data_missing": False,
                 "wallet_native": round(float(oc.get("wallet_native") or 0.0), 6),
                 "wallet_usd": round(w_usd, 4),
                 "claimable_usd": round(c_usd, 4),
@@ -601,12 +706,13 @@ class LedgerStore:
                 "watch_count": int(ls.get("watch_count") or 0),
             }
         if mev_has_any:
-            mev_wallet_usd = sum(d["wallet_usd"] for d in mev_detail.values())
-            mev_claimable_usd = sum(d["claimable_usd"] for d in mev_detail.values())
-            mev_equity_usd = sum(d["equity_usd"] for d in mev_detail.values())
-            mev_cum_profit_usd = sum(d["profit_usd"] for d in mev_detail.values())
-            mev_cum_volume_usd = sum(d["volume_usd"] for d in mev_detail.values())
-            mev_cum_trades = sum(int(d["trades"]) for d in mev_detail.values())
+            ok_chains = [d for d in mev_detail.values() if d.get("rpc_ok", True) and not d.get("data_missing")]
+            mev_wallet_usd = sum(float(d.get("wallet_usd") or 0.0) for d in ok_chains)
+            mev_claimable_usd = sum(float(d.get("claimable_usd") or 0.0) for d in ok_chains)
+            mev_equity_usd = sum(float(d.get("equity_usd") or 0.0) for d in ok_chains)
+            mev_cum_profit_usd = sum(float(d.get("profit_usd") or 0.0) for d in ok_chains)
+            mev_cum_volume_usd = sum(float(d.get("volume_usd") or 0.0) for d in ok_chains)
+            mev_cum_trades = sum(int(d.get("trades") or 0) for d in ok_chains)
 
         portfolio_eq = sum(venues.values())
 
@@ -730,6 +836,8 @@ class LedgerStore:
             "vol_cum_net_pnl_usd": vol_cum_pnl,
             "grid_net_pnl_usd": grid_net,
             "mev_equity_usd": mev_equity_usd,
+            "mev_claimable_usd": mev_claimable_usd,
+            "mev_detail": mev_detail,
         }
 
     # ==================== Historical Backfill & Daily Materialization ====================
@@ -882,6 +990,33 @@ class LedgerStore:
                 except OSError:
                     continue
 
+        # Also fold in live `hl-mm` snapshots from SQLite `snapshots` so MM & Portfolio share
+        # the exact same timeline even when one source precedes the other.
+        with self._lock:
+            mm_snap_rows = self.conn.execute(
+                """
+                SELECT ts_ms, date_cst, mm_equity_usd, venues_json
+                FROM snapshots
+                WHERE mm_equity_usd IS NOT NULL OR venues_json LIKE '%"hl-mm"%'
+                ORDER BY ts_ms ASC
+                """
+            ).fetchall()
+        for r in mm_snap_rows:
+            ts_m = int(r["ts_ms"] or 0)
+            if ts_m <= 0 or ts_m in seen_ts:
+                continue
+            eq = float(r["mm_equity_usd"] or 0.0)
+            if eq <= 10.0:
+                try:
+                    vj = json.loads(r["venues_json"] or "{}")
+                    eq = float(vj.get("hl-mm") or 0.0)
+                except Exception:
+                    eq = 0.0
+            if eq <= 10.0:
+                continue
+            seen_ts.add(ts_m)
+            eq_by_day[r["date_cst"]].append((ts_m, eq))
+
         fills_by_day: dict[str, dict[str, float]] = defaultdict(
             lambda: {"trades": 0, "volume": 0.0, "fees": 0.0, "realized": 0.0}
         )
@@ -927,6 +1062,7 @@ class LedgerStore:
             rows = sorted(eq_by_day.get(d) or [], key=lambda x: x[0])
             if not rows:
                 continue
+            has_prev = prev_close is not None
             open_eq = prev_close if prev_close is not None else rows[0][1]
             close_eq = rows[-1][1]
             prev_close = close_eq
@@ -936,6 +1072,10 @@ class LedgerStore:
             unreal_delta = day_pnl - realized_net
             mm_daily[d] = {
                 "open_eq": open_eq,
+                "first_eq": rows[0][1],
+                "first_ts_ms": rows[0][0],
+                "has_prev": has_prev,
+                "series": rows,
                 "close_eq": close_eq,
                 "pnl": day_pnl,
                 "realized": fd["realized"],
@@ -946,7 +1086,11 @@ class LedgerStore:
                 "trades": int(fd["trades"]),
                 "venues_close": {"hl-mm": close_eq},
             }
-            mm_venue_bounds[d] = {"first": {"hl-mm": open_eq}, "last": {"hl-mm": close_eq}}
+            mm_venue_bounds[d] = {
+                "first": {"hl-mm": open_eq},
+                "last": {"hl-mm": close_eq},
+                "series": {"hl-mm": rows},
+            }
         return mm_daily, mm_venue_bounds
 
     def _collect_vol_history(self) -> dict[str, dict[str, Any]]:
@@ -1314,12 +1458,16 @@ class LedgerStore:
 
         return dict(out), grid_venue_bounds
 
-    def _collect_mev_history(self) -> dict[str, dict[str, Any]]:
-        """Compute daily MEV liquidation PnL (HyperEVM + Base) from snapshots.
+    def _collect_mev_history(
+        self,
+        venue_flow_events: dict[tuple[str, str], list[tuple[int, float]]] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Compute daily MEV liquidation PnL (HyperEVM + Base + Arbitrum) from snapshots.
 
-        Chained per-chain (`mev-hyperevm`, `mev-base`) so onboarding a new chain mid-day
-        produces $0 fake PnL, while subsequent on-chain liquidation profit (`realized`) and
-        Gas wallet MTM fluctuations (`unreal_delta`) reconcile 100% with `portfolio`.
+        Chained per-chain (`mev-hyperevm`, `mev-base`, `mev-arbitrum`) so onboarding a new
+        chain mid-day produces $0 fake PnL (even if it already had prior on-chain stats),
+        temporarily unavailable RPCs never zero out balances, and subsequent liquidation
+        profit (`realized`) + Gas wallet MTM (`unreal_delta`) reconcile 100% with `portfolio`.
         """
         with self._lock:
             rows = self.conn.execute(
@@ -1341,15 +1489,30 @@ class LedgerStore:
 
         out: dict[str, dict[str, Any]] = {}
         prev_v: dict[str, float] = {}
-        prev_profit: float | None = None
-        prev_vol: float | None = None
-        prev_trades: int | None = None
+        prev_profit_v: dict[str, float] = {}
+        prev_vol_v: dict[str, float] = {}
+        prev_trades_v: dict[str, int] = {}
+        prev_agg_profit: float | None = None
+        prev_agg_vol: float | None = None
+        prev_agg_trades: int | None = None
+        flow_events = venue_flow_events or {}
 
         for d in sorted(by_day.keys()):
             day_rows = by_day[d]
+            day_start_ms, day_end_ms = self._date_bounds_ms(d)
+            v_series: dict[str, list[tuple[int, float]]] = defaultdict(list)
             first_v: dict[str, float] = {}
             last_v: dict[str, float] = {}
+            first_profit_v: dict[str, float] = {}
+            last_profit_v: dict[str, float] = {}
+            first_vol_v: dict[str, float] = {}
+            last_vol_v: dict[str, float] = {}
+            first_trades_v: dict[str, int] = {}
+            last_trades_v: dict[str, int] = {}
+            has_per_chain_stats = False
+
             for r in day_rows:
+                ts_m = int(r["ts_ms"] or 0)
                 try:
                     det = json.loads(r["mev_detail_json"] or "{}")
                 except Exception:
@@ -1357,39 +1520,77 @@ class LedgerStore:
                 cur_v: dict[str, float] = {}
                 if isinstance(det, dict) and det:
                     for ck, cd in det.items():
-                        if isinstance(cd, dict):
-                            vslug = str(cd.get("venue") or f"mev-{ck}")
-                            eq_c = float(cd.get("equity_usd") or 0.0)
-                            if eq_c > 0.0:
-                                cur_v[vslug] = eq_c
+                        if not isinstance(cd, dict):
+                            continue
+                        if cd.get("data_missing") or cd.get("rpc_ok") is False:
+                            continue
+                        vslug = str(cd.get("venue") or f"mev-{ck}")
+                        eq_c = float(cd.get("equity_usd") or 0.0)
+                        if eq_c > 0.0:
+                            cur_v[vslug] = eq_c
+                        if "profit_usd" in cd or "trades" in cd or "volume_usd" in cd:
+                            has_per_chain_stats = True
+                            p_c = float(cd.get("profit_usd") or 0.0)
+                            vol_c = float(cd.get("volume_usd") or 0.0)
+                            tr_c = int(cd.get("trades") or 0)
+                            if vslug not in first_profit_v:
+                                first_profit_v[vslug] = prev_profit_v.get(vslug, p_c)
+                            last_profit_v[vslug] = p_c
+                            if vslug not in first_vol_v:
+                                first_vol_v[vslug] = prev_vol_v.get(vslug, vol_c)
+                            last_vol_v[vslug] = vol_c
+                            if vslug not in first_trades_v:
+                                first_trades_v[vslug] = prev_trades_v.get(vslug, tr_c)
+                            last_trades_v[vslug] = tr_c
                 elif float(r["mev_equity_usd"] or 0.0) > 0.0:
                     cur_v["mev-hyperevm"] = float(r["mev_equity_usd"])
                 for vk, val in cur_v.items():
-                    if vk not in first_v:
-                        first_v[vk] = prev_v.get(vk, val)
+                    v_series[vk].append((ts_m, val))
                     last_v[vk] = val
+
+            for vk, pts in v_series.items():
+                if vk in prev_v:
+                    first_v[vk] = prev_v[vk]
+                else:
+                    pts_sorted = sorted(pts, key=lambda x: x[0])
+                    first_v[vk] = _resolve_first_day_open(
+                        pts_sorted[0][1],
+                        pts_sorted[0][0],
+                        pts_sorted,
+                        flow_events.get((d, vk), []),
+                        day_start_ms,
+                        day_end_ms,
+                    )
 
             first_r = day_rows[0]
             last_r = day_rows[-1]
-            start_profit = prev_profit if prev_profit is not None else float(first_r["mev_cum_profit_usd"] or 0.0)
-            end_profit = float(last_r["mev_cum_profit_usd"] or 0.0)
-            start_vol = prev_vol if prev_vol is not None else float(first_r["mev_cum_volume_usd"] or 0.0)
-            end_vol = float(last_r["mev_cum_volume_usd"] or 0.0)
-            start_trades = prev_trades if prev_trades is not None else int(first_r["mev_cum_trades"] or 0)
-            end_trades = int(last_r["mev_cum_trades"] or 0)
-
             open_eq = sum(first_v[k] for k in last_v if k in first_v)
             close_eq = sum(last_v.values())
             raw_pnl = sum(last_v[k] - first_v[k] for k in last_v if k in first_v)
-            realized = max(0.0, end_profit - start_profit)
-            unreal_delta = raw_pnl - realized
-            vol_delta = max(0.0, end_vol - start_vol)
-            trades_delta = max(0, end_trades - start_trades)
 
+            if has_per_chain_stats and last_profit_v:
+                realized = sum(max(0.0, last_profit_v[k] - first_profit_v[k]) for k in last_profit_v if k in first_profit_v)
+                vol_delta = sum(max(0.0, last_vol_v[k] - first_vol_v[k]) for k in last_vol_v if k in first_vol_v)
+                trades_delta = sum(max(0, last_trades_v[k] - first_trades_v[k]) for k in last_trades_v if k in first_trades_v)
+                prev_profit_v.update(last_profit_v)
+                prev_vol_v.update(last_vol_v)
+                prev_trades_v.update(last_trades_v)
+            else:
+                start_profit = prev_agg_profit if prev_agg_profit is not None else float(first_r["mev_cum_profit_usd"] or 0.0)
+                end_profit = float(last_r["mev_cum_profit_usd"] or 0.0)
+                start_vol = prev_agg_vol if prev_agg_vol is not None else float(first_r["mev_cum_volume_usd"] or 0.0)
+                end_vol = float(last_r["mev_cum_volume_usd"] or 0.0)
+                start_trades = prev_agg_trades if prev_agg_trades is not None else int(first_r["mev_cum_trades"] or 0)
+                end_trades = int(last_r["mev_cum_trades"] or 0)
+                realized = max(0.0, end_profit - start_profit)
+                vol_delta = max(0.0, end_vol - start_vol)
+                trades_delta = max(0, end_trades - start_trades)
+                prev_agg_profit = end_profit
+                prev_agg_vol = end_vol
+                prev_agg_trades = end_trades
+
+            unreal_delta = raw_pnl - realized
             prev_v.update(last_v)
-            prev_profit = end_profit
-            prev_vol = end_vol
-            prev_trades = end_trades
 
             out[d] = {
                 "open_eq": open_eq,
@@ -1407,12 +1608,12 @@ class LedgerStore:
 
     def rebuild_daily_ledger(self) -> int:
         """Re-compute and materialize `daily_ledger` for all dates across all 6 categories."""
+        deps_map, adjs_map, venue_deps_map, venue_flow_events = self._cash_flows_by_date()
         arb_daily, arb_v_bounds = self._collect_arb_history()
         mm_daily, mm_v_bounds = self._collect_mm_history()
         vol_daily = self._collect_vol_history()
         grid_daily, grid_v_bounds = self._collect_grid_history()
-        mev_daily = self._collect_mev_history()
-        deps_map, adjs_map, venue_deps_map = self._cash_flows_by_date()
+        mev_daily = self._collect_mev_history(venue_flow_events)
 
         # Also read our own deduplicated portfolio snapshots (all pools)
         with self._lock:
@@ -1441,11 +1642,14 @@ class LedgerStore:
 
         # Build deduplicated portfolio daily equity & PnL chained continuously across days
         portfolio_prev_venues: dict[str, float] = {}
+        mm_prev_close: float | None = None
         first_snap_date = min(snap_by_day.keys()) if snap_by_day else None
         ts_now = now_ms()
         rows_to_upsert: list[tuple] = []
 
         for d in all_dates:
+            day_start_ms, day_end_ms = self._date_bounds_ms(d)
+
             # --- 1. ARB ---
             a = arb_daily.get(d)
             a_dep = deps_map.get((d, "arb"), 0.0)
@@ -1472,17 +1676,43 @@ class LedgerStore:
             mm = mm_daily.get(d)
             mm_dep = deps_map.get((d, "mm"), 0.0)
             mm_adj = adjs_map.get((d, "mm"), 0.0)
+            mm_resolved_open: float | None = None
             if mm or abs(mm_dep) > 1e-9 or abs(mm_adj) > 1e-9:
-                open_eq = mm["open_eq"] if mm else 0.0
-                close_eq = mm["close_eq"] if mm else 0.0
-                pnl = (mm["pnl"] if mm else 0.0) - mm_dep + mm_adj
+                if mm:
+                    if mm_prev_close is not None:
+                        open_eq = mm_prev_close
+                    else:
+                        mm_series = mm.get("series") or []
+                        open_eq = _resolve_first_day_open(
+                            mm["first_eq"],
+                            mm.get("first_ts_ms"),
+                            mm_series,
+                            venue_flow_events.get((d, "hl-mm"), []),
+                            day_start_ms,
+                            day_end_ms,
+                        )
+                    close_eq = mm["close_eq"]
+                    mm_prev_close = close_eq
+                    mm_resolved_open = open_eq
+                    raw_mm_delta = close_eq - open_eq
+                    pnl = raw_mm_delta - mm_dep + mm_adj
+                    mm_realized = mm["realized"]
+                    mm_fees = mm["fees"]
+                    mm_unreal = (raw_mm_delta - mm_dep) - (mm_realized - mm_fees)
+                else:
+                    open_eq = mm_prev_close if mm_prev_close is not None else 0.0
+                    close_eq = open_eq
+                    pnl = -mm_dep + mm_adj
+                    mm_realized = 0.0
+                    mm_fees = 0.0
+                    mm_unreal = 0.0
                 cap = open_eq + max(0.0, mm_dep)
                 roi = (pnl / cap * 100.0) if cap > 10.0 else 0.0
                 rows_to_upsert.append((
                     d, "mm", open_eq, close_eq, mm_dep, mm_adj, pnl,
-                    mm["realized"] if mm else 0.0,
-                    mm["unreal_delta"] if mm else 0.0,
-                    mm["fees"] if mm else 0.0,
+                    mm_realized,
+                    mm_unreal,
+                    mm_fees,
                     0.0,
                     mm["volume"] if mm else 0.0,
                     mm["trades"] if mm else 0,
@@ -1540,7 +1770,7 @@ class LedgerStore:
                     ts_now,
                 ))
 
-            # --- 4. MEV (HyperEVM + Base Atomic Flash-Liquidation) ---
+            # --- 4. MEV (HyperEVM + Base + Arbitrum Atomic Flash-Liquidation) ---
             m = mev_daily.get(d)
             m_dep = deps_map.get((d, "mev"), 0.0)
             m_adj = adjs_map.get((d, "mev"), 0.0)
@@ -1567,37 +1797,28 @@ class LedgerStore:
             # --- 5. PORTFOLIO (All-Pool Deduplicated Overall Account) ---
             p_first: dict[str, float] = {}
             p_last: dict[str, float] = {}
+            p_series: dict[str, list[tuple[int, float]]] = defaultdict(list)
 
             if d in snap_by_day and first_snap_date and d > first_snap_date:
                 # Post-bootstrap days: rely purely on authoritative raw multi-pool snapshots
                 # (avoids isolated arb venue equity leaking into raw portfolio equity)
-                for _ts, vmap in snap_by_day[d]:
+                for ts_m, vmap in snap_by_day[d]:
                     for vk, val in vmap.items():
-                        if vk not in p_first:
-                            if vk in portfolio_prev_venues:
-                                p_first[vk] = portfolio_prev_venues[vk]
-                            elif (
-                                venue_deps_map.get((d, vk), 0.0) > 1e-6
-                                and val >= venue_deps_map.get((d, vk), 0.0) * 0.85
-                            ):
-                                # Newly onboarded pool whose first snapshot ALREADY includes the explicit
-                                # initial deposit (e.g. bulk-arb $850): open at $0 so (close - 0 - dep) = true PnL!
-                                # If the pool first appeared with a smaller pre-existing balance (e.g. Backpack $21.31)
-                                # BEFORE a later top-up (+$71.60), keep p_first[vk] = val so the pre-existing balance
-                                # is NOT miscounted as profit!
-                                p_first[vk] = 0.0
-                            else:
-                                p_first[vk] = val
-                        p_last[vk] = val
-                # Overlay `hl-mm` live equity bounds for launch/backfill days before `hl-mm` entered
-                # live snapshots (and preserve true midnight open if `hl-mm` first appeared mid-day).
-                if d in mm_v_bounds and "hl-mm" in mm_v_bounds[d]["last"]:
-                    if "hl-mm" not in portfolio_prev_venues:
-                        p_first["hl-mm"] = mm_v_bounds[d]["first"]["hl-mm"]
-                    elif "hl-mm" not in p_first:
-                        p_first["hl-mm"] = portfolio_prev_venues["hl-mm"]
-                    if "hl-mm" not in p_last:
-                        p_last["hl-mm"] = mm_v_bounds[d]["last"]["hl-mm"]
+                        p_series[vk].append((ts_m, float(val)))
+                        p_last[vk] = float(val)
+                for vk, pts in p_series.items():
+                    if vk in portfolio_prev_venues:
+                        p_first[vk] = portfolio_prev_venues[vk]
+                    else:
+                        pts_s = sorted(pts, key=lambda x: x[0])
+                        p_first[vk] = _resolve_first_day_open(
+                            pts_s[0][1],
+                            pts_s[0][0],
+                            pts_s,
+                            venue_flow_events.get((d, vk), []),
+                            day_start_ms,
+                            day_end_ms,
+                        )
             else:
                 # Historical days (pre-ledger) and bootstrap day: seed from arb & grid bounds
                 if d in arb_v_bounds:
@@ -1612,13 +1833,46 @@ class LedgerStore:
                     for vk, val in grid_v_bounds[d]["last"].items():
                         p_last[vk] = val
 
-                # Overlay our own authoritative 6-pool live snapshots (takes priority for close!)
+                # Overlay our own authoritative live snapshots (takes priority for close!)
                 if d in snap_by_day:
-                    for _ts, vmap in snap_by_day[d]:
+                    for ts_m, vmap in snap_by_day[d]:
                         for vk, val in vmap.items():
-                            if vk not in p_first:
-                                p_first[vk] = portfolio_prev_venues.get(vk, val)
-                            p_last[vk] = val
+                            p_series[vk].append((ts_m, float(val)))
+                            p_last[vk] = float(val)
+                    for vk, pts in p_series.items():
+                        if vk not in p_first:
+                            if vk in portfolio_prev_venues:
+                                p_first[vk] = portfolio_prev_venues[vk]
+                            else:
+                                pts_s = sorted(pts, key=lambda x: x[0])
+                                p_first[vk] = _resolve_first_day_open(
+                                    pts_s[0][1],
+                                    pts_s[0][0],
+                                    pts_s,
+                                    venue_flow_events.get((d, vk), []),
+                                    day_start_ms,
+                                    day_end_ms,
+                                )
+
+            # Overlay `hl-mm` using the EXACT same resolved opening equity & timeline as `mm`
+            # sub-ledger so first-day deposit handling is 100% consistent across both tables!
+            if d in mm_v_bounds and "hl-mm" in mm_v_bounds[d]["last"]:
+                if "hl-mm" in portfolio_prev_venues:
+                    p_first["hl-mm"] = portfolio_prev_venues["hl-mm"]
+                elif mm_resolved_open is not None:
+                    p_first["hl-mm"] = mm_resolved_open
+                else:
+                    mm_pts = mm_v_bounds[d].get("series", {}).get("hl-mm") or []
+                    p_first["hl-mm"] = _resolve_first_day_open(
+                        mm_v_bounds[d]["first"]["hl-mm"],
+                        mm_pts[0][0] if mm_pts else None,
+                        mm_pts,
+                        venue_flow_events.get((d, "hl-mm"), []),
+                        day_start_ms,
+                        day_end_ms,
+                    )
+                if "hl-mm" not in p_last:
+                    p_last["hl-mm"] = mm_v_bounds[d]["last"]["hl-mm"]
 
             p_dep = deps_map.get((d, "portfolio"), 0.0)
             p_adj = adjs_map.get((d, "portfolio"), 0.0)
@@ -2498,10 +2752,16 @@ class LedgerStore:
             chains = {}
 
         chain_parts = []
-        for ck in ("hyperevm", "base"):
+        missing_chains: list[str] = []
+        ordered_keys = list(dict.fromkeys(["hyperevm", "base", "arbitrum", *chains.keys()]))
+        for ck in ordered_keys:
             cd = chains.get(ck)
             if isinstance(cd, dict):
                 lbl = cd.get("label") or ck
+                if cd.get("data_missing") or cd.get("rpc_ok") is False:
+                    missing_chains.append(ck)
+                    chain_parts.append(f"{lbl}[RPC暂不可用·数据缺失]")
+                    continue
                 sym = cd.get("native_symbol") or ""
                 mode = "LIVE" if cd.get("live_armed") else "SHADOW"
                 chain_parts.append(
@@ -2513,21 +2773,21 @@ class LedgerStore:
         if abs(liq_profit) >= 0.005 or trades > 0:
             sources.append({
                 "label": f"链上闪电清算实收净利 ({trades}笔)",
-                "detail": f"双链合约累计待提 ${claimable_usd:.2f}" + (f" · {' | '.join(chain_parts)}" if chain_parts else ""),
+                "detail": f"多链合约累计待提 ${claimable_usd:.2f}" + (f" · {' | '.join(chain_parts)}" if chain_parts else ""),
                 "pnl_usd": round(liq_profit, 4),
                 "kind": "mev_realized",
             })
         if abs(wallet_mtm) >= 0.005:
             sources.append({
-                "label": "双链 Gas 钱包市值变动",
-                "detail": " · ".join(chain_parts) if chain_parts else "HyperEVM (HYPE) + Base (ETH) Gas 币价波动",
+                "label": "多链 Gas 钱包市值变动",
+                "detail": " · ".join(chain_parts) if chain_parts else "HyperEVM / Base / Arbitrum Gas 币价波动",
                 "pnl_usd": round(wallet_mtm, 4),
                 "kind": "mev_gas_mtm",
             })
         if not sources:
             sources.append({
-                "label": "零本金闪电清算待命 (0 笔成交)",
-                "detail": " · ".join(chain_parts) if chain_parts else "HyperEVM + Base 双链实时盯盘中",
+                "label": "零本金闪电清算待命 (0 笔成交)" + (" · 部分链RPC缺失" if missing_chains else ""),
+                "detail": " · ".join(chain_parts) if chain_parts else "HyperEVM / Base / Arbitrum 多链实时盯盘中",
                 "pnl_usd": round(float(m_row.get("pnl_usd") or 0.0), 4),
                 "kind": "mev_idle",
             })
@@ -2538,6 +2798,8 @@ class LedgerStore:
             "claimable_usd": round(claimable_usd, 4),
             "wallet_usd": round(wallet_usd, 4),
             "chains": chains,
+            "missing_chains": missing_chains,
+            "rpc_degraded": bool(missing_chains),
             "sources": sources,
         }
 
@@ -2640,35 +2902,48 @@ class LedgerStore:
                 pass
 
         venue_dep: dict[str, float] = defaultdict(float)
+        venue_events_day: dict[str, list[tuple[int, float]]] = defaultdict(list)
         for fl in flows:
             vslug = str(fl.get("venue") or "").strip().lower()
+            if fl.get("category") == "mm" and vslug in ("", "other"):
+                vslug = "hl-mm"
             amt = float(fl.get("amount_usd") or 0.0)
+            fts = int(fl.get("ts_ms") or 0)
             if fl.get("flow_type") == "deposit":
                 venue_dep[vslug] += abs(amt)
+                venue_events_day[vslug].append((fts, abs(amt)))
             elif fl.get("flow_type") == "withdrawal":
                 venue_dep[vslug] -= abs(amt)
+                venue_events_day[vslug].append((fts, -abs(amt)))
 
-        # Ensure `hl-mm` uses its true midnight open/close from `mm-live/equity.jsonl` when not yet
-        # present in prior-day snapshots (must run BEFORE `first_seen_day` mid-day fallback!).
-        if mm_row["open_equity_usd"] > 0.0 and "hl-mm" not in open_v:
+        # Ensure `hl-mm` uses its true resolved open/close from `daily_ledger` when not yet
+        # present in prior-day snapshots (handles both 0.0 pre-snapshot-deposit open AND >0 existing open!).
+        if "hl-mm" not in open_v and "mm" in dl_rows:
             open_v["hl-mm"] = mm_row["open_equity_usd"]
 
-        # For pools onboarded mid-day (not in previous day's close and no explicit deposit cashflow),
-        # seed their opening balance from their first appearance on this day so venues_table
-        # matches daily_ledger without showing a fake +$157 trading gain on onboarding day.
+        # For newly onboarded pools on this day, resolve opening balance via the same
+        # `_resolve_first_day_open` helper so venues_table matches daily_ledger 100%.
         if day_snaps:
-            first_seen_day: dict[str, float] = {}
+            day_v_series: dict[str, list[tuple[int, float]]] = defaultdict(list)
             for s in day_snaps:
+                ts_m = int(s.get("ts_ms") or 0)
                 try:
                     vj = json.loads(s.get("venues_json") or "{}")
                 except Exception:
                     continue
                 for vk, val in vj.items():
-                    if vk not in first_seen_day:
-                        first_seen_day[vk] = float(val)
-            for vk, val in first_seen_day.items():
-                if vk not in open_v and abs(venue_dep.get(vk, 0.0)) <= 1e-6:
-                    open_v[vk] = val
+                    day_v_series[vk].append((ts_m, float(val)))
+            for vk, pts in day_v_series.items():
+                if vk not in open_v:
+                    pts_s = sorted(pts, key=lambda x: x[0])
+                    open_v[vk] = _resolve_first_day_open(
+                        pts_s[0][1],
+                        pts_s[0][0],
+                        pts_s,
+                        venue_events_day.get(vk, []),
+                        start_ms,
+                        end_ms,
+                    )
 
         if mm_row["close_equity_usd"] > 0.0 and "hl-mm" not in close_v:
             close_v["hl-mm"] = mm_row["close_equity_usd"]

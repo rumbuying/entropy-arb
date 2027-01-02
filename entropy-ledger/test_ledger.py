@@ -676,6 +676,254 @@ class TestTelegramQueryBot(unittest.TestCase):
             self.assertAlmostEqual(rep["services"]["mm"]["fees_usd"], 0.40, places=2)
             store.conn.close()
 
+    def test_issue06_mm_first_deposit_topup_crossday_withdrawal_and_backfill(self) -> None:
+        """#06: MM first deposit before first snapshot, later intraday top-up, cross-day withdrawal, and backfill must reconcile identically across `mm` and `portfolio`."""
+        from ledger_store import CST_TZ
+
+        # Case 1 (exact review #06 repro): Day 1 arb=2000; Day 2 09:00 deposit 1000 to hl-mm, 10:00 first eq=1000, 11:00 eq=1005
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arb_dir = root / "arb_logs"
+            mm_dir = arb_dir / "mm-live"
+            arb_dir.mkdir(parents=True)
+            mm_dir.mkdir(parents=True)
+            store = LedgerStore(
+                db_path=root / "ledger.sqlite3",
+                arb_logs_dir=arb_dir,
+                vol_db_path=root / "no_vol.sqlite3",
+                grid_db_path=root / "no_grid.sqlite3",
+                enable_kline_fetch=False,
+            )
+            # Day 1 snapshot (arb=2000) & Day 2 snapshots (arb unchanged, hl-mm onboarded at 10:00=1000, 11:00=1005)
+            store.conn.execute(
+                "INSERT INTO snapshots (ts_ms, date_cst, portfolio_equity_usd, venues_json) VALUES (?, '2027-01-01', 2000.0, '{\"hl-arb\": 2000.0}')",
+                (cst_ms("2027-01-01", 20, 0),),
+            )
+            store.conn.execute(
+                "INSERT INTO snapshots (ts_ms, date_cst, portfolio_equity_usd, venues_json, mm_equity_usd) VALUES (?, '2027-01-02', 3000.0, '{\"hl-arb\": 2000.0, \"hl-mm\": 1000.0}', 1000.0)",
+                (cst_ms("2027-01-02", 10, 0),),
+            )
+            store.conn.execute(
+                "INSERT INTO snapshots (ts_ms, date_cst, portfolio_equity_usd, venues_json, mm_equity_usd) VALUES (?, '2027-01-02', 3005.0, '{\"hl-arb\": 2000.0, \"hl-mm\": 1005.0}', 1005.0)",
+                (cst_ms("2027-01-02", 11, 0),),
+            )
+            # Day 3: cross-day withdrawal $200 from hl-mm, earns +$5 -> closes at 810
+            store.conn.execute(
+                "INSERT INTO snapshots (ts_ms, date_cst, portfolio_equity_usd, venues_json, mm_equity_usd) VALUES (?, '2027-01-03', 2810.0, '{\"hl-arb\": 2000.0, \"hl-mm\": 810.0}', 810.0)",
+                (cst_ms("2027-01-03", 15, 0),),
+            )
+            store.conn.commit()
+            (mm_dir / "equity.jsonl").write_text(
+                "\n".join([
+                    json.dumps({"ts_ms": cst_ms("2027-01-02", 10, 0), "mode": "live", "equity_usd": 1000.0}),
+                    json.dumps({"ts_ms": cst_ms("2027-01-02", 11, 0), "mode": "live", "equity_usd": 1005.0}),
+                    json.dumps({"ts_ms": cst_ms("2027-01-03", 15, 0), "mode": "live", "equity_usd": 810.0}),
+                ]) + "\n"
+            )
+            # Deposit recorded at 09:00 (before 10:00 first snapshot!) + Day 3 withdrawal 200
+            store.add_cash_flow("2027-01-02", "deposit", "mm", "hl-mm", 1000.0, "init", ts_ms=cst_ms("2027-01-02", 9, 0))
+            store.add_cash_flow("2027-01-03", "withdrawal", "mm", "hl-mm", 200.0, "wd", ts_ms=cst_ms("2027-01-03", 10, 0))
+
+            # Run rebuild twice to verify idempotency
+            store.rebuild_daily_ledger()
+            store.rebuild_daily_ledger()
+
+            by_d = {r["period"]: r["categories"] for r in store.query_periods("day")["periods"]}
+            self.assertAlmostEqual(by_d["2027-01-02"]["mm"]["open_equity_usd"], 0.0, places=4)
+            self.assertAlmostEqual(by_d["2027-01-02"]["mm"]["pnl_usd"], 5.0, places=4)
+            self.assertAlmostEqual(by_d["2027-01-02"]["portfolio"]["open_equity_usd"], 2000.0, places=4)
+            self.assertAlmostEqual(by_d["2027-01-02"]["portfolio"]["pnl_usd"], 5.0, places=4)
+            rep2 = store.get_daily_report("2027-01-02")
+            self.assertAlmostEqual(rep2["total"]["reconcile_gap_usd"], 0.0, places=4)
+
+            # Day 3 cross-day withdrawal: (810 - 1005) - (-200) = +5
+            self.assertAlmostEqual(by_d["2027-01-03"]["mm"]["pnl_usd"], 5.0, places=4)
+            self.assertAlmostEqual(by_d["2027-01-03"]["portfolio"]["pnl_usd"], 5.0, places=4)
+            store.conn.close()
+
+        # Case 2: Existing balance at 10:00 ($1000) + later same-day top-up (+$500 at 11:00) -> close $1505 => +$5!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arb_dir = root / "arb_logs"
+            mm_dir = arb_dir / "mm-live"
+            arb_dir.mkdir(parents=True)
+            mm_dir.mkdir(parents=True)
+            store = LedgerStore(
+                db_path=root / "ledger.sqlite3",
+                arb_logs_dir=arb_dir,
+                vol_db_path=root / "no_vol.sqlite3",
+                grid_db_path=root / "no_grid.sqlite3",
+                enable_kline_fetch=False,
+            )
+            store.conn.execute(
+                "INSERT INTO snapshots (ts_ms, date_cst, portfolio_equity_usd, venues_json) VALUES (?, '2027-01-01', 2000.0, '{\"hl-arb\": 2000.0}')",
+                (cst_ms("2027-01-01", 20, 0),),
+            )
+            store.conn.execute(
+                "INSERT INTO snapshots (ts_ms, date_cst, portfolio_equity_usd, venues_json, mm_equity_usd) VALUES (?, '2027-01-02', 3000.0, '{\"hl-arb\": 2000.0, \"hl-mm\": 1000.0}', 1000.0)",
+                (cst_ms("2027-01-02", 10, 0),),
+            )
+            store.conn.execute(
+                "INSERT INTO snapshots (ts_ms, date_cst, portfolio_equity_usd, venues_json, mm_equity_usd) VALUES (?, '2027-01-02', 3505.0, '{\"hl-arb\": 2000.0, \"hl-mm\": 1505.0}', 1505.0)",
+                (cst_ms("2027-01-02", 12, 0),),
+            )
+            store.conn.commit()
+            store.add_cash_flow("2027-01-02", "deposit", "mm", "hl-mm", 500.0, "topup", ts_ms=cst_ms("2027-01-02", 11, 0))
+            store.rebuild_daily_ledger()
+            by_d = {r["period"]: r["categories"] for r in store.query_periods("day")["periods"]}
+            self.assertAlmostEqual(by_d["2027-01-02"]["mm"]["pnl_usd"], 5.0, places=4)
+            self.assertAlmostEqual(by_d["2027-01-02"]["portfolio"]["pnl_usd"], 5.0, places=4)
+            store.conn.close()
+
+        # Case 3: Historical backfill (deposit for 2027-01-02 entered on 2027-01-05 with Day-5 ts_ms)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arb_dir = root / "arb_logs"
+            mm_dir = arb_dir / "mm-live"
+            arb_dir.mkdir(parents=True)
+            mm_dir.mkdir(parents=True)
+            store = LedgerStore(
+                db_path=root / "ledger.sqlite3",
+                arb_logs_dir=arb_dir,
+                vol_db_path=root / "no_vol.sqlite3",
+                grid_db_path=root / "no_grid.sqlite3",
+                enable_kline_fetch=False,
+            )
+            store.conn.execute(
+                "INSERT INTO snapshots (ts_ms, date_cst, portfolio_equity_usd, venues_json) VALUES (?, '2027-01-01', 2000.0, '{\"hl-arb\": 2000.0}')",
+                (cst_ms("2027-01-01", 20, 0),),
+            )
+            store.conn.execute(
+                "INSERT INTO snapshots (ts_ms, date_cst, portfolio_equity_usd, venues_json, mm_equity_usd) VALUES (?, '2027-01-02', 3000.0, '{\"hl-arb\": 2000.0, \"hl-mm\": 1000.0}', 1000.0)",
+                (cst_ms("2027-01-02", 10, 0),),
+            )
+            store.conn.execute(
+                "INSERT INTO snapshots (ts_ms, date_cst, portfolio_equity_usd, venues_json, mm_equity_usd) VALUES (?, '2027-01-02', 3005.0, '{\"hl-arb\": 2000.0, \"hl-mm\": 1005.0}', 1005.0)",
+                (cst_ms("2027-01-02", 11, 0),),
+            )
+            store.conn.commit()
+            store.add_cash_flow("2027-01-02", "deposit", "mm", "hl-mm", 1000.0, "backfill", ts_ms=cst_ms("2027-01-05", 18, 0))
+            store.rebuild_daily_ledger()
+            by_d = {r["period"]: r["categories"] for r in store.query_periods("day")["periods"]}
+            self.assertAlmostEqual(by_d["2027-01-02"]["mm"]["pnl_usd"], 5.0, places=4)
+            self.assertAlmostEqual(by_d["2027-01-02"]["portfolio"]["pnl_usd"], 5.0, places=4)
+            store.conn.close()
+
+    def test_issue08_arbitrum_mev_collection_onboarding_and_rpc_degraded(self) -> None:
+        """#08: Arbitrum MEV must be sampled, mapped, zero-spike on onboarding day, and flag missing data when RPC fails."""
+        from unittest.mock import patch
+        import ledger_store as ls
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arb_dir = root / "arb_logs"
+            arb_dir.mkdir(parents=True)
+            st = LedgerStore(
+                db_path=root / "ledger.sqlite3",
+                arb_logs_dir=arb_dir,
+                vol_db_path=root / "no_vol.sqlite3",
+                grid_db_path=root / "no_grid.sqlite3",
+                enable_kline_fetch=False,
+            )
+
+            def mock_http(url: str, timeout: float = 2.5):
+                if "chain=hyperevm" in url:
+                    return {
+                        "chain": {"label": "HyperEVM", "native_symbol": "HYPE"},
+                        "live_armed": True,
+                        "onchain": {"rpc_ok": True, "wallet_native": 2.0, "wallet_usd": 100.0, "total_claimable_usd": 0.0, "liquidations_profit_usd": 0.0, "liquidations": [], "liquidations_count": 0},
+                        "scanner": {"lending": {"hot_count": 5, "watch_count": 50}},
+                    }
+                if "chain=base" in url:
+                    return {
+                        "chain": {"label": "Base", "native_symbol": "ETH"},
+                        "live_armed": True,
+                        "onchain": {"rpc_ok": True, "wallet_native": 0.01, "wallet_usd": 20.0, "total_claimable_usd": 5.0, "liquidations_profit_usd": 5.0, "liquidations": [{"repaid_usd": 100.0}], "liquidations_count": 1},
+                        "scanner": {"lending": {"hot_count": 3, "watch_count": 20}},
+                    }
+                if "chain=arbitrum" in url:
+                    return {
+                        "chain": {"label": "Arbitrum", "native_symbol": "ETH"},
+                        "live_armed": True,
+                        "onchain": {"rpc_ok": True, "wallet_native": 0.01, "wallet_usd": 15.0, "total_claimable_usd": 10.0, "liquidations_profit_usd": 10.0, "liquidations": [{"repaid_usd": 250.0}], "liquidations_count": 1},
+                        "scanner": {"lending": {"hot_count": 289, "watch_count": 1200}},
+                    }
+                return None
+
+            # 1. sample_live collects all 3 chains and sums accurately
+            with patch.object(ls, "_http_json", side_effect=mock_http), patch.object(ls, "now_ms", return_value=cst_ms("2027-01-02", 10, 0)):
+                snap = st.sample_live()
+            self.assertIsNotNone(snap)
+            self.assertAlmostEqual(snap["venues"]["mev-arbitrum"], 25.0, places=4)
+            self.assertAlmostEqual(snap["mev_equity_usd"], 150.0, places=4)
+            self.assertAlmostEqual(snap["mev_claimable_usd"], 15.0, places=4)
+
+            # 2. Arbitrum RPC fails on next snapshot -> explicitly marked data_missing=True without zeroing balance!
+            def mock_http_arb_down(url: str, timeout: float = 2.5):
+                if "chain=arbitrum" in url:
+                    return {
+                        "chain": {"label": "Arbitrum", "native_symbol": "ETH"},
+                        "live_armed": True,
+                        "onchain": {"rpc_ok": False, "error": "rpc_timeout"},
+                    }
+                return mock_http(url, timeout)
+
+            with patch.object(ls, "_http_json", side_effect=mock_http_arb_down), patch.object(ls, "now_ms", return_value=cst_ms("2027-01-02", 11, 0)):
+                snap2 = st.sample_live()
+            self.assertIsNotNone(snap2)
+            self.assertNotIn("mev-arbitrum", snap2["venues"])
+            self.assertTrue(snap2["mev_detail"]["arbitrum"]["data_missing"])
+            self.assertFalse(snap2["mev_detail"]["arbitrum"]["rpc_ok"])
+
+            st.rebuild_daily_ledger()
+            rep = st.get_daily_report("2027-01-02")
+            self.assertAlmostEqual(rep["services"]["mev"]["pnl_usd"], 0.0, places=4)
+            self.assertIn("arbitrum", rep["services"]["mev"]["missing_chains"])
+            self.assertTrue(rep["services"]["mev"]["rpc_degraded"])
+            st.conn.close()
+
+            # 3. Day 2 onboarding of Arbitrum onto an existing 2-chain ledger produces $0 fake profit!
+            st2 = LedgerStore(
+                db_path=root / "ledger_onboard.sqlite3",
+                arb_logs_dir=arb_dir,
+                vol_db_path=root / "no_vol.sqlite3",
+                grid_db_path=root / "no_grid.sqlite3",
+                enable_kline_fetch=False,
+            )
+            det_d1 = {
+                "hyperevm": {"venue": "mev-hyperevm", "label": "HyperEVM", "native_symbol": "HYPE", "rpc_ok": True, "data_missing": False, "wallet_native": 2.0, "wallet_usd": 100.0, "claimable_usd": 0.0, "equity_usd": 100.0, "profit_usd": 0.0, "volume_usd": 0.0, "trades": 0, "live_armed": True},
+                "base": {"venue": "mev-base", "label": "Base", "native_symbol": "ETH", "rpc_ok": True, "data_missing": False, "wallet_native": 0.01, "wallet_usd": 20.0, "claimable_usd": 0.0, "equity_usd": 20.0, "profit_usd": 0.0, "volume_usd": 0.0, "trades": 0, "live_armed": True},
+            }
+            st2.conn.execute(
+                "INSERT INTO snapshots (ts_ms, date_cst, portfolio_equity_usd, venues_json, mev_equity_usd, mev_claimable_usd, mev_cum_profit_usd, mev_cum_volume_usd, mev_cum_trades, mev_wallet_usd, mev_detail_json) VALUES (?, '2027-01-01', 120.0, '{\"mev-hyperevm\": 100.0, \"mev-base\": 20.0}', 120.0, 0.0, 0.0, 0.0, 0, 120.0, ?)",
+                (cst_ms("2027-01-01", 20, 0), json.dumps(det_d1)),
+            )
+            det_d2_open = {
+                **det_d1,
+                "arbitrum": {"venue": "mev-arbitrum", "label": "Arbitrum", "native_symbol": "ETH", "rpc_ok": True, "data_missing": False, "wallet_native": 0.01, "wallet_usd": 15.0, "claimable_usd": 5.0, "equity_usd": 20.0, "profit_usd": 5.0, "volume_usd": 100.0, "trades": 1, "live_armed": True},
+            }
+            st2.conn.execute(
+                "INSERT INTO snapshots (ts_ms, date_cst, portfolio_equity_usd, venues_json, mev_equity_usd, mev_claimable_usd, mev_cum_profit_usd, mev_cum_volume_usd, mev_cum_trades, mev_wallet_usd, mev_detail_json) VALUES (?, '2027-01-02', 140.0, '{\"mev-hyperevm\": 100.0, \"mev-base\": 20.0, \"mev-arbitrum\": 20.0}', 140.0, 5.0, 5.0, 100.0, 1, 135.0, ?)",
+                (cst_ms("2027-01-02", 10, 0), json.dumps(det_d2_open)),
+            )
+            det_d2_close = {
+                **det_d1,
+                "arbitrum": {"venue": "mev-arbitrum", "label": "Arbitrum", "native_symbol": "ETH", "rpc_ok": True, "data_missing": False, "wallet_native": 0.01, "wallet_usd": 15.0, "claimable_usd": 17.0, "equity_usd": 32.0, "profit_usd": 17.0, "volume_usd": 400.0, "trades": 2, "live_armed": True},
+            }
+            st2.conn.execute(
+                "INSERT INTO snapshots (ts_ms, date_cst, portfolio_equity_usd, venues_json, mev_equity_usd, mev_claimable_usd, mev_cum_profit_usd, mev_cum_volume_usd, mev_cum_trades, mev_wallet_usd, mev_detail_json) VALUES (?, '2027-01-02', 152.0, '{\"mev-hyperevm\": 100.0, \"mev-base\": 20.0, \"mev-arbitrum\": 32.0}', 152.0, 17.0, 17.0, 400.0, 2, 135.0, ?)",
+                (cst_ms("2027-01-02", 18, 0), json.dumps(det_d2_close)),
+            )
+            st2.conn.commit()
+            st2.rebuild_daily_ledger()
+            rep_d2 = st2.get_daily_report("2027-01-02")
+            self.assertAlmostEqual(rep_d2["services"]["mev"]["pnl_usd"], 12.0, places=4)
+            self.assertAlmostEqual(rep_d2["services"]["mev"]["liq_profit_delta_usd"], 12.0, places=4)
+            self.assertEqual(rep_d2["services"]["mev"]["trades_count"], 1)
+            self.assertAlmostEqual(rep_d2["total"]["pnl_usd"], 12.0, places=4)
+            self.assertAlmostEqual(rep_d2["total"]["reconcile_gap_usd"], 0.0, places=4)
+            st2.conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
