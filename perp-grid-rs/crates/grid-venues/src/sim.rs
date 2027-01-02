@@ -31,6 +31,7 @@ struct SimState {
     positions: HashMap<String, PositionSnapshot>,
     orders: HashMap<String, ExchangeOrder>,
     fail_reads: bool,
+    max_ioc_fill_qty: Option<f64>,
 }
 
 impl SimVenue {
@@ -98,6 +99,7 @@ impl SimVenue {
                 positions: HashMap::new(),
                 orders: HashMap::new(),
                 fail_reads: false,
+                max_ioc_fill_qty: None,
             }),
             seq: AtomicU64::new(1),
             stream_up: AtomicBool::new(true),
@@ -142,6 +144,11 @@ impl SimVenue {
 
     pub fn set_fail_reads(&self, fail: bool) {
         self.inner.lock().fail_reads = fail;
+    }
+
+    /// Cap each IOC order fill size (e.g. for deterministically testing partial flatten retries).
+    pub fn set_max_ioc_fill_qty(&self, cap: Option<f64>) {
+        self.inner.lock().max_ioc_fill_qty = cap;
     }
 
     /// Move simulated market price, triggering crossing limit orders and native stops!
@@ -436,7 +443,7 @@ impl GridVenue for SimVenue {
             };
             let mut st = self.inner.lock();
             let cur_pos = st.positions.get(&req.symbol).map(|p| p.qty).unwrap_or(0.0);
-            let exec_qty = if req.reduce_only {
+            let mut exec_qty = if req.reduce_only {
                 let reduces = (cur_pos > 0.0 && req.side == Side::Sell)
                     || (cur_pos < 0.0 && req.side == Side::Buy);
                 if !reduces {
@@ -446,6 +453,12 @@ impl GridVenue for SimVenue {
             } else {
                 req.qty
             };
+            if let Some(cap) = st.max_ioc_fill_qty {
+                exec_qty = exec_qty.min(cap.max(0.0));
+            }
+            if exec_qty <= 1e-12 {
+                return SubmitOutcome::err(req.client_order_id, "sim_zero_ioc_liquidity");
+            }
             let signed = match req.side {
                 Side::Buy => exec_qty,
                 Side::Sell => -exec_qty,

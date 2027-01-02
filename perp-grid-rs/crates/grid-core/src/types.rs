@@ -588,9 +588,21 @@ pub struct OverlayRuntimeState {
     /// True when protective adverse-trend state recommends pausing new main-grid knife-catching entries
     #[serde(default)]
     pub suggest_pause_grid_entries: bool,
+    /// Set when a previous live overlay leg could not be confirmed flat (stop_grid / adjust_grid).
+    /// Persisted in SQLite so retries survive restarts and pause any new overlay leg until confirmed flat!
+    #[serde(default)]
+    pub pending_flatten_venue: Option<VenueId>,
+    #[serde(default)]
+    pub pending_flatten_symbol: Option<String>,
+    #[serde(default)]
+    pub pending_flatten_reason: Option<String>,
 }
 
 impl OverlayRuntimeState {
+    pub fn has_pending_flatten(&self) -> bool {
+        self.pending_flatten_venue.is_some() && self.pending_flatten_symbol.is_some()
+    }
+
     pub fn shadow_net_pnl_usd(&self) -> f64 {
         self.shadow_realized_pnl_usd + self.shadow_unrealized_pnl_usd + self.shadow_funding_usd
             - self.shadow_fees_usd
