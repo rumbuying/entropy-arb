@@ -159,6 +159,34 @@ pub fn target_notional_for_quote(cfg: &CarryStrategyConfig, q: &CarryCandidateQu
     }
 }
 
+/// Count `(crypto_slots, equity_slots)` that consume `max_active_positions` / `max_equity_positions`.
+/// When `cfg.entry_allowed_venues` is non-empty, legacy draining positions that involve any
+/// paused/non-allowed venue are excluded so core venues (`hl-main`, `lighter-main`, `bulk`) are
+/// never starved of new-entry slots while old paused-venue positions wind down.
+pub fn count_entry_slots(
+    cfg: &CarryStrategyConfig,
+    equity_symbols: &HashSet<String>,
+    positions: &[CarryPosition],
+) -> (usize, usize) {
+    let mut cr = 0usize;
+    let mut eq = 0usize;
+    let filter_core = !cfg.entry_allowed_venues.is_empty();
+    for p in positions {
+        if filter_core
+            && (!cfg.entry_allowed_venues.contains(&p.short_venue)
+                || !cfg.entry_allowed_venues.contains(&p.long_venue))
+        {
+            continue;
+        }
+        if equity_symbols.contains(&p.symbol.to_uppercase()) {
+            eq += 1;
+        } else {
+            cr += 1;
+        }
+    }
+    (cr, eq)
+}
+
 /// Passive ALO maker quote price: join best ask (sell) / best bid (buy), stepping 1 effective tick
 /// inside on wide spreads (>= 6bp) — including Hyperliquid 5-sigfig markets — without ever crossing the book.
 pub fn calc_passive_maker_px(side: Side, bbo: &BboSnapshot, spec: &InstrumentSpec) -> f64 {
@@ -2185,8 +2213,19 @@ pub fn score_carry_pair_with_exec_impact_and_pool(
 
     let mut reason = "ok".to_string();
     let mut eligible = true;
+    let max_default_rt_fee = if cfg.max_default_rt_fee_bps > 0.0 {
+        cfg.max_default_rt_fee_bps
+    } else {
+        MAX_DEFAULT_RT_FEE_BPS
+    };
 
-    if !basis_hybrid_ok && live_apr < cfg.min_entry_apr_pct {
+    if !cfg.entry_allowed_venues.is_empty()
+        && (!cfg.entry_allowed_venues.contains(&short_venue)
+            || !cfg.entry_allowed_venues.contains(&long_venue))
+    {
+        eligible = false;
+        reason = "venue_paused_entry".to_string();
+    } else if !basis_hybrid_ok && live_apr < cfg.min_entry_apr_pct {
         eligible = false;
         reason = format!("live_apr<{:.0}%", cfg.min_entry_apr_pct);
     } else if !basis_hybrid_ok && hist_apr < cfg.min_hist_apr_pct {
@@ -2223,7 +2262,7 @@ pub fn score_carry_pair_with_exec_impact_and_pool(
         };
         reason = format!("basis<{:.1}bp", disp);
     } else if !basis_hybrid_ok
-        && roundtrip_fee_bps > MAX_DEFAULT_RT_FEE_BPS
+        && roundtrip_fee_bps > max_default_rt_fee
         && entry_basis_bps < HIGH_FEE_MIN_ENTRY_BASIS_BPS
         && hist24 < HIGH_FEE_MIN_HIST24_APR
     {
@@ -2231,7 +2270,7 @@ pub fn score_carry_pair_with_exec_impact_and_pool(
         reason = format!("high_fee({:.1}bp)", roundtrip_fee_bps);
     } else if !basis_hybrid_ok
         && cfg.min_hist72_apr_pct > 0.0
-        && roundtrip_fee_bps > MAX_DEFAULT_RT_FEE_BPS
+        && roundtrip_fee_bps > max_default_rt_fee
         && payback_hours > eff_max_payback_h.min(18.0)
     {
         eligible = false;
@@ -2516,16 +2555,21 @@ pub fn evaluate_carry_exit(
     } else {
         cfg.min_hold_hours
     };
+    let loss_guard_hours = (eff_min_hold * 1.5).max(72.0);
     if held_hours >= eff_min_hold
         && live_spread_apr < cfg.exit_apr_pct
         && hist24_spread_apr < cfg.exit_apr_pct
     {
         let hostile_exit =
             exit_basis_bps < -4.0 && !(pos.entry_basis_bps >= 10.0 && gross_basis_mtm_bps >= 0.0);
+        // Even past `loss_guard_hours`, refuse to dump a non-inverted position into >6bp hostile exit basis
+        // unless a >=10bp positive structural entry offset covers it (wait patiently for Maker convergence).
+        let severe_soft_basis_block =
+            live_spread_apr >= -5.0 && pos.entry_basis_bps < 10.0 && exit_basis_bps < -6.0;
         let loss_guard_block = live_spread_apr >= -5.0
             && (total_exit_net_bps < -2.0 || hostile_exit)
-            && held_hours < 72.0;
-        if !loss_guard_block {
+            && held_hours < loss_guard_hours;
+        if !loss_guard_block && !severe_soft_basis_block {
             return ExitDecision::Exit("apr_decay");
         }
     }
@@ -2534,7 +2578,7 @@ pub fn evaluate_carry_exit(
     //     live spread has stayed collapsed (< 3% APR) for >= 6 consecutive scans (30 min),
     //     exit basis is clean (>= -4bp) or round-trip net basis is near breakeven (>= -2bp),
     //     AND closing will NOT lock in a net loss (< -2bp total_exit_net_bps) while funding
-    //     is still non-inverted (>= -5% APR, capped at 72h so dead capital isn't trapped forever).
+    //     is still non-inverted (>= -5% APR, capped at loss_guard_hours so dead capital isn't trapped forever).
     let stale_live_hours = (cfg.min_hold_hours * 3.0).max(STALE_LIVE_MIN_HOURS);
     if held_hours >= stale_live_hours
         && live_spread_apr < stale_live_apr
@@ -2545,7 +2589,7 @@ pub fn evaluate_carry_exit(
             || (pos.entry_basis_bps >= 10.0 && gross_basis_mtm_bps >= 0.0))
     {
         let deep_loss_block =
-            live_spread_apr >= -5.0 && total_exit_net_bps < -2.0 && held_hours < 72.0;
+            live_spread_apr >= -5.0 && total_exit_net_bps < -2.0 && held_hours < loss_guard_hours;
         if !deep_loss_block {
             return ExitDecision::Exit("apr_decay_live");
         }
@@ -3122,9 +3166,13 @@ pub fn soft_close_min_basis_bps(
     est_cum_funding_bps: f64,
 ) -> f64 {
     let entry_credit = pos.entry_basis_bps.clamp(0.0, 20.0);
+    let relax_start_hours = (cfg.min_hold_hours * 1.5).max(84.0);
     let stale_zombie_relax =
-        if held_hours > 84.0 && pos.last_live_apr_pct <= 1.5 && pos.last_hist24_apr_pct <= 3.0 {
-            ((held_hours - 84.0) / 24.0 * 3.0).clamp(0.0, 15.0)
+        if held_hours > relax_start_hours
+            && pos.last_live_apr_pct <= 1.5
+            && pos.last_hist24_apr_pct <= 3.0
+        {
+            ((held_hours - relax_start_hours) / 24.0 * 3.0).clamp(0.0, 15.0)
         } else {
             0.0
         };
@@ -3188,7 +3236,8 @@ pub fn soft_close_min_basis_bps(
     // - Moderately negative (-30% < APR < -15%): -5.0bp (minus 75% positive entry credit);
     // - Deeply negative (<= -30% APR): -7.0bp (minus 75% positive entry credit).
     if pos.last_live_apr_pct >= -5.0 {
-        if held_hours < 72.0 {
+        let tight_guard_hours = (cfg.min_hold_hours * 1.5).max(72.0);
+        if held_hours < tight_guard_hours {
             let net_floor_basis =
                 -2.0 + pos.roundtrip_fee_bps - pos.entry_basis_bps - est_cum_funding_bps;
             let struct_floor = if pos.entry_basis_bps >= 10.0 {
@@ -3197,8 +3246,12 @@ pub fn soft_close_min_basis_bps(
                 -2.0
             };
             net_floor_basis.max(struct_floor)
-        } else {
+        } else if pos.entry_basis_bps >= 10.0 {
             (-4.0 - entry_credit - stale_zombie_relax).max(-30.0)
+        } else {
+            // Non-inverted soft exit without structural >=10bp entry offset: preserve -4.0bp base
+            // and never relax past -6.0bp on stale hours (wait patiently for Maker convergence).
+            (-4.0 - entry_credit).max(-6.0)
         }
     } else if pos.last_live_apr_pct >= -15.0 {
         (-3.0 - 0.75 * entry_credit).max(-25.0)
@@ -3885,6 +3938,15 @@ impl FundingCarryEngine {
             }
         }
         (cr, eq)
+    }
+
+    /// Count active positions that belong to `entry_allowed_venues` (core venues).
+    /// When `entry_allowed_venues` is set (Goal B venue consolidation), legacy positions on paused
+    /// draining venues (e.g. Arcus / PopDEX / Backpack / HL-XYZ / Lighter-RH) are excluded from the
+    /// new-entry slot cap so core venues (HL / Lighter-Main / Bulk) can still deploy idle margin up
+    /// to `max_active_positions` while legacy positions wind down naturally.
+    fn entry_slot_counts(&self, positions: &[CarryPosition]) -> (usize, usize) {
+        count_entry_slots(&self.cfg, &self.equity_symbols, positions)
     }
 
     pub fn summary(&self) -> CarryStatusSummary {
@@ -5709,7 +5771,7 @@ impl FundingCarryEngine {
                         Some(_) => (None, true),
                         None => (None, false),
                     };
-                    let (cr, eq) = self.slot_counts(&st.active_positions);
+                    let (cr, eq) = self.entry_slot_counts(&st.active_positions);
                     (cr, eq, same, other)
                 };
                 if held_other_pair {
@@ -7049,7 +7111,7 @@ impl FundingCarryEngine {
             return;
         }
         let held_syms: HashSet<String> = active_snapshot.iter().map(|p| p.symbol.clone()).collect();
-        let (crypto_cnt, equity_cnt) = self.slot_counts(&active_snapshot);
+        let (crypto_cnt, equity_cnt) = self.entry_slot_counts(&active_snapshot);
 
         // Identify congested collateral pools (low free margin ratio, low absolute free collateral,
         // or Bulk gross notional near its liq headroom ceiling) so `smart_rotation` can BOTH:
@@ -13369,5 +13431,208 @@ mod tests {
         assert!(!removed_imb);
         assert_eq!(active_imb.len(), 1);
         assert_eq!(active_imb[0].version, 2);
+    }
+
+    #[test]
+    fn test_goal_b_entry_allowed_venues_and_low_fee_gate() {
+        let mut cfg = test_cfg();
+        cfg.entry_allowed_venues = vec![VenueId::HlMain, VenueId::LighterMain, VenueId::Bulk];
+        cfg.max_default_rt_fee_bps = 6.0;
+        cfg.min_entry_apr_pct = 55.0;
+        cfg.min_hist_apr_pct = 35.0;
+
+        let s_f = VenueFundingData {
+            live_apr_pct: 70.0,
+            avg24_apr_pct: 50.0,
+            avg72_apr_pct: 40.0,
+            vol_24h_usd: Some(2_000_000.0),
+            has_hist: true,
+        };
+        let l_f = VenueFundingData {
+            live_apr_pct: 5.0,
+            avg24_apr_pct: 5.0,
+            avg72_apr_pct: 5.0,
+            vol_24h_usd: Some(2_000_000.0),
+            has_hist: true,
+        };
+
+        // Non-allowed venue (Backpack) must be blocked for new opens.
+        let q_bp = score_carry_pair(
+            &cfg,
+            "TEST",
+            VenueId::HlMain,
+            VenueId::Backpack,
+            &s_f,
+            &l_f,
+            10.0,
+            10.0,
+            2.0,
+            2.0,
+            5000.0,
+            5000.0,
+            1.5,
+            2.0,
+        );
+        assert!(!q_bp.eligible);
+        assert_eq!(q_bp.reason, "venue_paused_entry");
+
+        // Allowed venues with RT fee > 6.0bp (e.g. 9.0bp) and <80% hist APR / <8bp entry basis must be blocked.
+        let q_hi_fee = score_carry_pair(
+            &cfg,
+            "TEST",
+            VenueId::HlMain,
+            VenueId::Bulk,
+            &s_f,
+            &l_f,
+            10.0,
+            10.0,
+            2.0,
+            2.0,
+            5000.0,
+            5000.0,
+            4.5,
+            0.0,
+        );
+        assert!(!q_hi_fee.eligible);
+        assert!(q_hi_fee.reason.starts_with("high_fee"), "got {}", q_hi_fee.reason);
+
+        // Allowed venues with <= 6.0bp RT fee (HL Maker 1.5bp + Lighter 0bp = 3.0bp RT) pass cleanly.
+        let q_ok = score_carry_pair(
+            &cfg,
+            "TEST",
+            VenueId::HlMain,
+            VenueId::LighterMain,
+            &s_f,
+            &l_f,
+            10.0,
+            10.0,
+            2.0,
+            2.0,
+            5000.0,
+            5000.0,
+            1.5,
+            0.0,
+        );
+        assert!(q_ok.eligible, "expected eligible, got {}", q_ok.reason);
+    }
+
+    #[test]
+    fn test_goal_b_legacy_draining_positions_do_not_block_core_slots() {
+        let mut cfg = test_cfg();
+        cfg.entry_allowed_venues = vec![VenueId::HlMain, VenueId::LighterMain, VenueId::Bulk];
+        cfg.max_active_positions = 6;
+        let eq_syms: HashSet<String> = ["MU", "MRNA"].iter().map(|s| s.to_string()).collect();
+
+        let mk_pos = |sym: &str, sv: VenueId, lv: VenueId| CarryPosition {
+            symbol: sym.into(),
+            short_venue: sv,
+            long_venue: lv,
+            qty: 10.0,
+            notional_usd: 300.0,
+            short_entry_px: 10.0,
+            long_entry_px: 10.0,
+            entry_basis_bps: 0.0,
+            roundtrip_fee_bps: 3.0,
+            opened_ts_us: 0,
+            last_update_ts_us: 0,
+            last_live_apr_pct: 60.0,
+            last_hist24_apr_pct: 40.0,
+            last_hist72_apr_pct: 40.0,
+            last_exit_basis_bps: 0.0,
+            est_cum_funding_usd: 0.0,
+            short_move_pct: 0.0,
+            min_liq_dist_pct: None,
+            min_venue_free_ratio: None,
+            stale_live_streak: 0,
+            severe_flip_streak: 0,
+            last_trade_ts_us: 0,
+            position_id: format!("test-{sym}"),
+            version: 1,
+        };
+
+        let positions = vec![
+            // 4 core positions
+            mk_pos("MON", VenueId::LighterMain, VenueId::HlMain),
+            mk_pos("LTC", VenueId::HlMain, VenueId::Bulk),
+            mk_pos("MEGA", VenueId::Bulk, VenueId::HlMain),
+            mk_pos("BIO", VenueId::LighterMain, VenueId::HlMain),
+            // 5 legacy paused-venue draining positions
+            mk_pos("VVV", VenueId::Arcus, VenueId::LighterMain),
+            mk_pos("MU", VenueId::Bulk, VenueId::PopDex),
+            mk_pos("MRNA", VenueId::HlXyz, VenueId::Arcus),
+            mk_pos("W", VenueId::Backpack, VenueId::HlMain),
+            mk_pos("CC", VenueId::Backpack, VenueId::HlMain),
+        ];
+
+        let (core_cr, core_eq) = count_entry_slots(&cfg, &eq_syms, &positions);
+        assert_eq!(core_cr, 4, "only core-venue crypto positions should consume entry slots");
+        assert_eq!(core_eq, 0, "legacy equity positions on paused venues should not consume entry slots");
+
+        // When entry_allowed_venues is empty, every position counts as usual.
+        cfg.entry_allowed_venues.clear();
+        let (all_cr, all_eq) = count_entry_slots(&cfg, &eq_syms, &positions);
+        assert_eq!(all_cr, 7);
+        assert_eq!(all_eq, 2);
+    }
+
+    #[test]
+    fn test_goal_b_long_hold_keeps_hostile_exit_guard_active() {
+        let mut cfg = test_cfg();
+        cfg.min_hold_hours = 72.0;
+        cfg.exit_apr_pct = 0.0;
+        let pos = CarryPosition {
+            symbol: "VVV".into(),
+            short_venue: VenueId::LighterMain,
+            long_venue: VenueId::HlMain,
+            qty: 10.0,
+            notional_usd: 500.0,
+            short_entry_px: 50.0,
+            long_entry_px: 50.0,
+            entry_basis_bps: 2.0,
+            roundtrip_fee_bps: 3.0,
+            opened_ts_us: 0,
+            last_update_ts_us: 0,
+            last_live_apr_pct: -1.0,
+            last_hist24_apr_pct: -1.0,
+            last_hist72_apr_pct: 5.0,
+            last_exit_basis_bps: -12.0,
+            est_cum_funding_usd: 0.5,
+            short_move_pct: 0.0,
+            min_liq_dist_pct: None,
+            min_venue_free_ratio: None,
+            stale_live_streak: 0,
+            severe_flip_streak: 0,
+            last_trade_ts_us: 0,
+            position_id: "test".into(),
+            version: 1,
+        };
+        // At 80h (< 108h loss_guard_hours), hostile exit basis (-12bp) must NOT dump on apr_decay!
+        let now_80h = 80_i64 * 3_600_000_000;
+        let dec = evaluate_carry_exit(&cfg, &pos, now_80h, -1.0, -1.0, -12.0, None, false);
+        assert_eq!(dec, ExitDecision::Hold);
+
+        // Even at 140h (> 108h loss_guard_hours), a non-inverted position without >=10bp structural entry
+        // must defer apr_decay when exit basis is < -6.0bp, and cap soft_close_min_basis_bps at -6.0bp.
+        let now_140h = 140_i64 * 3_600_000_000;
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &pos, now_140h, -1.0, -1.0, -8.5, None, false),
+            ExitDecision::Hold
+        );
+        assert_eq!(
+            evaluate_carry_exit(&cfg, &pos, now_140h, -1.0, -1.0, -5.5, None, false),
+            ExitDecision::Exit("apr_decay")
+        );
+        let floor_140h = soft_close_min_basis_bps(&cfg, &pos, "apr_decay", 140.0, 10.0);
+        assert!(
+            (floor_140h - (-6.0)).abs() < 1e-9,
+            "expected -6.0bp cap with +2bp entry credit, got {floor_140h}"
+        );
+        let mut zero_entry_pos = pos.clone();
+        zero_entry_pos.entry_basis_bps = 0.0;
+        let floor_zero = soft_close_min_basis_bps(&cfg, &zero_entry_pos, "apr_decay", 180.0, 10.0);
+        assert!(
+            (floor_zero - (-4.0)).abs() < 1e-9,
+            "expected -4.0bp strict floor with 0bp entry even at 180h, got {floor_zero}"
+        );
     }
 }

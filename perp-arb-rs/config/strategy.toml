@@ -18,9 +18,8 @@ vol_ledger_path = "/root/code/entropy/perp-vol-rs/data/venue-ledger.json"
 [general.ignored_venue_symbols]
 
 [risk]
-# Plan A (with real per-venue/symbol IMR modeling): 0.30 open gate (0.25 post-open floor)
-# pairs with 0.18 emergency_free_margin_ratio for a wide 7% anti-whipsaw buffer.
-min_free_margin_ratio = 0.30
+# Goal B concentrated margin safety: 0.32 open gate leaves generous anti-whipsaw buffer above 0.18 emergency floor
+min_free_margin_ratio = 0.32
 max_net_exposure_usd = 480.0
 max_global_exposure_usd = 700.0
 daily_loss_limit_usd = 35.0
@@ -36,15 +35,18 @@ symbol_cooldown_sec = 300
 [carry]
 enabled = true
 rebalance_interval_sec = 300
-# Crypto slots (15) + dedicated US-Equity slots (4, never crowded out by Crypto!)
-max_active_positions = 15
-max_equity_positions = 4
-# APR-tiered per-leg sizing ($5.0k 6-pool ~2.0x tier): >=60% (hist>=30%) -> $580, 30-60% -> $450, <30% -> $300
-position_notional_usd = 450.0
-high_apr_threshold_pct = 60.0
-high_apr_notional_usd = 580.0
-low_apr_threshold_pct = 30.0
-low_apr_notional_usd = 300.0
+# Goal B Concentrated High-APR Carry: focus capital into Top 6 crypto (+1 equity) durable low-fee gems
+max_active_positions = 6
+max_equity_positions = 1
+# Restrict NEW opens/top-ups to core low-fee venues (existing positions on arcus/popdex/backpack wind down cleanly!)
+entry_allowed_venues = ["hl-main", "lighter-main", "bulk", "hl-xyz"]
+max_default_rt_fee_bps = 6.0
+# Concentrated sizing: >=75% APR -> $1000, 55-75% -> $750, floor -> $500 (no tiny $100 fee-burning stubs!)
+position_notional_usd = 750.0
+high_apr_threshold_pct = 75.0
+high_apr_notional_usd = 1000.0
+low_apr_threshold_pct = 55.0
+low_apr_notional_usd = 500.0
 # Boot-time cross-venue auto-discovery (strictly skips ignored_symbols & commodities/indices/FX!)
 auto_discover_candidates = true
 auto_discover_max_crypto = 105
@@ -57,7 +59,7 @@ basis_entry_min_live_apr_pct = 15.0
 basis_entry_min_hist_apr_pct = 12.0
 # Tilt ranking strongly toward idle margin pools (e.g. PopDEX / Arcus / Lighter) & dynamically scale down size on tight pools
 capital_balance_bonus_apr = 12.0
-min_scaled_notional_usd = 100.0
+min_scaled_notional_usd = 300.0
 # Extreme two-sided funding risk penalty: discount & gate fragile pairs where our paying leg bleeds deeply
 # (e.g. short leg < -50% or long leg > +50%) or gross two-sided absolute funding (`|short| + |long|`) is extreme.
 bleeding_leg_warn_apr_pct = 40.0
@@ -97,17 +99,17 @@ maker_leader_chase_bps = 5.0
 maker_toxic_settle_ms = 800
 maker_fallback_to_taker_on_close = false
 maker_open_taker_fallback_buffer_bps = 3.0
-min_entry_apr_pct = 25.0
-min_hist_apr_pct = 18.0
-min_hist72_apr_pct = 10.0
-exit_apr_pct = 6.0
+min_entry_apr_pct = 55.0
+min_hist_apr_pct = 35.0
+min_hist72_apr_pct = 20.0
+exit_apr_pct = 0.0
 flip_exit_apr_pct = -10.0
-min_hold_hours = 16.0
+min_hold_hours = 72.0
 # Plan 1: forbid negative entry basis by default (0.0bp; <=5bp low-fee + >=50% hist APR gems allow -1.5bp)
 max_entry_adverse_basis_bps = 0.0
-max_payback_hours = 24.0
-min_24h_vol_usd = 50000.0
-max_leg_spread_bps = 15.0
+max_payback_hours = 16.0
+min_24h_vol_usd = 100000.0
+max_leg_spread_bps = 8.0
 slippage_bps = 35.0
 # 16s spacing guarantees HL & Arcus drip pools + 15s reconcile refresh between sequential entries
 entry_spacing_sec = 16
@@ -352,7 +354,7 @@ forecast_minutes = 60
 exit_sizes_pct = [100, 50, 25]
 entry_eval_hold_hours = 24.0
 candidate_history_limit = 20
-live_exit_min_threshold_bps = 10.0
+live_exit_min_threshold_bps = 6.0
 live_exit_confirm_secs = 3
 live_exit_retry_cooldown_sec = 90
 live_exit_reopen_cooldown_sec = 1800
@@ -400,7 +402,7 @@ telegram_enabled = true
 [[symbols]]
 symbol = "NVDA"
 asset_class = "us-equity"
-enabled = true
+enabled = false
 reduce_only = true
 maker_venues = ["arcus"]
 primary_hedge = "entropy-io"
@@ -412,7 +414,7 @@ edge_bps = 5.0
 [[symbols]]
 symbol = "AAPL"
 asset_class = "us-equity"
-enabled = true
+enabled = false
 reduce_only = true
 maker_venues = ["arcus"]
 primary_hedge = "entropy-io"
@@ -424,7 +426,7 @@ edge_bps = 5.0
 [[symbols]]
 symbol = "GOOGL"
 asset_class = "us-equity"
-enabled = true
+enabled = false
 reduce_only = true
 maker_venues = ["arcus"]
 primary_hedge = "entropy-io"
@@ -449,7 +451,7 @@ edge_bps = 5.0
 [[symbols]]
 symbol = "MU"
 asset_class = "us-equity"
-enabled = true
+enabled = false
 reduce_only = true
 maker_venues = ["arcus"]
 primary_hedge = "entropy-io"

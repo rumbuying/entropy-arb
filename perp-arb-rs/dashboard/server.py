@@ -1377,7 +1377,10 @@ def parse_daily_summary(current_equity: dict, *, verified_flows=None) -> dict:
         eq_rows = []
         prev_close_row = None
         prev_close_ts_us = -1.0
-        _core_pools = {"entropy-io", "arcus", "lighter-main", "lighter-rh", "popdex", "bulk"}
+        # Only permanent core Arb pools enforce the >= $50 transient-429 guard; paused/draining
+        # venues (lighter-rh, arcus, popdex, bulk, backpack, ondo) may intentionally be withdrawn
+        # below $50 and must NEVER discard valid daily equity samples!
+        _core_pools = {"entropy-io", "lighter-main"}
         for p in eq_paths:
             for r in read_jsonl(p):
                 ts_us = r.get("ts_us")
@@ -2648,9 +2651,12 @@ def _portal_state(state: dict) -> dict:
         "us_equity_session": state["us_equity_session"],
         "health": {"toxic_defenses": (state.get("health") or {}).get("toxic_defenses")},
         "daily": {k: state["daily"].get(k) for k in ("venues", "pnl_usd", "trades_total", "fees_usd")},
-        "carry": {k: carry.get(k) for k in (
-            "pool_balances", "active_positions", "max_active_positions", "weighted_live_apr_pct",
-            "est_daily_usd", "portfolio_notional_usd", "weighted_hist_apr_pct")},
+        "carry": {
+            **{k: carry.get(k) for k in (
+                "pool_balances", "active_positions", "max_active_positions", "weighted_live_apr_pct",
+                "est_daily_usd", "portfolio_notional_usd", "weighted_hist_apr_pct")},
+            "top_candidates": (carry.get("top_candidates") or [])[:8],
+        },
     }
 
 

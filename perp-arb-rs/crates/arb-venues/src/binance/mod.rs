@@ -215,8 +215,10 @@ impl BinanceFuturesLeader {
                         );
                         this.ws_ready.store(true, Ordering::SeqCst);
                         let _ = market_tx.send(MarketEvent::StreamUp(VenueId::BinanceF));
-                        let mut ping_iv = tokio::time::interval(Duration::from_secs(20));
+                        let mut ping_iv = tokio::time::interval(Duration::from_secs(10));
                         ping_iv.tick().await;
+                        let mut last_rx = tokio::time::Instant::now();
+                        let mut ticks: u64 = 0;
 
                         loop {
                             tokio::select! {
@@ -224,21 +226,32 @@ impl BinanceFuturesLeader {
                                     if *shutdown.borrow() { break; }
                                 }
                                 _ = ping_iv.tick() => {
-                                    if sink.send(Message::Ping(vec![])).await.is_err() {
+                                    ticks += 1;
+                                    // Guard against half-open TCP stalls (e.g. Binance 24h forced disconnect without FIN):
+                                    // with 40+ active bookTicker streams, frames arrive every <100ms; >=25s silence means dead socket.
+                                    if last_rx.elapsed() >= Duration::from_secs(25) {
+                                        warn!("[binance-f] WS read idle timeout ({:.1}s) — reconnecting", last_rx.elapsed().as_secs_f64());
+                                        break;
+                                    }
+                                    if ticks % 2 == 0 && sink.send(Message::Ping(vec![])).await.is_err() {
                                         break;
                                     }
                                 }
                                 frame = read.next() => {
                                     match frame {
                                         Some(Ok(Message::Text(txt))) => {
+                                            last_rx = tokio::time::Instant::now();
                                             if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                                                 this.handle_ticker_msg(&v, &market_tx);
                                             }
                                         }
                                         Some(Ok(Message::Ping(p))) => {
+                                            last_rx = tokio::time::Instant::now();
                                             let _ = sink.send(Message::Pong(p)).await;
                                         }
-                                        Some(Ok(Message::Pong(_))) => {}
+                                        Some(Ok(Message::Pong(_))) => {
+                                            last_rx = tokio::time::Instant::now();
+                                        }
                                         Some(Ok(Message::Close(_))) | None => break,
                                         Some(Err(e)) => {
                                             warn!("[binance-f] WS error: {}", e);

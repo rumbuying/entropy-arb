@@ -194,6 +194,13 @@ pub struct CarryStrategyConfig {
     /// Cooldown duration (seconds) after hitting `maker_skip_cooldown_streak` so other candidates get the 55s Maker slot
     #[serde(default = "default_carry_maker_skip_cooldown_secs")]
     pub maker_skip_cooldown_secs: u64,
+    /// Optional allowlist of venues permitted for NEW Carry opens/top-ups (empty = allow all connected venues).
+    /// Already-open positions on non-listed venues remain fully monitored, reconciled, and cleanly exited.
+    #[serde(default)]
+    pub entry_allowed_venues: Vec<VenueId>,
+    /// Default max round-trip fee (bps) for routine Carry opens before requiring high entry basis or >=80% hist APR.
+    #[serde(default = "default_carry_max_default_rt_fee_bps")]
+    pub max_default_rt_fee_bps: f64,
     /// Mode A Basis-Convergence & Cashflow Ledger sidecar configuration (omitting `[carry.basis]` keeps it off).
     #[serde(default)]
     pub basis: CarryBasisConfig,
@@ -415,6 +422,8 @@ impl Default for CarryStrategyConfig {
             idle_pool_max_adverse_basis_bps: default_carry_idle_pool_max_adverse_basis(),
             maker_skip_cooldown_streak: default_carry_maker_skip_cooldown_streak(),
             maker_skip_cooldown_secs: default_carry_maker_skip_cooldown_secs(),
+            entry_allowed_venues: Vec::new(),
+            max_default_rt_fee_bps: default_carry_max_default_rt_fee_bps(),
             basis: CarryBasisConfig::default(),
             candidates: Vec::new(),
         }
@@ -741,6 +750,7 @@ fn default_carry_high_apr_max_adverse_basis() -> f64 { 3.5 }
 fn default_carry_idle_pool_max_adverse_basis() -> f64 { 4.0 }
 fn default_carry_maker_skip_cooldown_streak() -> u32 { 3 }
 fn default_carry_maker_skip_cooldown_secs() -> u64 { 900 }
+fn default_carry_max_default_rt_fee_bps() -> f64 { 10.0 }
 fn default_basis_observe_interval_ms() -> u64 { 1000 }
 fn default_basis_history_hours() -> Vec<u64> { vec![6, 24, 72] }
 fn default_basis_forecast_minutes() -> u64 { 60 }
