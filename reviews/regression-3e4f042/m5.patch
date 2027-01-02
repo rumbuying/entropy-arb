@@ -1,0 +1,151 @@
+--- a/perp-vol-rs/crates/vol-engine/src/engine.rs
++++ b/perp-vol-rs/crates/vol-engine/src/engine.rs
+@@ -5495,6 +5495,148 @@
+         }
+     }
+
++    fn third_cfg() -> VolTaskConfig {
++        let mut cfg = base_sim_task("third", vec!["ETH"]);
++        cfg.mode = VolMode::SingleVenueMm;
++        cfg.primary_venue = VenueId::SimA;
++        cfg.hedge_venue = VenueId::SimA;
++        cfg.count_hedge_as_target = false;
++        cfg.mm_max_pos_notional_usd = 900.0;
++        cfg.mm_min_spread_bps = 0.5;
++        cfg.mm_edge_bps = 1.0;
++        cfg.mm_min_requote_ms = 500;
++        cfg.mm_deadband_bps = 0.5;
++        cfg
++    }
++
++    #[tokio::test]
++    async fn third_cancel_without_fill_lookup() {
++        for unsupported in [false, true] {
++            let (mut e, _h, sim, _b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
++            sim.set_unsupported_order_fills(unsupported);
++            sim.push_bbo("ETH", 2999.5, 3000.5, 0.0);
++            e.create_task_inner(third_cfg(), true).unwrap();
++            e.reconcile_all().await;
++            e.step_once_for_test().await;
++            assert_eq!(sim.open_order_count(), 2);
++            e.sim_mode = false;
++            e.stop_task_inner("third", false, "stop".into()).await.unwrap();
++            for _ in 0..10 {
++                e.reconcile_all().await;
++                e.step_once_for_test().await;
++            }
++            let t = &e.tasks["third"];
++            let pending = t.mm_syms["ETH"].pending_confirm_orders.len();
++            println!("CANCEL unsupported={unsupported} status={:?} open={} pending={pending}",
++                     t.stored.status, sim.open_order_count());
++            assert_eq!(sim.open_order_count(), 0);
++            assert!(sim.fetch_account_snapshot().await.unwrap().positions.is_empty());
++            assert_eq!(t.stored.status, TaskStatus::Stopped);
++        }
++    }
++
++    #[tokio::test]
++    async fn third_unconsumed_fill_without_lookup_after_restart() {
++        for unsupported in [false, true] {
++            let (mut e, _h, sim, _b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
++            sim.set_unsupported_order_fills(unsupported);
++            sim.push_bbo("ETH", 2999.5, 3000.5, 0.0);
++            e.create_task_inner(third_cfg(), true).unwrap();
++            e.reconcile_all().await;
++            e.step_once_for_test().await;
++            let px = e.tasks["third"].mm_syms["ETH"].bid_order.as_ref().unwrap().price;
++            sim.push_bbo("ETH", px - 0.05, px + 0.10, 0.0);
++            assert_eq!(sim.open_order_count(), 1);
++            e.sim_mode = false;
++            e.stop_task_inner("third", true, "stop".into()).await.unwrap();
++            let (mut reboot, _h2) = VolEngine::new(
++                e.venues.clone(), None, e.specs.clone(), e.bbos.clone(),
++                e.store.clone(), e.risk.clone(), false, 15, Some(42),
++            ).unwrap();
++            drop(e);
++            let (_tx, rx) = watch::channel(false);
++            let venue = sim.clone();
++            let events = reboot.event_sender();
++            tokio::spawn(async move { venue.start_streams(vec!["ETH".into()], events, rx).await });
++            tokio::time::sleep(Duration::from_millis(20)).await;
++            for _ in 0..10 {
++                reboot.reconcile_all().await;
++                reboot.step_once_for_test().await;
++            }
++            let t = &reboot.tasks["third"];
++            let qty = sim.fetch_account_snapshot().await.unwrap().positions.iter()
++                .find(|p| p.symbol == "ETH").map(|p| p.qty).unwrap_or_default();
++            let foreign = reboot.guard.foreign_pos_qty(VenueId::SimA, "ETH");
++            println!("REBOOT unsupported={unsupported} status={:?} actual={qty} foreign={foreign}",
++                     t.stored.status);
++            assert!(qty.abs() < 1e-6);
++            assert_eq!(t.stored.status, TaskStatus::Stopped);
++        }
++    }
++
++    #[tokio::test]
++    async fn third_delayed_ioc_confirmation() {
++        for unsupported in [false, true] {
++            let (mut e, _h, sim, _b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
++            sim.set_unsupported_order_fills(unsupported);
++            sim.push_bbo("ETH", 2999.5, 3000.5, 0.0);
++            let cfg = third_cfg();
++            e.create_task_inner(cfg.clone(), true).unwrap();
++            e.reconcile_all().await;
++            e.step_once_for_test().await;
++            let px = e.tasks["third"].mm_syms["ETH"].bid_order.as_ref().unwrap().price;
++            sim.push_bbo("ETH", px - 0.05, px + 0.10, 0.0);
++            e.step_once_for_test().await;
++            assert!((e.tasks["third"].mm_syms["ETH"].pos.qty - 0.1).abs() < 1e-6);
++            sim.inject_foreign_position("ETH", 0.3);
++            e.sim_mode = false;
++            // Delay private fills across the retry interval, keeping REST available.
++            let _delayed = e.event_rx.take();
++            e.stop_task_inner("third", true, "stop".into()).await.unwrap();
++            let qty = || async {
++                sim.fetch_account_snapshot().await.unwrap().positions.iter()
++                    .find(|p| p.symbol == "ETH").map(|p| p.qty).unwrap_or_default()
++            };
++            let first = qty().await;
++            assert!((first - 0.3).abs() < 1e-6);
++            tokio::time::sleep(Duration::from_millis(2600)).await;
++            e.tick_mm_flatten_all("third", &cfg, now_ms()).await;
++            let second = qty().await;
++            let pending_exits = e.tasks["third"].mm_syms["ETH"].pending_confirm_orders
++                .iter().filter(|o| o.is_exit).count();
++            println!("IOC unsupported={unsupported} after_first={first} after_retry={second} pending_exits={pending_exits}");
++            assert!((second - 0.3).abs() < 1e-6);
++        }
++    }
++
++    #[tokio::test]
++    async fn third_reprice_without_fill_lookup() {
++        for unsupported in [false, true] {
++            let (mut e, _h, sim, _b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
++            sim.set_unsupported_order_fills(unsupported);
++            sim.set_block_maker_fills(true);
++            sim.push_bbo("ETH", 2999.5, 3000.5, 0.0);
++            e.create_task_inner(third_cfg(), true).unwrap();
++            e.reconcile_all().await;
++            e.step_once_for_test().await;
++            assert_eq!(sim.open_order_count(), 2);
++            e.sim_mode = false;
++            tokio::time::sleep(Duration::from_millis(600)).await;
++            sim.push_bbo("ETH", 3000.5, 3001.5, 0.0);
++            e.step_once_for_test().await;
++            for _ in 0..5 {
++                tokio::time::sleep(Duration::from_millis(200)).await;
++                e.reconcile_all().await;
++                e.step_once_for_test().await;
++            }
++            let t = &e.tasks["third"];
++            let pending = t.mm_syms["ETH"].pending_confirm_orders.len();
++            println!("REPRICE unsupported={unsupported} status={:?} open={} pending={pending}",
++                     t.stored.status, sim.open_order_count());
++            assert_eq!(sim.open_order_count(), 2);
++        }
++    }
++
+     #[tokio::test]
+     async fn m5_issue04cd_foreign_position_preserved_and_restart_reconciles_unconsumed_fill() {
+         let make_m5_cfg = |id: &str| {
