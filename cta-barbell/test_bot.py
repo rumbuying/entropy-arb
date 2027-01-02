@@ -14,7 +14,10 @@ from unittest.mock import patch
 import numpy as np
 
 from bot import CtaBarbellBot, check_wallet_isolation, round_hl_px, round_hl_sz
+import dashboard_server as cta_dash
 from strategy import compute_signals_and_targets
+
+CONFIG_PATH = Path(__file__).resolve().parent / "config.toml"
 
 
 def make_synthetic_candles(n_coins: int = 20, n_hours: int = 900, drift_scale: float = 0.0005):
@@ -41,7 +44,7 @@ def make_synthetic_candles(n_coins: int = 20, n_hours: int = 900, drift_scale: f
 
 class TestCtaBarbell(unittest.TestCase):
     def setUp(self):
-        self.cfg = tomllib.loads(Path("/root/code/entropy/cta-barbell/config.toml").read_text())
+        self.cfg = tomllib.loads(CONFIG_PATH.read_text())
 
     def test_cs_neutrality_and_ts_directionality(self):
         candles, now_ms = make_synthetic_candles(n_coins=20, n_hours=900, drift_scale=0.0006)
@@ -92,7 +95,7 @@ class TestCtaBarbell(unittest.TestCase):
 
     def test_hard_dd_kill_switch_flattens_and_halts(self):
         with tempfile.TemporaryDirectory() as td:
-            cfg = tomllib.loads(Path("/root/code/entropy/cta-barbell/config.toml").read_text())
+            cfg = tomllib.loads(CONFIG_PATH.read_text())
             cfg["execution"]["state_path"] = f"{td}/state.json"
             cfg["execution"]["rebalance_log_path"] = f"{td}/rebal.jsonl"
             cfg["execution"]["ledger_snapshot_path"] = f"{td}/ledger.json"
@@ -122,6 +125,313 @@ class TestCtaBarbell(unittest.TestCase):
         with patch("bot.load_env_file", return_value={"HL_ACCOUNT_ADDRESS": "0xAbC123"}):
             with self.assertRaises(RuntimeError):
                 check_wallet_isolation("0xabc123", None)
+
+    def _make_live_bot(self, td: str, cfg_override: dict | None = None):
+        cfg = tomllib.loads(CONFIG_PATH.read_text())
+        cfg["execution"]["state_path"] = f"{td}/state.json"
+        cfg["execution"]["rebalance_log_path"] = f"{td}/rebal.jsonl"
+        cfg["execution"]["ledger_snapshot_path"] = f"{td}/ledger.json"
+        cfg["execution"]["flatten_retry_secs"] = 0
+        if cfg_override:
+            for k, v in cfg_override.items():
+                cfg[k].update(v)
+        env_path = Path(td) / ".env"
+        env_path.write_text(
+            "CTA_HL_PRIVATE_KEY=0x" + "11" * 32 + "\n"
+            "CTA_HL_ACCOUNT_ADDRESS=0x000000000000000000000000000000000000dEaD\n"
+        )
+        with patch("bot.Info"), patch("bot.Exchange"), patch("bot.check_wallet_isolation"):
+            bot = CtaBarbellBot(cfg, live=True, env_file=env_path)
+        bot.sz_decimals["X"] = 2
+        return bot, cfg
+
+    def test_issue01_live_dd_flatten_rejection_partial_dust_timeout_and_restart(self):
+        """#01: Rejected/partial/timeout/sub-$10.5 flatten MUST retain pending_flatten, keep real exposure, retry, survive restart, and block new entries."""
+        with tempfile.TemporaryDirectory() as td:
+            bot, cfg = self._make_live_bot(td)
+            bot.state["peak_initialized"] = True
+            bot.state["initial_equity_usd"] = 1800.0
+            bot.state["peak_equity_usd"] = 1800.0
+            info_map = {"X": {"mid_px": 100.0, "sz_decimals": 2}}
+
+            sim = {"eq": 1540.0, "pos": {"X": 1.0}, "open_orders": [], "orders_sent": []}
+            outcomes = [
+                # Attempt 1: top-level ok, per-order error=rejected
+                {"status": "ok", "response": {"data": {"statuses": [{"error": "rejected"}]}}},
+                # Attempt 2: partial fill 0.6 -> 0.4 remaining
+                {"status": "ok", "response": {"data": {"statuses": [{"filled": {"totalSz": "0.6", "avgPx": "100.0"}}]}}, "_fill": 0.6},
+                # Attempt 3: timeout exception (fills 0.35 on exchange leaving 0.05 = $5 < $10.5 min_trade!)
+                {"_raise": TimeoutError("ioc timeout"), "_fill": 0.35},
+                # Attempt 4 (after restart): closes remaining 0.05 ($5 < $10.5!) cleanly
+                {"status": "ok", "response": {"data": {"statuses": [{"filled": {"totalSz": "0.05", "avgPx": "100.0"}}]}}, "_fill": 0.05},
+            ]
+
+            def fake_user_state(_addr):
+                aps = []
+                for sym, q in sim["pos"].items():
+                    if abs(q) > 1e-12:
+                        aps.append({"position": {"coin": sym, "szi": str(q), "entryPx": "100.0", "unrealizedPnl": "0.0"}})
+                return {"marginSummary": {"accountValue": str(sim["eq"])}, "assetPositions": aps}
+
+            def fake_order(sym, is_buy, sz, px, order_type, reduce_only=False):
+                sim["orders_sent"].append((sym, is_buy, sz, reduce_only))
+                step = outcomes.pop(0)
+                if "_fill" in step:
+                    delta = step["_fill"] if is_buy else -step["_fill"]
+                    new_q = round(sim["pos"].get(sym, 0.0) + delta, 8)
+                    if abs(new_q) <= 1e-12:
+                        sim["pos"].pop(sym, None)
+                    else:
+                        sim["pos"][sym] = new_q
+                if "_raise" in step:
+                    raise step["_raise"]
+                return step
+
+            bot.info.user_state.side_effect = fake_user_state
+            bot.info.open_orders.side_effect = lambda _a: list(sim["open_orders"])
+            bot.exchange.order.side_effect = fake_order
+
+            t0 = datetime(2027, 1, 2, 10, 0, tzinfo=timezone.utc)
+            with patch.object(bot, "fetch_bbo", return_value=(99.5, 100.5)):
+                # Check 1: triggers HARD_DD_KILL, IOC rejected -> halted & pending_flatten=True, snapshot keeps 1 pos!
+                _, pos1, killed1 = bot.check_drawdown_guard(info_map, t0)
+                self.assertTrue(killed1)
+                self.assertTrue(bot.state["halted"])
+                self.assertTrue(bot.state["pending_flatten"])
+                self.assertEqual(pos1, {"X": 1.0})
+                snap1 = json.loads(Path(cfg["execution"]["ledger_snapshot_path"]).read_text())
+                self.assertEqual(snap1["active_positions"], 1)
+                self.assertTrue(snap1["pending_flatten"])
+                self.assertIsNone(bot.run_rebalance(True, "2027-01-02T10"))
+
+                # Check 2: retries -> partial fill leaves 0.4 -> STILL pending_flatten=True
+                _, pos2, _ = bot.check_drawdown_guard(info_map, t0)
+                self.assertTrue(bot.state["pending_flatten"])
+                self.assertAlmostEqual(pos2["X"], 0.4, places=6)
+                self.assertEqual(len(sim["orders_sent"]), 2)
+
+                # Check 3: timeout leaves 0.05 ($5 < $10.5 min_trade) -> STILL pending_flatten=True
+                _, pos3, _ = bot.check_drawdown_guard(info_map, t0)
+                self.assertTrue(bot.state["pending_flatten"])
+                self.assertAlmostEqual(pos3["X"], 0.05, places=6)
+
+            # Simulate process restart mid-flatten! Reload state.json in a brand-new CtaBarbellBot instance
+            bot2, _ = self._make_live_bot(td)
+            self.assertTrue(bot2.state["halted"])
+            self.assertTrue(bot2.state["pending_flatten"])
+            bot2.info.user_state.side_effect = fake_user_state
+            bot2.info.open_orders.side_effect = lambda _a: list(sim["open_orders"])
+            bot2.exchange.order.side_effect = fake_order
+
+            with patch.object(bot2, "fetch_bbo", return_value=(99.5, 100.5)):
+                _, pos4, _ = bot2.check_drawdown_guard(info_map, t0)
+                self.assertFalse(bot2.state["pending_flatten"])
+                self.assertEqual(pos4, {})
+                self.assertEqual(sim["pos"], {})
+                self.assertEqual(len(sim["orders_sent"]), 4)
+                self.assertAlmostEqual(sim["orders_sent"][3][2], 0.05, places=6)
+                self.assertTrue(sim["orders_sent"][3][3])
+                snap4 = json.loads(Path(cfg["execution"]["ledger_snapshot_path"]).read_text())
+                self.assertEqual(snap4["active_positions"], 0)
+                self.assertFalse(snap4["pending_flatten"])
+                self.assertIsNone(bot2.run_rebalance(True, "2027-01-02T11"))
+
+    def test_issue02_alo_fill_during_cancel_partial_and_cancel_timeout(self):
+        """#02: Full fill during cancel sends 0 duplicate orders; partial fill sends only difference; cancel timeout pauses ordering."""
+        info_map = {"X": {"mid_px": 100.0, "sz_decimals": 2}}
+
+        # Case A: Full fill happens right before/during cancel -> ZERO second order!
+        with tempfile.TemporaryDirectory() as td:
+            bot, _ = self._make_live_bot(td, {"execution": {"alo_chase_secs": 30, "alo_reprice_secs": 5}})
+            pos_seq = iter([{}, {"X": 1.0}, {"X": 1.0}])
+            orders_sent = []
+
+            bot.get_live_account_state = lambda: (1800.0, next(pos_seq))
+            bot.info.open_orders.return_value = []
+            bot.exchange.cancel.return_value = {"status": "ok"}
+
+            def fake_order(sym, is_buy, sz, px, order_type, reduce_only=False):
+                orders_sent.append((sym, is_buy, sz, px, order_type))
+                return {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 101}}]}}}
+
+            bot.exchange.order.side_effect = fake_order
+            with patch.object(bot, "fetch_bbo", return_value=(99.0, 101.0)), patch("bot.time.sleep"):
+                bot._execute_delta_live({"X": 1.0}, info_map, reduce_only=False)
+            self.assertEqual(len(orders_sent), 1, f"Expected 1 order (no duplicate!), got {orders_sent}")
+
+        # Case B: Partial fill (0.4) during cancel -> Phase 2 IOC only orders remaining 0.6!
+        with tempfile.TemporaryDirectory() as td:
+            bot, _ = self._make_live_bot(td, {"execution": {"alo_chase_secs": 5, "alo_reprice_secs": 5}})
+            pos_seq = iter([{}, {"X": 0.4}])
+            orders_sent = []
+            bot.get_live_account_state = lambda: (1800.0, next(pos_seq))
+            bot.info.open_orders.return_value = []
+            bot.exchange.cancel.return_value = {"status": "ok"}
+
+            def fake_order(sym, is_buy, sz, px, order_type, reduce_only=False):
+                orders_sent.append((sym, is_buy, sz, order_type["limit"]["tif"]))
+                if order_type["limit"]["tif"] == "Alo":
+                    return {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 202}}]}}}
+                return {"status": "ok", "response": {"data": {"statuses": [{"filled": {"totalSz": str(sz), "avgPx": "101.0"}}]}}}
+
+            bot.exchange.order.side_effect = fake_order
+            clock = [1000.0]
+
+            def fake_sleep(s):
+                clock[0] += s + 1.0
+
+            with patch.object(bot, "fetch_bbo", return_value=(99.0, 101.0)), patch("bot.time.time", side_effect=lambda: clock[0]), patch("bot.time.sleep", side_effect=fake_sleep):
+                bot._execute_delta_live({"X": 1.0}, info_map, reduce_only=False)
+            self.assertEqual(len(orders_sent), 2)
+            self.assertEqual(orders_sent[0], ("X", True, 1.0, "Alo"))
+            self.assertAlmostEqual(orders_sent[1][2], 0.6, places=6)
+            self.assertEqual(orders_sent[1][3], "Ioc")
+
+        # Case C: Cancel timeout / order STILL open on exchange -> NEVER places a 2nd same-direction order!
+        with tempfile.TemporaryDirectory() as td:
+            bot, _ = self._make_live_bot(td, {"execution": {"alo_chase_secs": 15, "alo_reprice_secs": 5}})
+            orders_sent = []
+            bot.get_live_account_state = lambda: (1800.0, {})
+            bot.exchange.cancel.side_effect = TimeoutError("cancel timeout")
+            bot.info.open_orders.return_value = [{"coin": "X", "oid": 303}]
+
+            def fake_order(sym, is_buy, sz, px, order_type, reduce_only=False):
+                orders_sent.append((sym, is_buy, sz, order_type["limit"]["tif"]))
+                return {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 303}}]}}}
+
+            bot.exchange.order.side_effect = fake_order
+            clock = [1000.0]
+
+            def fake_sleep(s):
+                clock[0] += max(s, 5.0)
+
+            with patch.object(bot, "fetch_bbo", return_value=(99.0, 101.0)), patch("bot.time.time", side_effect=lambda: clock[0]), patch("bot.time.sleep", side_effect=fake_sleep):
+                rep = bot._execute_delta_live({"X": 1.0}, info_map, reduce_only=False, return_report=True)
+            self.assertEqual(len(orders_sent), 1, f"Must NOT place 2nd order while oid 303 is still open: {orders_sent}")
+            self.assertIn("X", rep["uncertain_syms"])
+
+    def test_issue05_live_initial_peak_decoupled_from_sizing_base(self):
+        """#05: Fresh live accounts with $1,500 / $1,550 / $1,800 never false-halt; real -$250 triggers; restart keeps peak."""
+        t0 = datetime(2027, 1, 2, 10, 0, tzinfo=timezone.utc)
+        for start_eq in (1500.0, 1550.0, 1800.0):
+            with tempfile.TemporaryDirectory() as td:
+                bot, _ = self._make_live_bot(td)
+                bot.info.user_state.return_value = {
+                    "marginSummary": {"accountValue": str(start_eq)},
+                    "assetPositions": [],
+                }
+                bot.info.open_orders.return_value = []
+                eq, _, killed = bot.check_drawdown_guard({}, t0)
+                self.assertEqual(eq, start_eq)
+                self.assertFalse(killed, f"Fresh live account at ${start_eq} must NOT false-halt!")
+                self.assertFalse(bot.state["halted"])
+                self.assertAlmostEqual(bot.state["initial_equity_usd"], start_eq, places=2)
+                self.assertAlmostEqual(bot.state["peak_equity_usd"], start_eq, places=2)
+
+                # Rise +$100 then restart -> peak must NOT reset downward!
+                bot.info.user_state.return_value = {
+                    "marginSummary": {"accountValue": str(start_eq + 100.0)},
+                    "assetPositions": [],
+                }
+                bot.check_drawdown_guard({}, t0)
+                self.assertAlmostEqual(bot.state["peak_equity_usd"], start_eq + 100.0, places=2)
+
+                bot2, _ = self._make_live_bot(td)
+                bot2.info.user_state.return_value = {
+                    "marginSummary": {"accountValue": str(start_eq)},
+                    "assetPositions": [],
+                }
+                bot2.info.open_orders.return_value = []
+                _, _, killed2 = bot2.check_drawdown_guard({}, t0)
+                self.assertFalse(killed2)
+                self.assertAlmostEqual(bot2.state["peak_equity_usd"], start_eq + 100.0, places=2)
+
+                # Real drawdown >= $250 from peak triggers kill-switch!
+                bot2.info.user_state.return_value = {
+                    "marginSummary": {"accountValue": str(start_eq + 100.0 - 250.0)},
+                    "assetPositions": [],
+                }
+                _, _, killed3 = bot2.check_drawdown_guard({}, t0)
+                self.assertTrue(killed3)
+                self.assertTrue(bot2.state["halted"])
+
+    def test_issue07_cta_dashboard_live_positions_empty_shadow_missing_and_stale(self):
+        """#07: Dashboard must report live per-symbol positions consistently across portal & detail, flag missing details, and detect stale snapshots."""
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        stale_iso = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        with tempfile.TemporaryDirectory() as td:
+            st_p = Path(td) / "state.json"
+            ld_p = Path(td) / "ledger.json"
+            rb_p = Path(td) / "rebal.jsonl"
+            rb_p.write_text("")
+
+            with patch.object(cta_dash, "STATE_PATH", st_p), \
+                 patch.object(cta_dash, "LEDGER_PATH", ld_p), \
+                 patch.object(cta_dash, "REBAL_PATH", rb_p), \
+                 patch.object(cta_dash, "_read_service_status", return_value={"active": True, "memory_mb": 12.0}), \
+                 patch.object(cta_dash, "_fetch_hl_mids", return_value={"X": 105.0}):
+
+                # 1. Live with positions
+                st_p.write_text(json.dumps({"mode": "live", "halted": False, "virtual_positions": {}, "initial_equity_usd": 1500.0, "peak_equity_usd": 1520.0, "updated_at": now_iso}))
+                ld_p.write_text(json.dumps({
+                    "mode": "live", "halted": False, "equity_usd": 1520.0, "initial_equity_usd": 1500.0,
+                    "peak_equity_usd": 1520.0, "active_positions": 1, "positions_available": True,
+                    "gross_notional_usd": 100.0, "net_notional_usd": 100.0, "ts_utc": now_iso,
+                    "positions": [{"symbol": "X", "role": "TS趋势", "side": "LONG", "qty": 1.0, "entry_px": 100.0, "live_px": 100.0, "notional_usd": 100.0, "upnl_usd": 0.0, "ret_pct": 0.0}],
+                }))
+                detail = cta_dash._build_state(portal=False)
+                portal = cta_dash._build_state(portal=True)
+                self.assertEqual(portal["active_positions"], 1)
+                self.assertEqual(detail["active_positions"], 1)
+                self.assertTrue(detail["positions_available"])
+                self.assertEqual(len(detail["positions"]), 1)
+                self.assertEqual(detail["positions"][0]["symbol"], "X")
+                self.assertAlmostEqual(detail["positions"][0]["upnl_usd"], 5.0, places=2)
+                self.assertFalse(detail["snapshot_stale"])
+
+                # 2. Live empty
+                ld_p.write_text(json.dumps({
+                    "mode": "live", "halted": False, "equity_usd": 1500.0, "initial_equity_usd": 1500.0,
+                    "peak_equity_usd": 1500.0, "active_positions": 0, "positions_available": True,
+                    "gross_notional_usd": 0.0, "net_notional_usd": 0.0, "ts_utc": now_iso, "positions": [],
+                }))
+                detail_empty = cta_dash._build_state(portal=False)
+                self.assertEqual(detail_empty["active_positions"], 0)
+                self.assertEqual(detail_empty["positions"], [])
+                self.assertTrue(detail_empty["positions_available"])
+
+                # 3. Legacy live snapshot missing `positions` list while gross_notional > 0 -> explicitly marked unavailable!
+                ld_p.write_text(json.dumps({
+                    "mode": "live", "halted": False, "equity_usd": 1500.0,
+                    "peak_equity_usd": 1500.0, "active_positions": 1,
+                    "gross_notional_usd": 100.0, "net_notional_usd": 100.0, "ts_utc": now_iso,
+                }))
+                detail_missing = cta_dash._build_state(portal=False)
+                portal_missing = cta_dash._build_state(portal=True)
+                self.assertFalse(detail_missing["positions_available"])
+                self.assertFalse(portal_missing["positions_available"])
+                self.assertEqual(detail_missing["active_positions"], 1)
+
+                # 4. Shadow mode
+                st_p.write_text(json.dumps({
+                    "mode": "dry_run", "halted": False, "virtual_cash_usd": 1800.0,
+                    "virtual_positions": {"X": {"qty": 1.0, "entry_px": 100.0}},
+                    "peak_equity_usd": 1805.0, "updated_at": now_iso,
+                }))
+                ld_p.write_text(json.dumps({"mode": "dry_run", "active_positions": 1, "ts_utc": now_iso}))
+                detail_shadow = cta_dash._build_state(portal=False)
+                self.assertEqual(detail_shadow["active_positions"], 1)
+                self.assertTrue(detail_shadow["positions_available"])
+                self.assertEqual(detail_shadow["positions"][0]["symbol"], "X")
+
+                # 5. Stale snapshot
+                ld_p.write_text(json.dumps({
+                    "mode": "live", "halted": False, "equity_usd": 1500.0, "active_positions": 0,
+                    "positions_available": True, "positions": [], "ts_utc": stale_iso,
+                }))
+                detail_stale = cta_dash._build_state(portal=False)
+                self.assertTrue(detail_stale["snapshot_stale"])
 
 
 if __name__ == "__main__":

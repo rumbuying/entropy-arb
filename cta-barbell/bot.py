@@ -154,24 +154,51 @@ class CtaBarbellBot:
         self.ledger_path = Path(cfg["execution"]["ledger_snapshot_path"])
         self.state = self._load_state()
         self.sz_decimals: dict[str, int] = {}
+        self._live_pos_meta: dict[str, dict[str, float]] = {}
 
     def _load_state(self) -> dict[str, Any]:
         init_eq = float(self.cfg["slot"]["slot_equity_usd"])
         if self.state_path.exists():
             try:
-                return json.loads(self.state_path.read_text())
+                loaded = json.loads(self.state_path.read_text())
+                if isinstance(loaded, dict):
+                    loaded.setdefault("pending_flatten", False)
+                    loaded.setdefault("flatten_attempts", 0)
+                    loaded.setdefault("last_flatten_attempt_ts", 0.0)
+                    loaded.setdefault("flatten_last_error", "")
+                    loaded.setdefault("flatten_alerted", False)
+                    # Existing persisted accounts keep their established peak across restarts!
+                    if "peak_initialized" not in loaded:
+                        pk = loaded.get("peak_equity_usd")
+                        loaded["peak_initialized"] = isinstance(pk, (int, float)) and math.isfinite(pk) and pk > 0.0
+                    if "initial_equity_usd" not in loaded:
+                        loaded["initial_equity_usd"] = (
+                            float(loaded["peak_equity_usd"])
+                            if loaded["peak_initialized"] and isinstance(loaded.get("peak_equity_usd"), (int, float))
+                            else (None if self.live else init_eq)
+                        )
+                    return loaded
             except Exception as e:
                 log.warning("Failed to parse %s (%s) — starting fresh state", self.state_path, e)
+        # In live mode, NEVER seed peak_equity_usd from the fixed sizing base `slot_equity_usd`;
+        # establish actual initial_equity_usd & peak_equity_usd from the first trusted live snapshot.
         return {
             "mode": "live" if self.live else "dry_run",
             "halted": False,
             "halt_reason": "",
+            "pending_flatten": False,
+            "flatten_attempts": 0,
+            "last_flatten_attempt_ts": 0.0,
+            "flatten_last_error": "",
+            "flatten_alerted": False,
             "cur_longs": [],
             "cur_shorts": [],
             "last_rebal_slot": "",
             "last_funding_hour": "",
-            "peak_equity_usd": init_eq,
-            "last_equity_usd": init_eq,
+            "peak_initialized": not self.live,
+            "initial_equity_usd": None if self.live else init_eq,
+            "peak_equity_usd": None if self.live else init_eq,
+            "last_equity_usd": None if self.live else init_eq,
             "max_dd_usd": 0.0,
             "virtual_cash_usd": init_eq,
             "virtual_positions": {},  # sym -> {"qty": float, "entry_px": float}
@@ -278,12 +305,19 @@ class CtaBarbellBot:
         st = self.info.user_state(query_addr)
         eq = float(st["marginSummary"]["accountValue"])
         pos_map: dict[str, float] = {}
+        pos_meta: dict[str, dict[str, float]] = {}
         for ap in st.get("assetPositions", []):
             p = ap.get("position", {})
             coin = str(p.get("coin", ""))
             szi = float(p.get("szi") or 0.0)
             if coin and abs(szi) > 1e-12:
                 pos_map[coin] = szi
+                pos_meta[coin] = {
+                    "entry_px": float(p.get("entryPx") or 0.0),
+                    "upnl_usd": float(p.get("unrealizedPnl") or 0.0),
+                    "liq_px": float(p.get("liquidationPx") or 0.0),
+                }
+        self._live_pos_meta = pos_meta
         return eq, pos_map
 
     def get_virtual_account_state(self, info_map: dict[str, dict[str, Any]], now_utc: datetime) -> tuple[float, dict[str, float]]:
@@ -315,13 +349,129 @@ class CtaBarbellBot:
 
         return cash + upnl, pos_map
 
+    def _emit_flatten_alert(self, message: str) -> None:
+        log.error("ALERT [CTA-FLATTEN]: %s", message)
+        self.state["flatten_alerted"] = True
+
+    def _query_open_orders_safe(self) -> tuple[bool, list[dict[str, Any]], str]:
+        if not self.live:
+            return True, [], ""
+        query_addr = self.vault_addr or self.account_addr
+        try:
+            oo = self.info.open_orders(query_addr)
+            return True, list(oo or []), ""
+        except Exception as e:
+            return False, [], f"open_orders failed: {e}"
+
+    @staticmethod
+    def _parse_hl_order_response(res: Any, requested_sz: float, limit_px: float) -> dict[str, Any]:
+        if not isinstance(res, dict):
+            return {"ok": False, "state": "error", "error": f"non-dict response: {res!r}", "filled_sz": 0.0, "avg_px": limit_px}
+        if res.get("status") != "ok":
+            return {"ok": False, "state": "error", "error": str(res.get("response") or res.get("status") or "status_not_ok"), "filled_sz": 0.0, "avg_px": limit_px}
+        statuses = res.get("response", {}).get("data", {}).get("statuses", [])
+        if not statuses or not isinstance(statuses[0], dict):
+            return {"ok": False, "state": "error", "error": "empty_statuses", "filled_sz": 0.0, "avg_px": limit_px}
+        st0 = statuses[0]
+        if "error" in st0:
+            return {"ok": False, "state": "error", "error": str(st0["error"]), "filled_sz": 0.0, "avg_px": limit_px}
+        if "resting" in st0:
+            return {"ok": True, "state": "resting", "oid": int(st0["resting"]["oid"]), "filled_sz": 0.0, "avg_px": limit_px}
+        if "filled" in st0:
+            filled = float(st0["filled"].get("totalSz", requested_sz))
+            avg_px = float(st0["filled"].get("avgPx", limit_px))
+            return {"ok": True, "state": "filled", "filled_sz": filled, "avg_px": avg_px}
+        return {"ok": False, "state": "unknown", "error": f"unexpected status: {st0!r}", "filled_sz": 0.0, "avg_px": limit_px}
+
+    def _cancel_and_confirm_clear(
+        self,
+        syms: set[str],
+        active_oids: dict[str, int],
+        uncertain_syms: set[str],
+    ) -> list[str]:
+        """Cancel resting orders for `syms` and verify via `open_orders` before returning.
+
+        Any symbol whose cancel fails or still appears on `open_orders` (or when `open_orders`
+        cannot be queried) is placed in `uncertain_syms` so the caller pauses placing new orders
+        for that symbol and never allows two coexisting same-direction risk orders.
+        """
+        assert self.exchange is not None
+        errors: list[str] = []
+        attempted_syms: set[str] = set()
+        for sym, oid in list(active_oids.items()):
+            if sym not in syms:
+                continue
+            attempted_syms.add(sym)
+            try:
+                self.exchange.cancel(sym, oid)
+            except Exception as e:
+                errors.append(f"cancel({sym},{oid}) error: {e}")
+
+        ok_oo, open_orders, oo_err = self._query_open_orders_safe()
+        if not ok_oo:
+            errors.append(oo_err)
+            # Order terminal state is unknown for every symbol with tracked or previously uncertain orders.
+            for sym in attempted_syms | (uncertain_syms & syms):
+                uncertain_syms.add(sym)
+            return errors
+
+        # Cancel any lingering exchange open orders for watched symbols and re-verify once.
+        still_open = [o for o in open_orders if o.get("coin") in syms]
+        if still_open:
+            for o in still_open:
+                coin = str(o.get("coin", ""))
+                try:
+                    self.exchange.cancel(coin, int(o["oid"]))
+                except Exception as e:
+                    errors.append(f"cancel_sweep({coin},{o.get('oid')}) error: {e}")
+            ok_oo2, open_orders2, oo_err2 = self._query_open_orders_safe()
+            if not ok_oo2:
+                errors.append(oo_err2)
+                for o in still_open:
+                    uncertain_syms.add(str(o.get("coin", "")))
+                return errors
+            open_orders = open_orders2
+
+        remaining_by_sym: dict[str, int] = {}
+        for o in open_orders:
+            coin = str(o.get("coin", ""))
+            if coin in syms:
+                remaining_by_sym[coin] = int(o["oid"])
+
+        for sym in syms:
+            if sym in remaining_by_sym:
+                active_oids[sym] = remaining_by_sym[sym]
+                uncertain_syms.add(sym)
+                errors.append(f"{sym} order {remaining_by_sym[sym]} still open after cancel")
+            else:
+                active_oids.pop(sym, None)
+                uncertain_syms.discard(sym)
+        return errors
+
     def check_drawdown_guard(self, info_map: dict[str, dict[str, Any]], now_utc: datetime) -> tuple[float, dict[str, float], bool]:
         if self.live:
             eq, pos_map = self.get_live_account_state()
         else:
             eq, pos_map = self.get_virtual_account_state(info_map, now_utc)
 
-        peak = max(float(self.state.get("peak_equity_usd", eq)), eq)
+        if not math.isfinite(eq):
+            raise RuntimeError(f"Non-finite account equity snapshot: {eq!r}")
+
+        # Establish real initial/peak equity from the first trusted snapshot (NEVER from sizing base!).
+        if not self.state.get("peak_initialized") or self.state.get("peak_equity_usd") is None:
+            if self.live and eq <= 0.0:
+                raise RuntimeError(f"Untrusted live initial equity snapshot: {eq}")
+            if self.state.get("initial_equity_usd") is None:
+                self.state["initial_equity_usd"] = eq
+            self.state["peak_equity_usd"] = eq
+            self.state["peak_initialized"] = True
+            log.info(
+                "Initialized baseline equity & peak_equity_usd=$%.2f (sizing_base=$%.2f)",
+                eq,
+                float(self.cfg["slot"]["slot_equity_usd"]),
+            )
+
+        peak = max(float(self.state["peak_equity_usd"]), eq)
         dd_usd = peak - eq
         self.state["peak_equity_usd"] = peak
         self.state["last_equity_usd"] = eq
@@ -332,15 +482,60 @@ class CtaBarbellBot:
         if not self.state.get("halted") and dd_usd >= kill_usd:
             triggered = True
             reason = f"HARD_DD_KILL: peak=${peak:.2f} eq=${eq:.2f} dd=-${dd_usd:.2f} >= -${kill_usd:.2f}"
-            log.error("!!! %s — FLATTENING ALL POSITIONS AND HALTING !!!", reason)
-            self.flatten_all(pos_map, info_map)
+            log.error("!!! %s — LOCKING NEW ENTRIES & FLATTENING ALL POSITIONS !!!", reason)
+            # Lock entries & persist pending_flatten BEFORE sending any order so crashes/restarts resume safely.
             self.state["halted"] = True
             self.state["halt_reason"] = reason
+            self.state["pending_flatten"] = True
+            self.state["flatten_attempts"] = 0
+            self.state["last_flatten_attempt_ts"] = 0.0
+            self.state["flatten_last_error"] = ""
+            self.state["flatten_alerted"] = False
             self._save_state()
-            self._write_ledger_snapshot(eq, {}, info_map)
-        else:
-            self._save_state()
-            self._write_ledger_snapshot(eq, pos_map, info_map)
+
+        if self.state.get("pending_flatten"):
+            retry_secs = max(0.0, float(self.cfg["execution"].get("flatten_retry_secs", 15.0)))
+            now_ts = now_utc.timestamp()
+            last_ts = float(self.state.get("last_flatten_attempt_ts") or 0.0)
+            attempts = int(self.state.get("flatten_attempts") or 0)
+
+            ok_oo, open_orders, oo_err = self._query_open_orders_safe()
+            if not pos_map and ok_oo and not open_orders:
+                self.state["pending_flatten"] = False
+                self.state["flatten_last_error"] = ""
+                log.info("Pending flatten confirmed FLAT (0 positions, 0 open orders).")
+            elif triggered or attempts == 0 or (now_ts - last_ts >= retry_secs):
+                self.state["flatten_attempts"] = attempts + 1
+                self.state["last_flatten_attempt_ts"] = now_ts
+                self._save_state()
+
+                flat_res = self.flatten_all(pos_map, info_map)
+                eq = flat_res["equity_after"]
+                pos_map = flat_res["residual_pos"]
+                self.state["last_equity_usd"] = eq
+
+                if flat_res["all_flat"]:
+                    self.state["pending_flatten"] = False
+                    self.state["flatten_last_error"] = ""
+                    log.info(
+                        "Flatten succeeded on attempt #%d — confirmed 0 residual positions & 0 open orders.",
+                        self.state["flatten_attempts"],
+                    )
+                else:
+                    err_summary = "; ".join(flat_res["errors"]) if flat_res["errors"] else (
+                        f"residual_positions={pos_map} open_orders={len(flat_res['open_orders'])}"
+                    )
+                    self.state["pending_flatten"] = True
+                    self.state["flatten_last_error"] = err_summary
+                    self._emit_flatten_alert(
+                        f"attempt #{self.state['flatten_attempts']} incomplete: {err_summary} (residual={pos_map})"
+                    )
+            else:
+                if not ok_oo and oo_err:
+                    self.state["flatten_last_error"] = oo_err
+
+        self._save_state()
+        self._write_ledger_snapshot(eq, pos_map, info_map)
         return eq, pos_map, triggered
 
     # ------------------------------------------------------------------
@@ -351,33 +546,64 @@ class CtaBarbellBot:
         deltas: dict[str, float],
         info_map: dict[str, dict[str, Any]],
         reduce_only: bool = False,
-    ) -> list[dict[str, Any]]:
+        return_report: bool = False,
+    ) -> Any:
         assert self.exchange is not None
         ex_cfg = self.cfg["execution"]
         chase_secs = 0 if reduce_only else int(ex_cfg["alo_chase_secs"])
         reprice_secs = max(5, int(ex_cfg["alo_reprice_secs"]))
         slip_frac = float(ex_cfg["ioc_slippage_bps"]) / 1e4
-        min_trade = 10.5 if reduce_only else float(ex_cfg["min_trade_usd"])
+        # Reduce-only flattening MUST clear residuals even below normal min_trade_usd!
+        min_trade = 0.0 if reduce_only else float(ex_cfg["min_trade_usd"])
 
-        query_addr = self.vault_addr or self.account_addr
-        remaining = dict(deltas)
+        _, start_pos = self.get_live_account_state()
+        target_pos: dict[str, float] = {}
+        for sym, d_qty in deltas.items():
+            cur_q = float(start_pos.get(sym, 0.0))
+            if reduce_only:
+                if abs(cur_q) <= 1e-12:
+                    continue
+                # Never overshoot past 0 when reducing
+                if cur_q * d_qty >= 0.0:
+                    continue
+                tgt = 0.0 if abs(d_qty) >= abs(cur_q) - 1e-12 else (cur_q + d_qty)
+                target_pos[sym] = tgt
+            else:
+                target_pos[sym] = cur_q + d_qty
+
+        watched_syms = set(target_pos.keys())
+        active_oids: dict[str, int] = {}
+        uncertain_syms: set[str] = set()
         exec_log: list[dict[str, Any]] = []
+        errors: list[str] = []
 
-        # Phase 1: Passive ALO Maker chase at BBO touch
-        if chase_secs > 0 and remaining:
+        # Phase 1: Passive ALO Maker chase at BBO touch (target-net-position reconciled!)
+        if chase_secs > 0 and target_pos:
             deadline = time.time() + chase_secs
-            active_oids: dict[str, int] = {}
-            while time.time() < deadline and remaining:
-                # Cancel prior resting orders before repricing
-                for sym, oid in list(active_oids.items()):
-                    try:
-                        self.exchange.cancel(sym, oid)
-                    except Exception:
-                        pass
-                active_oids.clear()
+            first_iter = True
+            while time.time() < deadline:
+                if active_oids or uncertain_syms:
+                    c_errs = self._cancel_and_confirm_clear(watched_syms, active_oids, uncertain_syms)
+                    errors.extend(c_errs)
 
-                _, cur_pos = self.get_live_account_state()
-                for sym, want_delta in list(remaining.items()):
+                if first_iter:
+                    live_pos = start_pos
+                    first_iter = False
+                else:
+                    try:
+                        _, live_pos = self.get_live_account_state()
+                    except Exception as e:
+                        errors.append(f"get_live_account_state failed during ALO chase: {e}")
+                        log.warning("ALO position query failed: %s — pausing order placement", e)
+                        break
+
+                pending_clearable = 0
+                for sym, tgt_qty in target_pos.items():
+                    if sym in uncertain_syms:
+                        log.warning("ALO paused for %s: prior order state unknown", sym)
+                        continue
+                    cur_q = float(live_pos.get(sym, 0.0))
+                    want_delta = tgt_qty - cur_q
                     sz_dec = self.sz_decimals.get(sym, 2)
                     mid = info_map.get(sym, {}).get("mid_px") or 0.0
                     if mid <= 0.0:
@@ -386,75 +612,159 @@ class CtaBarbellBot:
                     is_buy = want_delta > 0.0
                     px = round_hl_px(bid if is_buy else ask, sz_dec, is_buy=is_buy)
                     sz = round_hl_sz(abs(want_delta), sz_dec)
-                    if sz * px < min_trade:
-                        remaining.pop(sym, None)
+                    if sz <= 0.0 or px <= 0.0 or sz * px < min_trade:
                         continue
+                    pending_clearable += 1
                     try:
                         res = self.exchange.order(
                             sym, is_buy, sz, px, {"limit": {"tif": "Alo"}}, reduce_only=reduce_only
                         )
-                        statuses = res.get("response", {}).get("data", {}).get("statuses", [])
-                        if statuses and "resting" in statuses[0]:
-                            active_oids[sym] = int(statuses[0]["resting"]["oid"])
-                        elif statuses and "filled" in statuses[0]:
-                            filled = float(statuses[0]["filled"].get("totalSz", sz))
-                            avg_px = float(statuses[0]["filled"].get("avgPx", px))
-                            remaining[sym] = want_delta - (filled if is_buy else -filled)
-                            exec_log.append({"sym": sym, "tif": "Alo", "side": "B" if is_buy else "S", "sz": filled, "px": avg_px})
+                        parsed = self._parse_hl_order_response(res, sz, px)
+                        if parsed["state"] == "resting":
+                            active_oids[sym] = int(parsed["oid"])
+                        elif parsed["state"] == "filled":
+                            exec_log.append({
+                                "sym": sym,
+                                "tif": "Alo",
+                                "side": "B" if is_buy else "S",
+                                "sz": parsed["filled_sz"],
+                                "px": parsed["avg_px"],
+                                "ok": True,
+                            })
+                        else:
+                            err_msg = f"ALO {sym} rejected: {parsed.get('error')}"
+                            log.warning(err_msg)
+                            errors.append(err_msg)
+                            exec_log.append({
+                                "sym": sym,
+                                "tif": "Alo",
+                                "side": "B" if is_buy else "S",
+                                "sz": sz,
+                                "px": px,
+                                "ok": False,
+                                "error": parsed.get("error"),
+                            })
                     except Exception as e:
-                        log.warning("ALO order %s failed: %s", sym, e)
+                        # Order submission may have timed out after hitting the exchange; mark uncertain!
+                        uncertain_syms.add(sym)
+                        err_msg = f"ALO order {sym} exception: {e}"
+                        log.warning(err_msg)
+                        errors.append(err_msg)
 
-                if not active_oids:
+                if not active_oids and not uncertain_syms:
                     break
-                sleep_s = min(reprice_secs, max(1.0, deadline - time.time()))
+                sleep_s = min(reprice_secs, max(0.0, deadline - time.time()))
+                if sleep_s <= 0.0:
+                    break
                 time.sleep(sleep_s)
 
-                # Re-sync remaining qty from actual live positions after resting window
-                _, new_pos = self.get_live_account_state()
-                for sym in list(remaining.keys()):
-                    filled_delta = new_pos.get(sym, 0.0) - cur_pos.get(sym, 0.0)
-                    remaining[sym] -= filled_delta
-                    if abs(filled_delta) > 1e-12:
-                        exec_log.append({"sym": sym, "tif": "AloFill", "delta_sz": filled_delta})
-                    mid = info_map.get(sym, {}).get("mid_px") or 0.0
-                    if abs(remaining[sym]) * mid < min_trade:
-                        remaining.pop(sym, None)
+            # Confirm all resting ALO orders are cancelled before transitioning to Phase 2 IOC!
+            if active_oids or uncertain_syms:
+                c_errs = self._cancel_and_confirm_clear(watched_syms, active_oids, uncertain_syms)
+                errors.extend(c_errs)
 
-            # Clean up any leftover resting ALO orders
-            for sym, oid in active_oids.items():
-                try:
-                    self.exchange.cancel(sym, oid)
-                except Exception:
-                    pass
+        # In reduce_only mode, also cancel ALL resting orders on target symbols before sweeping IOC
+        if reduce_only and watched_syms:
+            c_errs = self._cancel_and_confirm_clear(watched_syms, active_oids, uncertain_syms)
+            errors.extend(c_errs)
 
-        # Phase 2: IOC sweep for remaining unfilled delta
-        for sym, want_delta in remaining.items():
-            sz_dec = self.sz_decimals.get(sym, 2)
-            mid = info_map.get(sym, {}).get("mid_px") or 0.0
-            if mid <= 0.0:
-                continue
-            bid, ask = self.fetch_bbo(sym, mid)
-            is_buy = want_delta > 0.0
-            raw_px = ask * (1.0 + slip_frac) if is_buy else bid * (1.0 - slip_frac)
-            px = round_hl_px(raw_px, sz_dec, is_buy=not is_buy)
-            sz = round_hl_sz(abs(want_delta), sz_dec)
-            if sz * mid < min_trade:
-                continue
+        # Phase 2: IOC sweep strictly against fresh post-cancel live positions
+        if target_pos:
             try:
-                res = self.exchange.order(
-                    sym, is_buy, sz, px, {"limit": {"tif": "Ioc"}}, reduce_only=reduce_only
-                )
-                exec_log.append({"sym": sym, "tif": "Ioc", "side": "B" if is_buy else "S", "sz": sz, "limit_px": px, "res": res.get("status")})
+                _, live_pos = self.get_live_account_state()
             except Exception as e:
-                log.error("IOC order %s failed: %s", sym, e)
+                err_msg = f"get_live_account_state failed before IOC sweep: {e}"
+                log.error(err_msg)
+                errors.append(err_msg)
+                return {"exec_log": exec_log, "errors": errors, "uncertain_syms": sorted(uncertain_syms)} if return_report else exec_log
 
-        # Verify no orphan open orders remain
-        try:
-            for o in self.info.open_orders(query_addr):
-                if o.get("coin") in deltas:
-                    self.exchange.cancel(o["coin"], int(o["oid"]))
-        except Exception:
-            pass
+            for sym, tgt_qty in target_pos.items():
+                if sym in uncertain_syms:
+                    # One last check to see if the unknown order cleared before skipping
+                    c_errs = self._cancel_and_confirm_clear({sym}, active_oids, uncertain_syms)
+                    errors.extend(c_errs)
+                    if sym in uncertain_syms:
+                        err_msg = f"IOC skipped for {sym}: prior order terminal state still unknown"
+                        log.error(err_msg)
+                        errors.append(err_msg)
+                        continue
+                    try:
+                        _, live_pos = self.get_live_account_state()
+                    except Exception as e:
+                        errors.append(f"get_live_account_state failed after re-check for {sym}: {e}")
+                        continue
+
+                cur_q = float(live_pos.get(sym, 0.0))
+                want_delta = tgt_qty - cur_q
+                if reduce_only:
+                    if abs(cur_q) <= 1e-12 or cur_q * want_delta >= 0.0:
+                        continue
+                    if abs(want_delta) > abs(cur_q):
+                        want_delta = -cur_q
+
+                sz_dec = self.sz_decimals.get(sym, 2)
+                mid = info_map.get(sym, {}).get("mid_px") or 0.0
+                if mid <= 0.0:
+                    err_msg = f"IOC skipped for {sym}: missing mid_px"
+                    errors.append(err_msg)
+                    continue
+                bid, ask = self.fetch_bbo(sym, mid)
+                is_buy = want_delta > 0.0
+                raw_px = ask * (1.0 + slip_frac) if is_buy else bid * (1.0 - slip_frac)
+                px = round_hl_px(raw_px, sz_dec, is_buy=not is_buy)
+                sz = round_hl_sz(abs(want_delta), sz_dec)
+                if sz <= 0.0:
+                    if reduce_only and abs(cur_q) > 1e-12:
+                        errors.append(f"{sym} residual {cur_q} below exchange min lot (sz_decimals={sz_dec})")
+                    continue
+                if not reduce_only and sz * mid < min_trade:
+                    continue
+                try:
+                    res = self.exchange.order(
+                        sym, is_buy, sz, px, {"limit": {"tif": "Ioc"}}, reduce_only=reduce_only
+                    )
+                    parsed = self._parse_hl_order_response(res, sz, px)
+                    entry = {
+                        "sym": sym,
+                        "tif": "Ioc",
+                        "side": "B" if is_buy else "S",
+                        "sz": sz,
+                        "filled_sz": parsed.get("filled_sz", 0.0),
+                        "limit_px": px,
+                        "ok": bool(parsed.get("ok")),
+                        "state": parsed.get("state"),
+                        "error": parsed.get("error"),
+                    }
+                    exec_log.append(entry)
+                    if not parsed.get("ok"):
+                        err_msg = f"IOC {sym} failed: {parsed.get('error')}"
+                        log.error(err_msg)
+                        errors.append(err_msg)
+                    elif parsed.get("filled_sz", 0.0) + 1e-12 < sz:
+                        err_msg = f"IOC {sym} partial fill: {parsed.get('filled_sz', 0.0)}/{sz}"
+                        log.warning(err_msg)
+                        errors.append(err_msg)
+                except Exception as e:
+                    err_msg = f"IOC order {sym} exception: {e}"
+                    log.error(err_msg)
+                    errors.append(err_msg)
+                    exec_log.append({
+                        "sym": sym,
+                        "tif": "Ioc",
+                        "side": "B" if is_buy else "S",
+                        "sz": sz,
+                        "limit_px": px,
+                        "ok": False,
+                        "error": str(e),
+                    })
+
+        # Final orphan open-order cleanup check
+        if watched_syms:
+            c_errs = self._cancel_and_confirm_clear(watched_syms, active_oids, uncertain_syms)
+            errors.extend(c_errs)
+
+        if return_report:
+            return {"exec_log": exec_log, "errors": errors, "uncertain_syms": sorted(uncertain_syms)}
         return exec_log
 
     def _execute_delta_dryrun(
@@ -506,14 +816,101 @@ class CtaBarbellBot:
         self.state["virtual_cash_usd"] = cash
         return exec_log
 
-    def flatten_all(self, cur_pos: dict[str, float], info_map: dict[str, dict[str, Any]]) -> None:
+    def flatten_all(self, cur_pos: dict[str, float], info_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        """Flatten all open positions and verify post-flatten residual exposure & open orders."""
         deltas = {sym: -qty for sym, qty in cur_pos.items() if abs(qty) > 1e-12}
-        if not deltas:
-            return
+        errors: list[str] = []
+        exec_log: list[dict[str, Any]] = []
         if self.live:
-            self._execute_delta_live(deltas, info_map, reduce_only=True)
-        else:
-            self._execute_delta_dryrun(deltas, info_map)
+            # First cancel any stray account-wide open orders (even on symbols not in cur_pos)
+            ok_oo, open_orders, oo_err = self._query_open_orders_safe()
+            if not ok_oo:
+                errors.append(oo_err)
+            elif open_orders and self.exchange is not None:
+                for o in open_orders:
+                    try:
+                        self.exchange.cancel(str(o["coin"]), int(o["oid"]))
+                    except Exception as e:
+                        errors.append(f"cancel_all({o.get('coin')},{o.get('oid')}) failed: {e}")
+
+            if deltas:
+                rep = self._execute_delta_live(deltas, info_map, reduce_only=True, return_report=True)
+                exec_log.extend(rep.get("exec_log") or [])
+                errors.extend(rep.get("errors") or [])
+
+            # Re-verify actual post-flatten positions & open orders on the exchange
+            try:
+                eq_after, residual_pos = self.get_live_account_state()
+            except Exception as e:
+                errors.append(f"post-flatten user_state failed: {e}")
+                eq_after = float(self.state.get("last_equity_usd") or 0.0)
+                residual_pos = dict(cur_pos)
+
+            ok_oo2, remaining_oo, oo_err2 = self._query_open_orders_safe()
+            if not ok_oo2:
+                errors.append(oo_err2)
+            all_flat = (len(residual_pos) == 0) and ok_oo2 and (len(remaining_oo) == 0)
+            return {
+                "all_flat": all_flat,
+                "residual_pos": residual_pos,
+                "open_orders": remaining_oo if ok_oo2 else [],
+                "errors": errors,
+                "exec_log": exec_log,
+                "equity_after": eq_after,
+            }
+
+        # Dry-run flatten
+        if deltas:
+            exec_log = self._execute_delta_dryrun(deltas, info_map)
+        eq_after, residual_pos = self.get_virtual_account_state(info_map, datetime.now(timezone.utc))
+        return {
+            "all_flat": len(residual_pos) == 0,
+            "residual_pos": residual_pos,
+            "open_orders": [],
+            "errors": errors,
+            "exec_log": exec_log,
+            "equity_after": eq_after,
+        }
+
+    def _build_position_rows(
+        self,
+        pos_map: dict[str, float],
+        info_map: dict[str, dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        cs_longs = set(self.state.get("cur_longs") or [])
+        cs_shorts = set(self.state.get("cur_shorts") or [])
+        vpos = self.state.get("virtual_positions") or {}
+        rows: list[dict[str, Any]] = []
+        for sym, qty in pos_map.items():
+            if abs(qty) <= 1e-12:
+                continue
+            mark_px = float(info_map.get(sym, {}).get("mid_px") or info_map.get(sym, {}).get("mark_px") or 0.0)
+            if self.live:
+                meta = self._live_pos_meta.get(sym) or {}
+                entry_px = float(meta.get("entry_px") or 0.0)
+                upnl = float(meta["upnl_usd"]) if "upnl_usd" in meta else (qty * (mark_px - entry_px) if entry_px > 0 else 0.0)
+            else:
+                vrec = vpos.get(sym) or {}
+                entry_px = float(vrec.get("entry_px") or mark_px)
+                upnl = qty * (mark_px - entry_px) if entry_px > 0 else 0.0
+            if mark_px <= 0.0:
+                mark_px = entry_px
+            notional = qty * mark_px
+            ret_pct = ((mark_px / entry_px - 1.0) * (100.0 if qty > 0 else -100.0)) if entry_px > 0 else 0.0
+            role = "CS多+TS" if sym in cs_longs else ("CS空+TS" if sym in cs_shorts else "TS趋势")
+            rows.append({
+                "symbol": sym,
+                "role": role,
+                "side": "LONG" if qty > 0 else "SHORT",
+                "qty": qty,
+                "entry_px": entry_px,
+                "live_px": mark_px,
+                "notional_usd": round(notional, 2),
+                "upnl_usd": round(upnl, 2),
+                "ret_pct": round(ret_pct, 2),
+            })
+        rows.sort(key=lambda x: -abs(x["notional_usd"]))
+        return rows
 
     def _write_ledger_snapshot(
         self,
@@ -521,19 +918,35 @@ class CtaBarbellBot:
         pos_map: dict[str, float],
         info_map: dict[str, dict[str, Any]],
     ) -> None:
-        gross_usd = sum(abs(q) * float(info_map.get(s, {}).get("mid_px") or 0.0) for s, q in pos_map.items())
-        net_usd = sum(q * float(info_map.get(s, {}).get("mid_px") or 0.0) for s, q in pos_map.items())
+        pos_rows = self._build_position_rows(pos_map, info_map)
+        gross_usd = sum(abs(r["notional_usd"]) for r in pos_rows)
+        net_usd = sum(r["notional_usd"] for r in pos_rows)
+        upnl_usd = sum(r["upnl_usd"] for r in pos_rows)
+        peak_eq = float(self.state.get("peak_equity_usd") if self.state.get("peak_equity_usd") is not None else equity)
+        init_eq = float(
+            self.state.get("initial_equity_usd")
+            if self.state.get("initial_equity_usd") is not None
+            else (equity if self.live else self.cfg["slot"]["slot_equity_usd"])
+        )
         snap = {
             "slot": self.cfg["slot"]["name"],
             "mode": "live" if self.live else "dry_run",
             "account": self.vault_addr or self.account_addr or "dry_run",
             "halted": bool(self.state.get("halted", False)),
+            "halt_reason": str(self.state.get("halt_reason") or ""),
+            "pending_flatten": bool(self.state.get("pending_flatten", False)),
+            "flatten_attempts": int(self.state.get("flatten_attempts") or 0),
+            "flatten_last_error": str(self.state.get("flatten_last_error") or ""),
+            "initial_equity_usd": round(init_eq, 2),
             "equity_usd": round(equity, 2),
-            "peak_equity_usd": round(float(self.state.get("peak_equity_usd", equity)), 2),
-            "drawdown_usd": round(float(self.state.get("peak_equity_usd", equity)) - equity, 2),
+            "upnl_usd": round(upnl_usd, 2),
+            "peak_equity_usd": round(peak_eq, 2),
+            "drawdown_usd": round(peak_eq - equity, 2),
             "max_dd_usd": round(float(self.state.get("max_dd_usd", 0.0)), 2),
             "hard_dd_kill_usd": float(self.cfg["slot"]["hard_dd_kill_usd"]),
-            "active_positions": len(pos_map),
+            "active_positions": len(pos_rows),
+            "positions_available": True,
+            "positions": pos_rows,
             "gross_notional_usd": round(gross_usd, 2),
             "net_notional_usd": round(net_usd, 2),
             "cum_fees_usd": round(float(self.state.get("cum_fees_usd", 0.0)), 4),
@@ -548,8 +961,13 @@ class CtaBarbellBot:
     # Rebalance Cycle
     # ------------------------------------------------------------------
     def run_rebalance(self, update_cs: bool, slot_key: str) -> TargetPlan | None:
-        if self.state.get("halted"):
-            log.warning("Bot is HALTED (%s) — skipping rebalance", self.state.get("halt_reason"))
+        if self.state.get("halted") or self.state.get("pending_flatten"):
+            log.warning(
+                "Bot is HALTED/PENDING_FLATTEN (halted=%s pending=%s reason=%s) — skipping rebalance",
+                self.state.get("halted"),
+                self.state.get("pending_flatten"),
+                self.state.get("halt_reason"),
+            )
             return None
 
         now_utc = datetime.now(timezone.utc)
@@ -657,9 +1075,18 @@ class CtaBarbellBot:
             sorted(all_hours), sorted(cs_hours), check_iv, self.cfg["slot"]["hard_dd_kill_usd"],
         )
 
+        # If restarting while a drawdown flatten was still pending, immediately resume flattening!
+        if self.state.get("pending_flatten"):
+            try:
+                now_utc = datetime.now(timezone.utc)
+                info_map, _ = self.fetch_meta_and_ctxs()
+                self.check_drawdown_guard(info_map, now_utc)
+            except Exception as e:
+                log.exception("Startup pending_flatten check failed: %s", e)
+
         # On first startup with empty basket, perform initial sync immediately using the current hour key
         # so starting during a scheduled rebalance hour (e.g. 12:53 UTC) never triggers a duplicate immediate run.
-        if not self.state.get("last_rebal_slot") and not self.state.get("halted"):
+        if not self.state.get("last_rebal_slot") and not self.state.get("halted") and not self.state.get("pending_flatten"):
             now_utc = datetime.now(timezone.utc)
             self.run_rebalance(update_cs=True, slot_key=now_utc.strftime("%Y-%m-%dT%H"))
 
@@ -673,6 +1100,7 @@ class CtaBarbellBot:
                     and now_utc.minute >= 2
                     and self.state.get("last_rebal_slot") != slot_key
                     and not self.state.get("halted")
+                    and not self.state.get("pending_flatten")
                 ):
                     self.run_rebalance(update_cs=(now_utc.hour in cs_hours), slot_key=slot_key)
                 else:
@@ -703,9 +1131,22 @@ def main() -> None:
     if args.unlock:
         bot.state["halted"] = False
         bot.state["halt_reason"] = ""
-        bot.state["peak_equity_usd"] = bot.state.get("last_equity_usd", cfg["slot"]["slot_equity_usd"])
+        bot.state["pending_flatten"] = False
+        bot.state["flatten_last_error"] = ""
+        if bot.live:
+            try:
+                live_eq, _ = bot.get_live_account_state()
+                bot.state["peak_equity_usd"] = live_eq
+                bot.state["last_equity_usd"] = live_eq
+                bot.state["peak_initialized"] = True
+            except Exception:
+                bot.state["peak_equity_usd"] = bot.state.get("last_equity_usd")
+                bot.state["peak_initialized"] = bot.state["peak_equity_usd"] is not None
+        else:
+            bot.state["peak_equity_usd"] = bot.state.get("last_equity_usd", cfg["slot"]["slot_equity_usd"])
+            bot.state["peak_initialized"] = True
         bot._save_state()
-        log.info("Cleared HALT lock and reset peak_equity_usd=$%.2f", bot.state["peak_equity_usd"])
+        log.info("Cleared HALT lock and reset peak_equity_usd=%s", bot.state["peak_equity_usd"])
 
     if args.once:
         now_utc = datetime.now(timezone.utc)

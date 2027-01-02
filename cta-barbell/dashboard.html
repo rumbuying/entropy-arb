@@ -271,11 +271,12 @@ async function refresh() {
     pSvc.innerHTML = `<span class="dot"></span>${svc.active ? '运行中 (' + svc.memory_mb + 'M)' : '离线'}`;
 
     const pHalt = document.getElementById('pHalt');
-    pHalt.className = 'pill ' + (d.halted ? 'bad' : 'on');
-    pHalt.innerHTML = `<span class="dot"></span>${d.halted ? '已熔断停机' : '硬止损护航中'}`;
+    pHalt.className = 'pill ' + (d.pending_flatten || d.halted ? 'bad' : 'on');
+    pHalt.innerHTML = `<span class="dot"></span>${d.pending_flatten ? '强平重试中' : (d.halted ? '已熔断停机' : '硬止损护航中')}`;
 
     document.getElementById('modeBanner').style.background = isLive ? 'var(--green-soft)' : 'var(--blue-soft)';
-    document.getElementById('lastSlot').textContent = `最近更新 ${d.updated_at || '--'}`;
+    const staleTag = d.snapshot_stale ? ' ⚠️快照已过期' : '';
+    document.getElementById('lastSlot').textContent = `最近更新 ${d.updated_at || '--'}${staleTag}`;
 
     document.getElementById('kEq').textContent = fmtUsd(d.equity_usd, 2);
     document.getElementById('kEqSub').innerHTML =
@@ -295,8 +296,10 @@ async function refresh() {
     document.getElementById('kDdSub').innerHTML = `<span>峰值 ${fmtUsd(d.peak_equity_usd, 2)}</span><span>最大回撤 -${fmtUsd(d.max_dd_usd, 2)}</span>`;
 
     const lev = d.equity_usd > 0 ? d.gross_notional_usd / d.equity_usd : 0;
+    const posAvail = d.positions_available !== false;
+    const posCnt = d.active_positions !== undefined ? d.active_positions : (d.positions || []).length;
     document.getElementById('kGross').textContent = fmtUsd(d.gross_notional_usd, 0);
-    document.getElementById('kPosCnt').textContent = `${(d.positions||[]).length} 仓`;
+    document.getElementById('kPosCnt').textContent = posAvail ? `${posCnt} 仓` : `${posCnt} 仓 (明细不可用)`;
     document.getElementById('kGrossSub').innerHTML = `<span>总杠杆 ${lev.toFixed(2)}x</span><span>净敞口 ${fmtSign(d.net_notional_usd, 0)}</span>`;
 
     const netCarry = (d.cum_funding_usd || 0) - (d.cum_fees_usd || 0);
@@ -312,18 +315,23 @@ async function refresh() {
     document.getElementById('csShorts').innerHTML = (d.cs_shorts || []).map(s => `<span class="chip short">SHORT ${s}</span>`).join('') || '<span class="muted">空</span>';
 
     const pos = d.positions || [];
-    document.getElementById('posNote').textContent = `${pos.length} 个净仓位`;
-    document.getElementById('posBody').innerHTML = pos.map(p => `<tr>
-      <td class="mono"><b>${p.symbol}</b></td>
-      <td><span class="tag role">${p.role}</span></td>
-      <td><span class="tag ${p.side==='LONG'?'buy':'sell'}">${p.side}</span></td>
-      <td class="num">${p.qty.toFixed(4)}</td>
-      <td class="num">${fmtPx(p.entry_px)}</td>
-      <td class="num">${fmtPx(p.live_px)}</td>
-      <td class="num ${p.notional_usd>=0?'pos':'neg'}"><b>${fmtSign(p.notional_usd, 1)}</b></td>
-      <td class="num ${p.ret_pct>=0?'pos':'neg'}">${p.ret_pct>=0?'+':''}${p.ret_pct.toFixed(2)}%</td>
-      <td class="num ${p.upnl_usd>=0?'pos':'neg'}"><b>${fmtSign(p.upnl_usd, 2)}</b></td>
-    </tr>`).join('') || '<tr><td colspan="9" class="muted">当前空仓</td></tr>';
+    if (!posAvail) {
+      document.getElementById('posNote').textContent = `明细不可用 (${d.positions_note || '快照缺少逐仓数据'})`;
+      document.getElementById('posBody').innerHTML = `<tr><td colspan="9" class="muted">⚠️ ${d.positions_note || '实盘逐仓明细不可用，请等待新快照'}</td></tr>`;
+    } else {
+      document.getElementById('posNote').textContent = `${pos.length} 个净仓位${d.snapshot_stale ? ' (快照过期)' : ''}`;
+      document.getElementById('posBody').innerHTML = pos.map(p => `<tr>
+        <td class="mono"><b>${p.symbol}</b></td>
+        <td><span class="tag role">${p.role}</span></td>
+        <td><span class="tag ${p.side==='LONG'?'buy':'sell'}">${p.side}</span></td>
+        <td class="num">${p.qty.toFixed(4)}</td>
+        <td class="num">${fmtPx(p.entry_px)}</td>
+        <td class="num">${fmtPx(p.live_px)}</td>
+        <td class="num ${p.notional_usd>=0?'pos':'neg'}"><b>${fmtSign(p.notional_usd, 1)}</b></td>
+        <td class="num ${p.ret_pct>=0?'pos':'neg'}">${p.ret_pct>=0?'+':''}${p.ret_pct.toFixed(2)}%</td>
+        <td class="num ${p.upnl_usd>=0?'pos':'neg'}"><b>${fmtSign(p.upnl_usd, 2)}</b></td>
+      </tr>`).join('') || '<tr><td colspan="9" class="muted">当前空仓</td></tr>';
+    }
 
     const rebs = d.rebalances || [];
     document.getElementById('rebNote').textContent = `最近 ${rebs.length} 次`;
