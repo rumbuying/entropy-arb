@@ -1,0 +1,186 @@
+--- a/perp-vol-rs/crates/vol-engine/src/engine.rs
++++ b/perp-vol-rs/crates/vol-engine/src/engine.rs
+@@ -5892,6 +5892,116 @@
+         }
+     }
+
++    fn fourth_cfg(venue: VenueId) -> VolTaskConfig {
++        let mut cfg = base_sim_task("fourth", vec!["ETH"]);
++        cfg.mode = VolMode::SingleVenueMm;
++        cfg.primary_venue = venue;
++        cfg.hedge_venue = venue;
++        cfg.count_hedge_as_target = false;
++        cfg.mm_max_pos_notional_usd = 900.0;
++        cfg.mm_min_spread_bps = 0.5;
++        cfg.mm_edge_bps = 1.0;
++        cfg.mm_min_requote_ms = 500;
++        cfg.mm_deadband_bps = 0.5;
++        cfg
++    }
++
++    #[tokio::test]
++    async fn fourth_running_task_change_venue() {
++        let (mut e, _h, a, b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
++        e.sim_mode = false;
++        b.set_unsupported_order_fills(true);
++        a.push_bbo("ETH", 2999.5, 3000.5, 0.0);
++        b.push_bbo("ETH", 2999.5, 3000.5, 0.0);
++        assert!(e.create_task_inner(fourth_cfg(VenueId::SimB), true).is_err());
++        e.create_task_inner(fourth_cfg(VenueId::SimA), true).unwrap();
++        let update = e.update_task_inner("fourth", fourth_cfg(VenueId::SimB));
++        e.reconcile_all().await;
++        e.step_once_for_test().await;
++        println!("UPDATE accepted={} status={:?} unsupported_orders={}",
++                 update.is_ok(), e.tasks["fourth"].stored.status, b.open_order_count());
++        assert_eq!(b.open_order_count(), 0);
++    }
++
++    async fn fourth_confirm_then_ws(mode: &str) {
++        let (mut e, _h, sim, _b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
++        sim.push_bbo("ETH", 2999.5, 3000.5, 0.0);
++        e.sim_mode = false;
++        e.create_task_inner(fourth_cfg(VenueId::SimA), true).unwrap();
++        e.reconcile_all().await;
++        e.step_once_for_test().await;
++        let bid = e.tasks["fourth"].mm_syms["ETH"].bid_order.clone().unwrap();
++        assert!((bid.qty - 0.1).abs() < 1e-6);
++        sim.inject_foreign_position("ETH", 0.3);
++        let delayed = e.event_rx.take();
++        sim.push_bbo("ETH", bid.price - 0.05, bid.price + 0.10, 0.0);
++        assert_eq!(sim.open_order_count(), 1);
++        sim.set_fail_order_fills(mode == "manual");
++        sim.set_summary_only(mode == "summary");
++        e.stop_task_inner("fourth", true, "stop".into()).await.unwrap();
++        if mode == "manual" {
++            let pending = e.tasks["fourth"].mm_syms["ETH"].pending_confirm_orders.clone();
++            assert!(pending.iter().any(|o| o.order_id == bid.order_id));
++            for ord in pending {
++                let qty = if ord.order_id == bid.order_id { bid.qty } else { 0.0 };
++                e.resolve_pending_order_inner("fourth", ord.venue, &ord.order_id, qty, ord.price)
++                    .await.unwrap();
++            }
++            sim.set_fail_order_fills(false);
++        }
++        let before = e.tasks["fourth"].mm_syms["ETH"].pos.qty;
++        e.event_rx = delayed;
++        for _ in 0..4 {
++            e.step_once_for_test().await;
++        }
++        // Use normal retry timing after any first IOC.
++        tokio::time::sleep(Duration::from_millis(2600)).await;
++        e.step_once_for_test().await;
++        e.step_once_for_test().await;
++        let net = sim.fetch_account_snapshot().await.unwrap().positions.iter()
++            .find(|p| p.symbol == "ETH").map(|p| p.qty).unwrap_or_default();
++        let t = &e.tasks["fourth"];
++        println!("REPLAY mode={mode} before_ws={before} local={} net={net} status={:?}",
++                 t.mm_syms["ETH"].pos.qty, t.stored.status);
++        assert!((net - 0.3).abs() < 1e-6);
++        assert!(t.mm_syms["ETH"].pos.qty.abs() < 1e-6);
++    }
++
++    #[tokio::test]
++    async fn fourth_control_with_trade_ids() {
++        fourth_confirm_then_ws("trades").await;
++    }
++
++    #[tokio::test]
++    async fn fourth_manual_then_ws() {
++        fourth_confirm_then_ws("manual").await;
++    }
++
++    #[tokio::test]
++    async fn fourth_terminal_summary_then_ws() {
++        fourth_confirm_then_ws("summary").await;
++    }
++
++    #[tokio::test]
++    async fn fourth_manual_quantity_bound() {
++        let (mut e, _h, sim, _b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
++        sim.push_bbo("ETH", 2999.5, 3000.5, 0.0);
++        e.create_task_inner(fourth_cfg(VenueId::SimA), true).unwrap();
++        e.reconcile_all().await;
++        e.step_once_for_test().await;
++        let bid = e.tasks["fourth"].mm_syms["ETH"].bid_order.clone().unwrap();
++        sim.set_fail_order_fills(true);
++        e.stop_task_inner("fourth", false, "stop".into()).await.unwrap();
++        let result = e.resolve_pending_order_inner(
++            "fourth", bid.venue, &bid.order_id, bid.qty * 2.0, bid.price
++        ).await;
++        let mm = &e.tasks["fourth"].mm_syms["ETH"];
++        println!("BOUND order={} reported={} accepted={} local={}",
++                 bid.qty, bid.qty * 2.0, result.is_ok(), mm.pos.qty);
++        assert!(result.is_err());
++        assert!(mm.pos.qty.abs() < 1e-6);
++    }
++
+     #[tokio::test]
+     async fn m5_issue04efg_delayed_ioc_zero_fill_cancel_live_gate_and_manual_resolve() {
+         let make_cfg = |id: &str| {
+--- a/perp-vol-rs/crates/vol-venues/src/sim.rs
++++ b/perp-vol-rs/crates/vol-venues/src/sim.rs
+@@ -31,6 +31,7 @@
+     /// Optional artificial order-fill query failure (for testing pending fill confirmation retries)
+     fail_order_fills: bool,
+     /// Optional toggle simulating a venue without per-order fill lookup (`Ok(None)`)
++    summary_only: bool,
+     unsupported_order_fills: bool,
+     /// Authoritative fill history for `fetch_order_fills`
+     recent_fills: Vec<FillEvent>,
+@@ -75,6 +76,7 @@
+                 fail_cancels: false,
+                 fail_open_orders: false,
+                 fail_order_fills: false,
++                summary_only: false,
+                 unsupported_order_fills: false,
+                 recent_fills: Vec::new(),
+                 event_tx: None,
+@@ -94,6 +96,10 @@
+
+     pub fn set_fail_open_orders(&self, fail: bool) {
+         self.state.lock().fail_open_orders = fail;
++    }
++
++    pub fn set_summary_only(&self, enabled: bool) {
++        self.state.lock().summary_only = enabled;
+     }
+
+     pub fn set_fail_order_fills(&self, fail: bool) {
+@@ -548,7 +554,7 @@
+         if st.fail_order_fills {
+             return Err(anyhow::anyhow!("sim_order_fills_read_error"));
+         }
+-        if st.unsupported_order_fills {
++        if st.unsupported_order_fills || st.summary_only {
+             return Ok(None);
+         }
+         let target_sym = canonical_symbol(canonical_symbol_in);
+@@ -567,6 +573,28 @@
+         Ok(Some(matched))
+     }
+
++    // Emulate a summary-only venue using the simulator's own single-fill history.
++    async fn fetch_order_terminal_summary(
++        &self,
++        _sym: &str,
++        order_id: &str,
++        _client_order_id: Option<&str>,
++    ) -> Result<Option<crate::traits::OrderTerminalSummary>> {
++        let st = self.state.lock();
++        if !st.summary_only {
++            return Ok(None);
++        }
++        let fill = st.recent_fills.iter().find(|f| f.order_id == order_id);
++        Ok(Some(crate::traits::OrderTerminalSummary {
++            terminal: !st.open_orders.contains_key(order_id),
++            cum_filled_qty: fill.map_or(0.0, |f| f.qty),
++            avg_px: fill.map_or(0.0, |f| f.price),
++            fee_usd: fill.map_or(0.0, |f| f.fee_usd),
++            is_maker: fill.is_some_and(|f| f.is_maker),
++            ts_ms: fill.map_or_else(now_ms, |f| f.ts_ms),
++        }))
++    }
++
+     async fn start_streams(
+         self: Arc<Self>,
+         _canonical_symbols: Vec<String>,
