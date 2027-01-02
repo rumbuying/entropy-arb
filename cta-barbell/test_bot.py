@@ -519,6 +519,97 @@ class TestCtaBarbell(unittest.TestCase):
             self.assertEqual(calls, [], f"Must NOT place order while prior oid=5 is open: {calls}")
             self.assertIn("X", rep["uncertain_syms"])
 
+    def test_issue01cd_02b_halted_daemon_restart_null_open_orders_and_rebalance_preflight_fill(self):
+        """#01c/#01d/#02b: Halted daemon startup reuses guard cleanly; open_orders=None stays pending; preflight fills never overshoot rebalance target."""
+        from types import SimpleNamespace
+
+        info_map = {"X": {"mid_px": 100.0, "sz_decimals": 2}}
+        t0 = datetime(2027, 1, 2, 10, 0, tzinfo=timezone.utc)
+
+        # 01c: Halted daemon with pending_flatten=False enters monitoring loop cleanly without NameError
+        class _EndLoop(BaseException):
+            pass
+
+        with tempfile.TemporaryDirectory() as td:
+            bot, _ = self._make_live_bot(td)
+            bot.state.update(peak_initialized=True, initial_equity_usd=1800.0, peak_equity_usd=1800.0, halted=True, pending_flatten=False)
+            bot._save_state()
+            bot2, _ = self._make_live_bot(td)
+            bot2.info.open_orders.return_value = []
+            bot2.info.user_state.return_value = {"marginSummary": {"accountValue": "1540"}, "assetPositions": []}
+            bot2.fetch_meta_and_ctxs = lambda: (info_map, ["X"])
+            with patch("bot.signal.signal"), patch("bot.time.sleep", side_effect=_EndLoop):
+                with self.assertRaises(_EndLoop):
+                    bot2.run_daemon()
+            self.assertTrue(bot2.state["halted"])
+            self.assertFalse(bot2.state["pending_flatten"])
+
+        # 01d: open_orders returning None must be treated as invalid/unknown and keep pending_flatten=True
+        with tempfile.TemporaryDirectory() as td:
+            bot, _ = self._make_live_bot(td)
+            bot.state.update(peak_initialized=True, initial_equity_usd=1800.0, peak_equity_usd=1800.0)
+            bot.info.user_state.return_value = {"marginSummary": {"accountValue": "1540"}, "assetPositions": []}
+            bot.info.open_orders.return_value = None
+            bot.check_drawdown_guard(info_map, t0)
+            self.assertTrue(bot.state["halted"])
+            self.assertTrue(bot.state["pending_flatten"])
+
+        # 02b: Rebalance with old order filling 1.0 / 0.4 / 0.0 during preflight cancel must end at exact net pos 1.0
+        for filled, exp_new_sizes in ((1.0, []), (0.4, [0.6]), (0.0, [1.0])):
+            with tempfile.TemporaryDirectory() as td:
+                bot, _ = self._make_live_bot(td)
+                bot.state.update(peak_initialized=True, initial_equity_usd=1800.0, peak_equity_usd=1800.0)
+                bot.fetch_meta_and_ctxs = lambda: (info_map, ["X"])
+                bot.fetch_candles_universe = lambda *a: {}
+                pos = 0.0
+                book = [{"coin": "X", "oid": 123, "side": "B", "sz": "1"}]
+                bot.get_live_account_state = lambda: (1800.0, {"X": pos} if abs(pos) > 1e-12 else {})
+                bot.info.open_orders.side_effect = lambda _a: list(book)
+
+                def cancel(_sym, oid):
+                    nonlocal pos
+                    for o in book.copy():
+                        if o["oid"] == oid:
+                            if oid == 123:
+                                pos += filled
+                            book.remove(o)
+                    return {"status": "ok"}
+
+                bot.exchange.cancel.side_effect = cancel
+
+                def order(sym, buy, sz, px, order_type, **kw):
+                    nonlocal pos
+                    if order_type["limit"]["tif"] == "Alo":
+                        book.append({"coin": sym, "oid": 456, "side": "B" if buy else "S", "sz": str(sz)})
+                        return {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 456}}]}}}
+                    pos += sz if buy else -sz
+                    return {"status": "ok", "response": {"data": {"statuses": [{"filled": {"totalSz": str(sz), "avgPx": str(px)}}]}}}
+
+                clock = 1000.0
+
+                def advance(sec):
+                    nonlocal pos, clock
+                    clock += sec
+                    for o in book.copy():
+                        if o["oid"] == 456:
+                            pos += float(o["sz"]) * (1 if o["side"] == "B" else -1)
+                            book.remove(o)
+
+                bot.exchange.order.side_effect = order
+                plan = SimpleNamespace(
+                    w_net={"X": 100.0 / 1800.0}, last_close={}, new_longs=["X"],
+                    new_shorts=[], eligible_symbols=["X"], gross_lev=100.0 / 1800.0, net_lev=100.0 / 1800.0,
+                )
+                with patch.object(bot, "fetch_bbo", return_value=(99.0, 101.0)), \
+                     patch("bot.compute_signals_and_targets", return_value=plan), \
+                     patch("bot.time.time", side_effect=lambda: clock), \
+                     patch("bot.time.sleep", side_effect=advance):
+                    bot.run_rebalance(True, "test")
+                new_sizes = [round(c.args[2], 6) for c in bot.exchange.order.call_args_list]
+                self.assertEqual(new_sizes, exp_new_sizes, f"filled={filled}")
+                self.assertAlmostEqual(pos, 1.0, places=6, msg=f"filled={filled}")
+                self.assertEqual(book, [])
+
 
 if __name__ == "__main__":
     unittest.main()

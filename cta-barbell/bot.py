@@ -374,7 +374,12 @@ class CtaBarbellBot:
         query_addr = self.vault_addr or self.account_addr
         try:
             oo = self.info.open_orders(query_addr)
-            return True, list(oo or []), ""
+            if not isinstance(oo, list):
+                return False, [], f"Invalid open_orders payload: expected list, got {type(oo).__name__}"
+            for o in oo:
+                if not isinstance(o, dict) or "coin" not in o or "oid" not in o:
+                    return False, [], f"Malformed open_orders entry: {o!r}"
+            return True, list(oo), ""
         except Exception as e:
             return False, [], f"open_orders failed: {e}"
 
@@ -578,6 +583,7 @@ class CtaBarbellBot:
         reduce_only: bool = False,
         return_report: bool = False,
         start_pos_override: dict[str, float] | None = None,
+        target_positions: dict[str, float] | None = None,
     ) -> Any:
         assert self.exchange is not None
         ex_cfg = self.cfg["execution"]
@@ -587,7 +593,7 @@ class CtaBarbellBot:
         # Reduce-only flattening MUST clear residuals even below normal min_trade_usd!
         min_trade = 0.0 if reduce_only else float(ex_cfg["min_trade_usd"])
 
-        watched_syms = set(deltas.keys())
+        watched_syms = set(target_positions.keys()) if target_positions is not None else set(deltas.keys())
         active_oids: dict[str, int] = {}
         uncertain_syms: set[str] = set()
         exec_log: list[dict[str, Any]] = []
@@ -617,18 +623,30 @@ class CtaBarbellBot:
             _, start_pos = self.get_live_account_state()
 
         target_pos: dict[str, float] = {}
-        for sym, d_qty in deltas.items():
-            cur_q = float(start_pos.get(sym, 0.0))
-            if reduce_only:
-                if abs(cur_q) <= 1e-12:
-                    continue
-                # Never overshoot past 0 when reducing
-                if cur_q * d_qty >= 0.0:
-                    continue
-                tgt = 0.0 if abs(d_qty) >= abs(cur_q) - 1e-12 else (cur_q + d_qty)
-                target_pos[sym] = tgt
-            else:
-                target_pos[sym] = cur_q + d_qty
+        if target_positions is not None:
+            # Fixed absolute target net positions passed by caller (e.g. run_rebalance / flatten_all):
+            # fills occurring during pre-flight cancel NEVER drift the target net position!
+            for sym, tgt in target_positions.items():
+                cur_q = float(start_pos.get(sym, 0.0))
+                if reduce_only:
+                    if abs(cur_q) <= 1e-12:
+                        continue
+                    target_pos[sym] = 0.0 if abs(tgt) <= 1e-12 else tgt
+                else:
+                    target_pos[sym] = float(tgt)
+        else:
+            for sym, d_qty in deltas.items():
+                cur_q = float(start_pos.get(sym, 0.0))
+                if reduce_only:
+                    if abs(cur_q) <= 1e-12:
+                        continue
+                    # Never overshoot past 0 when reducing
+                    if cur_q * d_qty >= 0.0:
+                        continue
+                    tgt = 0.0 if abs(d_qty) >= abs(cur_q) - 1e-12 else (cur_q + d_qty)
+                    target_pos[sym] = tgt
+                else:
+                    target_pos[sym] = cur_q + d_qty
 
         watched_syms = set(target_pos.keys())
         used_phase1 = False
@@ -898,6 +916,7 @@ class CtaBarbellBot:
                         reduce_only=True,
                         return_report=True,
                         start_pos_override=None if (canceled_any or not ok_oo) else cur_pos,
+                        target_positions={sym: 0.0 for sym in deltas},
                     )
                     exec_log.extend(rep.get("exec_log") or [])
                     errors.extend(rep.get("errors") or [])
@@ -1074,6 +1093,7 @@ class CtaBarbellBot:
 
         all_syms = sorted(set(plan.w_net.keys()) | set(cur_pos.keys()))
         deltas: dict[str, float] = {}
+        target_positions: dict[str, float] = {}
         for sym in all_syms:
             px = info_map.get(sym, {}).get("mid_px") or plan.last_close.get(sym, 0.0)
             if px <= 0.0:
@@ -1084,13 +1104,20 @@ class CtaBarbellBot:
             diff_w = tgt_w - cur_w
             want_flat = abs(tgt_w) < 1e-6 and abs(cur_q * px) >= 10.5
             if want_flat or (abs(diff_w) >= deadband_w and abs(diff_w * base_eq) >= min_trade):
-                d_qty = -cur_q if want_flat else (diff_w * base_eq) / px
+                tgt_q = 0.0 if want_flat else (tgt_w * base_eq) / px
+                d_qty = -cur_q if want_flat else (tgt_q - cur_q)
                 if abs(d_qty * px) >= min_trade or want_flat:
                     deltas[sym] = d_qty
+                    target_positions[sym] = tgt_q
 
         if deltas:
             if self.live:
-                exec_log = self._execute_delta_live(deltas, info_map, reduce_only=False)
+                exec_log = self._execute_delta_live(
+                    deltas,
+                    info_map,
+                    reduce_only=False,
+                    target_positions=target_positions,
+                )
             else:
                 exec_log = self._execute_delta_dryrun(deltas, info_map)
         else:
@@ -1150,29 +1177,15 @@ class CtaBarbellBot:
             sorted(all_hours), sorted(cs_hours), check_iv, self.cfg["slot"]["hard_dd_kill_usd"],
         )
 
-        # If restarting while a drawdown flatten was still pending, immediately resume flattening!
-        if self.state.get("halted") and not self.state.get("pending_flatten"):
-            ok_oo_chk, oo_chk, oo_chk_err = self._query_open_orders_safe()
-            if pos_map or (not ok_oo_chk) or oo_chk:
-                self.state["pending_flatten"] = True
-                self.state["flatten_last_error"] = (
-                    oo_chk_err
-                    if not ok_oo_chk
-                    else f"residual_while_halted: pos={pos_map} open_orders={len(oo_chk)}"
-                )
-                log.error(
-                    "Halted bot detected residual exposure/open orders (%s) — re-arming pending_flatten!",
-                    self.state["flatten_last_error"],
-                )
-                self._save_state()
-
-        if self.state.get("pending_flatten"):
+        # On startup, if halted or pending_flatten, reuse the full check_drawdown_guard()
+        # (fetches account + open_orders, keeps halted locked, and resumes flattening if any residual exists!).
+        if self.state.get("halted") or self.state.get("pending_flatten"):
             try:
                 now_utc = datetime.now(timezone.utc)
                 info_map, _ = self.fetch_meta_and_ctxs()
                 self.check_drawdown_guard(info_map, now_utc)
             except Exception as e:
-                log.exception("Startup pending_flatten check failed: %s", e)
+                log.exception("Startup halted/pending_flatten check failed: %s", e)
 
         # On first startup with empty basket, perform initial sync immediately using the current hour key
         # so starting during a scheduled rebalance hour (e.g. 12:53 UTC) never triggers a duplicate immediate run.
