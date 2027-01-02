@@ -149,43 +149,59 @@ def _resolve_first_day_open(
     ]
     net_intraday = (sorted_s[-1][1] - sorted_s[0][1]) if len(sorted_s) >= 2 else 0.0
 
-    def _has_matching_intraday_jump(amt: float) -> bool:
-        tol = max(20.0, amt * 0.25)
-        if any(d > 0.0 and abs(d - amt) <= tol for d in step_deltas):
-            return True
-        if len(sorted_s) >= 2 and net_intraday >= amt * 0.70:
-            return True
+    def _has_matching_intraday_step(amt: float) -> bool:
+        mag = abs(amt)
+        tol = max(20.0, mag * 0.25)
+        if amt > 0.0:
+            if any(d > 0.0 and abs(d - amt) <= tol for d in step_deltas):
+                return True
+            if len(sorted_s) >= 2 and net_intraday >= amt * 0.70:
+                return True
+        else:
+            if any(d < 0.0 and abs(d - amt) <= tol for d in step_deltas):
+                return True
+            if len(sorted_s) >= 2 and net_intraday <= amt * 0.70:
+                return True
         return False
 
     pre_dep = 0.0
     for ft, amt in sorted(day_flows, key=lambda x: x[0]):
-        if amt <= 1e-6:
-            if first_ts_ms is not None and ft <= first_ts_ms:
-                pre_dep += amt
+        if abs(amt) <= 1e-6:
             continue
         if first_ts_ms is not None and ft <= first_ts_ms:
-            # Chronologically before or at the first snapshot -> already baked into first_val.
+            # Chronologically before or at the first snapshot -> already reflected in first_val.
             pre_dep += amt
-        elif first_ts_ms is None or ft < day_start_ms or ft >= day_end_ms:
-            # Historical backfill (flow logged on another calendar day): only treat as baked into
-            # first_val when no intraday jump matches +amt and first_val already covers it.
-            if not _has_matching_intraday_jump(amt) and first_val >= (pre_dep + amt) * 0.85:
-                pre_dep += amt
+        elif amt > 0.0:
+            if first_ts_ms is None or ft < day_start_ms or ft >= day_end_ms:
+                # Historical backfill (flow logged on another calendar day): only treat as baked into
+                # first_val when no intraday jump matches +amt and first_val already covers it.
+                if not _has_matching_intraday_step(amt) and first_val >= (pre_dep + amt) * 0.85:
+                    pre_dep += amt
+            else:
+                # Same-day flow logged after first_ts_ms: normally an intraday top-up on existing funds.
+                # Only treat as a late-recorded initial funding when no intraday jump matches +amt
+                # AND first_val closely equals the cumulative pre-snapshot funding.
+                if (
+                    not _has_matching_intraday_step(amt)
+                    and abs(first_val - (pre_dep + amt)) <= max(20.0, abs(pre_dep + amt) * 0.15)
+                ):
+                    pre_dep += amt
         else:
-            # Same-day flow logged after first_ts_ms: normally an intraday top-up on existing funds.
-            # Only treat as a late-recorded initial funding when no intraday jump matches +amt
-            # AND first_val closely equals the cumulative pre-snapshot funding.
-            if (
-                not _has_matching_intraday_jump(amt)
-                and abs(first_val - (pre_dep + amt)) <= max(20.0, (pre_dep + amt) * 0.15)
-            ):
-                pre_dep += amt
+            # Historical backfill withdrawal outside this CST day: if no intraday drop matches `amt`,
+            # treat the withdrawal as having occurred prior to first_val.
+            if first_ts_ms is None or ft < day_start_ms or ft >= day_end_ms:
+                if not _has_matching_intraday_step(amt):
+                    pre_dep += amt
 
     if pre_dep > 1e-6:
         residual = first_val - pre_dep
         if residual <= max(20.0, pre_dep * 0.15):
             return 0.0
         return residual
+    if pre_dep < -1e-6:
+        # Net withdrawal occurred before the first snapshot: back-calculate true opening equity
+        # before the withdrawal so (close - open) - net_dep reflects trading PnL only.
+        return first_val - pre_dep
     return first_val
 
 

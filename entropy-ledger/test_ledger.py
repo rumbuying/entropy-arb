@@ -809,6 +809,43 @@ class TestTelegramQueryBot(unittest.TestCase):
             self.assertAlmostEqual(by_d["2027-01-02"]["portfolio"]["pnl_usd"], 5.0, places=4)
             store.conn.close()
 
+        # Case 4: Pre-snapshot net withdrawal on first day (open 1200 -> 09:00 withdraw 200 -> 10:00 first eq=1000 -> 11:00 eq=1005 => +5!)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arb_dir = root / "arb_logs"
+            mm_dir = arb_dir / "mm-live"
+            arb_dir.mkdir(parents=True)
+            mm_dir.mkdir(parents=True)
+            store = LedgerStore(
+                db_path=root / "ledger.sqlite3",
+                arb_logs_dir=arb_dir,
+                vol_db_path=root / "no_vol.sqlite3",
+                grid_db_path=root / "no_grid.sqlite3",
+                enable_kline_fetch=False,
+            )
+            (mm_dir / "equity.jsonl").write_text(
+                "\n".join([
+                    json.dumps({"ts_ms": cst_ms("2027-01-02", 10, 0), "mode": "live", "equity_usd": 1000.0}),
+                    json.dumps({"ts_ms": cst_ms("2027-01-02", 11, 0), "mode": "live", "equity_usd": 1005.0}),
+                ]) + "\n"
+            )
+            store.conn.execute(
+                "INSERT INTO snapshots (ts_ms, date_cst, portfolio_equity_usd, venues_json) VALUES (?, '2027-01-01', 2000.0, '{\"hl-arb\": 2000.0}')",
+                (cst_ms("2027-01-01", 11, 0),),
+            )
+            store.conn.execute(
+                "INSERT INTO snapshots (ts_ms, date_cst, portfolio_equity_usd, venues_json) VALUES (?, '2027-01-02', 3005.0, '{\"hl-arb\": 2000.0, \"hl-mm\": 1005.0}')",
+                (cst_ms("2027-01-02", 11, 0),),
+            )
+            store.conn.commit()
+            store.add_cash_flow("2027-01-02", "withdrawal", "mm", "hl-mm", 200.0, "pre-snap wd", ts_ms=cst_ms("2027-01-02", 9, 0))
+            store.rebuild_daily_ledger()
+            by_d = {r["period"]: r["categories"] for r in store.query_periods("day")["periods"]}
+            self.assertAlmostEqual(by_d["2027-01-02"]["mm"]["open_equity_usd"], 1200.0, places=4)
+            self.assertAlmostEqual(by_d["2027-01-02"]["mm"]["pnl_usd"], 5.0, places=4)
+            self.assertAlmostEqual(by_d["2027-01-02"]["portfolio"]["pnl_usd"], 5.0, places=4)
+            store.conn.close()
+
     def test_issue08_arbitrum_mev_collection_onboarding_and_rpc_degraded(self) -> None:
         """#08: Arbitrum MEV must be sampled, mapped, zero-spike on onboarding day, and flag missing data when RPC fails."""
         from unittest.mock import patch
