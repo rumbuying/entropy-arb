@@ -24,6 +24,10 @@ struct SimState {
     foreign_orders: Vec<ExchangeOrder>,
     /// Optional artificial refusal of maker fills (for testing M2 chase timeout -> IOC escape)
     block_maker_fills: bool,
+    /// Optional artificial cancel error/timeout injection (for testing M5 reliable stop cancel)
+    fail_cancels: bool,
+    /// Optional artificial open-order read failure (for testing cancel reconciliation failures)
+    fail_open_orders: bool,
     event_tx: Option<mpsc::Sender<VenueEvent>>,
 }
 
@@ -62,6 +66,8 @@ impl SimVenue {
                 foreign_positions: HashMap::new(),
                 foreign_orders: Vec::new(),
                 block_maker_fills: false,
+                fail_cancels: false,
+                fail_open_orders: false,
                 event_tx: None,
             })),
             stream_ok: Arc::new(AtomicBool::new(true)),
@@ -71,6 +77,14 @@ impl SimVenue {
 
     pub fn set_block_maker_fills(&self, blocked: bool) {
         self.state.lock().block_maker_fills = blocked;
+    }
+
+    pub fn set_fail_cancels(&self, fail: bool) {
+        self.state.lock().fail_cancels = fail;
+    }
+
+    pub fn set_fail_open_orders(&self, fail: bool) {
+        self.state.lock().fail_open_orders = fail;
     }
 
     pub fn inject_foreign_position(&self, symbol: &str, qty: f64) {
@@ -379,6 +393,9 @@ impl VolVenue for SimVenue {
 
     async fn fetch_open_orders(&self, sym_filter: Option<&str>) -> Result<Vec<ExchangeOrder>> {
         let st = self.state.lock();
+        if st.fail_open_orders {
+            return Err(anyhow::anyhow!("sim_open_orders_read_error"));
+        }
         let target = sym_filter.map(canonical_symbol);
         let mut out: Vec<ExchangeOrder> = st
             .open_orders
@@ -473,6 +490,9 @@ impl VolVenue for SimVenue {
     ) -> Result<()> {
         let tx = {
             let mut st = self.state.lock();
+            if st.fail_cancels {
+                return Err(anyhow::anyhow!("sim_cancel_error"));
+            }
             st.open_orders.remove(order_id);
             st.event_tx.clone()
         };

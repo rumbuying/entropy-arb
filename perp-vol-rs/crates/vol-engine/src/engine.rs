@@ -136,6 +136,7 @@ pub(crate) struct TaskRuntime {
     pub stored: StoredTask,
     pub active_cycle: Option<ActiveCycleState>,
     pub mm_syms: HashMap<String, MmSymbolRuntime>,
+    pub stop_flatten: bool,
     pub last_direction: Option<Side>,
     pub cooldown_until_ms: i64,
     pub wear_widen_bps: f64,
@@ -442,12 +443,14 @@ impl VolEngine {
         let stored_tasks = self.store.load_tasks()?;
         for st in stored_tasks {
             let id = st.config.id.clone();
+            let is_stopping = st.status == TaskStatus::Stopping;
             self.tasks.insert(
                 id,
                 TaskRuntime {
                     stored: st,
                     active_cycle: None,
                     mm_syms: HashMap::new(),
+                    stop_flatten: is_stopping,
                     last_direction: None,
                     cooldown_until_ms: 0,
                     wear_widen_bps: 0.0,
@@ -994,6 +997,7 @@ impl VolEngine {
             stored,
             active_cycle: None,
             mm_syms: HashMap::new(),
+            stop_flatten: false,
             last_direction: None,
             cooldown_until_ms: 0,
             wear_widen_bps: 0.0,
@@ -1103,17 +1107,31 @@ impl VolEngine {
 
     async fn stop_task_inner(&mut self, id: &str, flatten: bool, reason: String) -> Result<TaskView> {
         let now = now_ms();
-        let cancel_ord = {
+        let (cancel_ord, mm_stop_cfg) = {
             let tr = self
                 .tasks
                 .get_mut(id)
                 .ok_or_else(|| anyhow!("task '{id}' not found"))?;
-            let has_mm_open = tr.stored.config.mode == VolMode::SingleVenueMm
+            let is_mm = tr.stored.config.mode == VolMode::SingleVenueMm;
+            let has_mm_orders = is_mm
                 && tr
                     .mm_syms
                     .values()
-                    .any(|m| m.pos.qty.abs() > 1e-12 || m.bid_order.is_some() || m.ask_order.is_some());
-            tr.stored.status = if flatten && (tr.active_cycle.is_some() || has_mm_open) {
+                    .any(|m| m.bid_order.is_some() || m.ask_order.is_some());
+            let has_mm_pos = is_mm
+                && tr
+                    .mm_syms
+                    .values()
+                    .any(|m| m.pos.qty.abs() > 1e-12);
+            tr.stop_flatten = flatten;
+            // For M5, ALWAYS enter Stopping whenever resting orders exist (even if flatten=false!)
+            // so all resting quotes are reliably canceled before transitioning to Stopped!
+            let needs_stopping = if is_mm {
+                has_mm_orders || (flatten && has_mm_pos)
+            } else {
+                flatten && tr.active_cycle.is_some()
+            };
+            tr.stored.status = if needs_stopping {
                 TaskStatus::Stopping
             } else {
                 TaskStatus::Stopped
@@ -1121,8 +1139,13 @@ impl VolEngine {
             tr.stored.status_reason = Some(reason.clone());
             tr.stored.updated_ts_ms = now;
             let _ = self.store.upsert_task(&tr.stored);
+            let mm_cfg_opt = if is_mm && needs_stopping {
+                Some(tr.stored.config.clone())
+            } else {
+                None
+            };
 
-            if let Some(ref mut ac) = tr.active_cycle {
+            let ord_opt = if let Some(ref mut ac) = tr.active_cycle {
                 if ac.cycle.phase == CyclePhase::QuotingEntry && ac.cycle.primary_entry_qty <= 1e-12 {
                     if let Some(ord) = ac.active_order.clone() {
                         ac.flatten_requested = true;
@@ -1159,10 +1182,15 @@ impl VolEngine {
                 }
             } else {
                 None
-            }
+            };
+            (ord_opt, mm_cfg_opt)
         };
         if let Some(ord) = cancel_ord {
             self.cancel_tracked_order(&ord).await;
+        }
+        if let Some(cfg) = mm_stop_cfg {
+            // Immediately kick off reliable M5 order cancel (and optional flatten) right away.
+            self.tick_mm_flatten_all(id, &cfg, now).await;
         }
         self.store
             .log_event("WARN", Some(id), &format!("Stop requested (flatten={flatten}): {reason}"));
@@ -3801,19 +3829,39 @@ impl VolEngine {
         }
     }
 
-    pub(crate) async fn cancel_tracked_order(&self, ord: &TrackedOrder) {
+    /// Cancel a tracked order and return `true` ONLY when cancellation (or absence on exchange)
+    /// is confirmed; returns `false` if cancel failed AND order cannot be verified absent.
+    pub(crate) async fn cancel_tracked_order(&self, ord: &TrackedOrder) -> bool {
         if self.risk.dry_run {
-            return;
+            return true;
         }
-        if let Some(v) = self.venues.get(&ord.venue) {
-            if let Err(e) = v
-                .cancel_order(&ord.symbol, &ord.order_id, Some(&ord.client_order_id))
-                .await
-            {
+        let Some(v) = self.venues.get(&ord.venue) else {
+            return false;
+        };
+        match v
+            .cancel_order(&ord.symbol, &ord.order_id, Some(&ord.client_order_id))
+            .await
+        {
+            Ok(()) => true,
+            Err(e) => {
                 warn!(
                     "[vol-engine] cancel_order {} {} ({}) warning: {}",
                     ord.venue, ord.symbol, ord.order_id, e
                 );
+                // Reconcile against live exchange open orders: only treat as cleared if confirmed gone!
+                match v.fetch_open_orders(Some(&ord.symbol)).await {
+                    Ok(orders) => !orders.iter().any(|o| {
+                        o.order_id == ord.order_id
+                            || o.client_order_id.as_deref() == Some(ord.client_order_id.as_str())
+                    }),
+                    Err(re) => {
+                        warn!(
+                            "[vol-engine] open_orders verify after cancel failure {} {} ({}): {}",
+                            ord.venue, ord.symbol, ord.order_id, re
+                        );
+                        false
+                    }
+                }
             }
         }
     }
@@ -5117,5 +5165,141 @@ mod tests {
         let (_, all_sum) = engine.compute_summaries();
         assert_eq!(all_sum.completed_cycles, 2);
         assert!(all_sum.target_volume_usd > 5900.0);
+    }
+
+    #[tokio::test]
+    async fn m5_issue04_stop_cancels_orders_reliably_across_modes_cancel_errors_and_fills() {
+        let make_m5_cfg = |id: &str| {
+            let mut cfg = base_sim_task(id, vec!["ETH"]);
+            cfg.mode = VolMode::SingleVenueMm;
+            cfg.primary_venue = VenueId::SimA;
+            cfg.hedge_venue = VenueId::SimA;
+            cfg.count_hedge_as_target = false;
+            cfg.notional_per_cycle_usd = 300.0;
+            cfg.mm_max_pos_notional_usd = 900.0;
+            cfg.mm_min_spread_bps = 0.5;
+            cfg.mm_edge_bps = 1.0;
+            cfg.mm_min_requote_ms = 500;
+            cfg.mm_deadband_bps = 0.5;
+            cfg
+        };
+
+        // 1. Normal stop (`flatten=false`): MUST cancel both resting quotes before becoming Stopped!
+        {
+            let (mut engine, _h, sim_a, _sim_b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+            sim_a.push_bbo("ETH", 2999.5, 3000.5, 0.0);
+            engine.create_task_inner(make_m5_cfg("t-m5-nof"), true).unwrap();
+            engine.reconcile_all().await;
+            engine.step_once_for_test().await;
+            assert_eq!(sim_a.open_order_count(), 2);
+
+            let v = engine
+                .stop_task_inner("t-m5-nof", false, "normal_stop".into())
+                .await
+                .unwrap();
+            assert_eq!(v.status, TaskStatus::Stopped);
+            assert_eq!(
+                sim_a.open_order_count(),
+                0,
+                "normal stop (flatten=false) must cancel ALL resting M5 quotes!"
+            );
+        }
+
+        // 2. Flatten stop (`flatten=true`) with cancel failure/timeout:
+        //    MUST stay Stopping & retain tracking until cancel succeeds!
+        {
+            let (mut engine, _h, sim_a, _sim_b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+            sim_a.push_bbo("ETH", 2999.5, 3000.5, 0.0);
+            engine.create_task_inner(make_m5_cfg("t-m5-err"), true).unwrap();
+            engine.reconcile_all().await;
+            engine.step_once_for_test().await;
+            assert_eq!(sim_a.open_order_count(), 2);
+
+            sim_a.set_fail_cancels(true);
+            let v1 = engine
+                .stop_task_inner("t-m5-err", true, "stop_cancel_fail".into())
+                .await
+                .unwrap();
+            assert_eq!(
+                v1.status,
+                TaskStatus::Stopping,
+                "must NOT become Stopped while cancel failed and 2 quotes still rest!"
+            );
+            assert_eq!(sim_a.open_order_count(), 2);
+            engine.step_once_for_test().await;
+            assert_eq!(
+                engine.tasks.get("t-m5-err").unwrap().stored.status,
+                TaskStatus::Stopping
+            );
+
+            // Recover cancel -> next tick cancels all quotes & transitions cleanly to Stopped!
+            sim_a.set_fail_cancels(false);
+            engine.step_once_for_test().await;
+            assert_eq!(sim_a.open_order_count(), 0);
+            assert_eq!(
+                engine.tasks.get("t-m5-err").unwrap().stored.status,
+                TaskStatus::Stopped
+            );
+        }
+
+        // 3. Fill arriving during failed cancel (`flatten=true`):
+        //    Engine must ingest the fill, cancel the opposite quote, IOC-flatten inventory to 0, and only then stop!
+        {
+            let (mut engine, _h, sim_a, _sim_b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+            sim_a.push_bbo("ETH", 2999.5, 3000.5, 0.0);
+            engine.create_task_inner(make_m5_cfg("t-m5-fill"), true).unwrap();
+            engine.reconcile_all().await;
+            engine.step_once_for_test().await;
+            assert_eq!(sim_a.open_order_count(), 2);
+
+            let bid_ord = engine.tasks.get("t-m5-fill").unwrap().mm_syms["ETH"]
+                .bid_order
+                .clone()
+                .expect("bid order");
+
+            sim_a.set_fail_cancels(true);
+            engine
+                .stop_task_inner("t-m5-fill", true, "stop_during_fill".into())
+                .await
+                .unwrap();
+            assert_eq!(
+                engine.tasks.get("t-m5-fill").unwrap().stored.status,
+                TaskStatus::Stopping
+            );
+
+            // Resting bid fills on exchange while cancel was failing!
+            // `sim_a.push_bbo` matches bid_ord and pushes the real Fill event into engine's event_rx.
+            sim_a.push_bbo("ETH", bid_ord.price - 0.05, bid_ord.price + 0.10, 0.0);
+            assert_eq!(sim_a.open_order_count(), 1, "ask order still resting on exchange");
+
+            // Step 1 (cancels still failing): ingests fill, tries canceling ask (fails -> stays Stopping),
+            // and immediately sends reduce-only IOC to flatten the filled long on SimA!
+            engine.step_once_for_test().await;
+            assert_eq!(
+                engine.tasks.get("t-m5-fill").unwrap().stored.status,
+                TaskStatus::Stopping,
+                "must stay Stopping while ask order cancel is still failing"
+            );
+            let acct = sim_a.fetch_account_snapshot().await.unwrap();
+            let eth_pos = acct
+                .positions
+                .iter()
+                .find(|p| p.symbol == "ETH")
+                .map(|p| p.qty.abs())
+                .unwrap_or(0.0);
+            assert!(
+                eth_pos < 1e-6,
+                "flatten=true must IOC-flatten fill received during cancel, remaining={eth_pos}"
+            );
+
+            // Step 2 (cancels recover): processes IOC fill, cancels remaining ask -> transitions to Stopped!
+            sim_a.set_fail_cancels(false);
+            engine.step_once_for_test().await;
+            assert_eq!(sim_a.open_order_count(), 0);
+            assert_eq!(
+                engine.tasks.get("t-m5-fill").unwrap().stored.status,
+                TaskStatus::Stopped
+            );
+        }
     }
 }

@@ -1,6 +1,6 @@
 use crate::engine::{make_vol_cloid, OrderOwnership, TrackedOrder, VolEngine};
 use chrono::{Timelike, Utc};
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use vol_core::{
     compute_ioc_price, compute_mm_quote, now_ms, pacer_allows_new_cycle, CyclePhase, CycleRecord,
     FillEvent, MmPosition, MmQuoteTarget, MmSymbolSignal, OrderPolicy, Side, TaskStatus, VenueId,
@@ -786,35 +786,120 @@ impl VolEngine {
         let _ = self.store.compute_and_write_venue_ledger();
     }
 
-    /// Cancel all resting orders and IOC-flatten any remaining M5 inventory for a Stopping/HaltedRisk task.
-    async fn tick_mm_flatten_all(&mut self, task_id: &str, cfg: &VolTaskConfig, now: i64) {
-        let mut cancels = Vec::new();
+    /// Reliably cancel all resting M5 orders and (when `stop_flatten || HaltedRisk`) IOC-flatten
+    /// any remaining inventory before transitioning `Stopping -> Stopped`.
+    /// Orders remain tracked until cancellation or exchange reconciliation confirms they are gone!
+    pub(crate) async fn tick_mm_flatten_all(&mut self, task_id: &str, cfg: &VolTaskConfig, now: i64) {
+        let mut cancels: Vec<(String, bool, TrackedOrder)> = Vec::new();
         let mut to_flatten: Vec<(String, Side, f64)> = Vec::new();
+        let should_flatten = self
+            .tasks
+            .get(task_id)
+            .map(|tr| tr.stored.status == TaskStatus::HaltedRisk || tr.stop_flatten)
+            .unwrap_or(true);
 
         if let Some(tr) = self.tasks.get_mut(task_id) {
             for (sym, mm) in &mut tr.mm_syms {
-                if let Some(o) = mm.bid_order.take() {
-                    cancels.push(o);
+                // Clone (do NOT `.take()`) so failed/timed-out cancels stay tracked for retry & fill matching!
+                if let Some(ref o) = mm.bid_order {
+                    cancels.push((sym.clone(), true, o.clone()));
                 }
-                if let Some(o) = mm.ask_order.take() {
-                    cancels.push(o);
+                if let Some(ref o) = mm.ask_order {
+                    cancels.push((sym.clone(), false, o.clone()));
                 }
-                let dust = Self::qty_step_for(&self.specs, cfg.primary_venue, sym);
-                if mm.has_open_pos(dust) && (now - mm.last_flatten_ms >= 2_500 || self.sim_mode) {
-                    let close_side = if mm.pos.qty > 0.0 {
-                        Side::Sell
-                    } else {
-                        Side::Buy
-                    };
-                    mm.last_flatten_ms = now;
-                    to_flatten.push((sym.clone(), close_side, mm.pos.qty.abs()));
+                if should_flatten {
+                    let dust = Self::qty_step_for(&self.specs, cfg.primary_venue, sym);
+                    if mm.has_open_pos(dust) && (now - mm.last_flatten_ms >= 2_500 || self.sim_mode) {
+                        let close_side = if mm.pos.qty > 0.0 {
+                            Side::Sell
+                        } else {
+                            Side::Buy
+                        };
+                        mm.last_flatten_ms = now;
+                        to_flatten.push((sym.clone(), close_side, mm.pos.qty.abs()));
+                    }
                 }
             }
         }
 
-        for ord in cancels {
-            self.cancel_tracked_order(&ord).await;
+        // 1. Cancel tracked orders and clear local tracking ONLY upon confirmation!
+        for (sym, is_bid, ord) in cancels {
+            let confirmed = self.cancel_tracked_order(&ord).await;
+            if confirmed {
+                if let Some(tr) = self.tasks.get_mut(task_id) {
+                    if let Some(mm) = tr.mm_syms.get_mut(&sym) {
+                        let slot = if is_bid { &mut mm.bid_order } else { &mut mm.ask_order };
+                        if slot.as_ref().map(|o| o.order_id == ord.order_id).unwrap_or(false) {
+                            *slot = None;
+                        }
+                    }
+                }
+            }
         }
+
+        // 2. Reconcile against exchange open orders for this task so zero stray opening quotes survive!
+        let mut exchange_orders_clear = true;
+        if !self.risk.dry_run {
+            if let Some(v_arc) = self.venues.get(&cfg.primary_venue).cloned() {
+                match v_arc.fetch_open_orders(None).await {
+                    Ok(open_orders) => {
+                        let mut lingering = Vec::new();
+                        for o in open_orders {
+                            let owned_by_task = self
+                                .owned_orders_by_id
+                                .get(&(cfg.primary_venue, o.order_id.clone()))
+                                .map(|ow| ow.task_id == task_id)
+                                .unwrap_or(false)
+                                || o.client_order_id
+                                    .as_deref()
+                                    .and_then(|c| self.owned_orders_by_cloid.get(&(cfg.primary_venue, c.to_string())))
+                                    .map(|ow| ow.task_id == task_id)
+                                    .unwrap_or(false);
+                            if owned_by_task {
+                                lingering.push(o);
+                            }
+                        }
+                        if !lingering.is_empty() {
+                            exchange_orders_clear = false;
+                            for o in lingering {
+                                let _ = v_arc
+                                    .cancel_order(&o.symbol, &o.order_id, o.client_order_id.as_deref())
+                                    .await;
+                            }
+                            // Re-verify once after sweep
+                            if let Ok(after) = v_arc.fetch_open_orders(None).await {
+                                let still_open = after.iter().any(|o| {
+                                    self.owned_orders_by_id
+                                        .get(&(cfg.primary_venue, o.order_id.clone()))
+                                        .map(|ow| ow.task_id == task_id)
+                                        .unwrap_or(false)
+                                        || o.client_order_id
+                                            .as_deref()
+                                            .and_then(|c| {
+                                                self.owned_orders_by_cloid
+                                                    .get(&(cfg.primary_venue, c.to_string()))
+                                            })
+                                            .map(|ow| ow.task_id == task_id)
+                                            .unwrap_or(false)
+                                });
+                                if !still_open {
+                                    exchange_orders_clear = true;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            "[vol-mm] [{}] open_orders reconcile during stop failed: {}",
+                            task_id, e
+                        );
+                        exchange_orders_clear = false;
+                    }
+                }
+            }
+        }
+
+        // 3. Flatten inventory ONLY when stop_flatten / HaltedRisk is requested!
         for (sym, side, qty) in &to_flatten {
             let spec = self.specs.read().get(&(cfg.primary_venue, sym.clone())).cloned();
             let bbo = self.bbos.read().get(&(cfg.primary_venue, sym.clone())).copied();
@@ -834,19 +919,23 @@ impl VolEngine {
             }
         }
 
-        // Check if completely flat -> transition Stopping to Stopped
-        let all_flat = self
-            .tasks
-            .get(task_id)
-            .map(|tr| {
-                tr.mm_syms.iter().all(|(sym, mm)| {
-                    let dust = Self::qty_step_for(&self.specs, cfg.primary_venue, sym);
-                    !mm.has_open_pos(dust) && mm.bid_order.is_none() && mm.ask_order.is_none()
+        // 4. Transition Stopping -> Stopped ONLY after ALL orders are confirmed cleared
+        //    (and when should_flatten, all positions are confirmed flat)!
+        let ready_to_stop = exchange_orders_clear
+            && self
+                .tasks
+                .get(task_id)
+                .map(|tr| {
+                    tr.mm_syms.iter().all(|(sym, mm)| {
+                        let dust = Self::qty_step_for(&self.specs, cfg.primary_venue, sym);
+                        let orders_gone = mm.bid_order.is_none() && mm.ask_order.is_none();
+                        let pos_ok = !should_flatten || !mm.has_open_pos(dust);
+                        orders_gone && pos_ok
+                    })
                 })
-            })
-            .unwrap_or(true);
+                .unwrap_or(true);
 
-        if all_flat {
+        if ready_to_stop {
             if let Some(tr) = self.tasks.get_mut(task_id) {
                 if tr.stored.status == TaskStatus::Stopping {
                     tr.stored.status = TaskStatus::Stopped;
@@ -859,23 +948,32 @@ impl VolEngine {
 
     /// Cancel ONLY non-reducing resting M5 orders when pausing a task (leaves passive exit orders to unwind).
     pub(crate) async fn pause_mm_task_orders(&mut self, task_id: &str) {
-        let mut cancels = Vec::new();
+        let mut cancels: Vec<(String, bool, TrackedOrder)> = Vec::new();
         if let Some(tr) = self.tasks.get_mut(task_id) {
-            for mm in tr.mm_syms.values_mut() {
-                if mm.bid_order.as_ref().map(|o| !o.reduce_only).unwrap_or(false) {
-                    if let Some(o) = mm.bid_order.take() {
-                        cancels.push(o);
+            for (sym, mm) in &mut tr.mm_syms {
+                if let Some(ref o) = mm.bid_order {
+                    if !o.reduce_only {
+                        cancels.push((sym.clone(), true, o.clone()));
                     }
                 }
-                if mm.ask_order.as_ref().map(|o| !o.reduce_only).unwrap_or(false) {
-                    if let Some(o) = mm.ask_order.take() {
-                        cancels.push(o);
+                if let Some(ref o) = mm.ask_order {
+                    if !o.reduce_only {
+                        cancels.push((sym.clone(), false, o.clone()));
                     }
                 }
             }
         }
-        for o in cancels {
-            self.cancel_tracked_order(&o).await;
+        for (sym, is_bid, o) in cancels {
+            if self.cancel_tracked_order(&o).await {
+                if let Some(tr) = self.tasks.get_mut(task_id) {
+                    if let Some(mm) = tr.mm_syms.get_mut(&sym) {
+                        let slot = if is_bid { &mut mm.bid_order } else { &mut mm.ask_order };
+                        if slot.as_ref().map(|cur| cur.order_id == o.order_id).unwrap_or(false) {
+                            *slot = None;
+                        }
+                    }
+                }
+            }
         }
     }
 }

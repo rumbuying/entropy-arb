@@ -21,12 +21,19 @@ class TailTest(unittest.TestCase):
             read.assert_not_called()
 
     def test_snapshot_reuse_refresh_and_expiry(self):
-        with patch.object(server, "_snapshot", {}) as cache, patch.object(
-                server, "_build_api_state", side_effect=[{"i": i} for i in range(3)]) as build:
-            self.assertEqual(json.loads(server._state_payload()), {"i": 0})
-            self.assertEqual(json.loads(server._state_payload()), {"i": 0})
-            server._state_payload(refresh=True)
-            self.assertEqual(json.loads(server._state_payload()), {"i": 1})
-            cache["ts"] -= 5
-            self.assertEqual(json.loads(server._state_payload()), {"i": 2})
-            self.assertEqual(build.call_count, 3)
+        inst = server._default_instance()
+        with patch.object(server, "_snapshots", {}) as cache, patch.object(
+            server, "_last_views", {}
+        ), patch.object(
+            server, "_build_api_state", side_effect=[{"i": i} for i in range(4)]
+        ) as build:
+            self.assertEqual(json.loads(server._state_payload(inst)), {"i": 0})
+            self.assertEqual(json.loads(server._state_payload(inst)), {"i": 0})
+            server._state_payload(inst, refresh=True)
+            self.assertEqual(json.loads(server._state_payload(inst)), {"i": 1})
+            cache[inst]["ts"] -= 5
+            self.assertEqual(json.loads(server._state_payload(inst)), {"i": 2})
+            # Verify separate instance key uses an isolated cache slot
+            other = "shadow" if inst != "shadow" else "live"
+            self.assertEqual(json.loads(server._state_payload(other)), {"i": 3})
+            self.assertEqual(build.call_count, 4)
