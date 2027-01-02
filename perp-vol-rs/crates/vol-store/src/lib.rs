@@ -176,6 +176,15 @@ impl VolStore {
                 message TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts_ms DESC);
+
+            CREATE TABLE IF NOT EXISTS order_fill_watermarks (
+                venue TEXT NOT NULL,
+                order_id TEXT NOT NULL,
+                recorded_qty REAL NOT NULL DEFAULT 0.0,
+                synthetic_covered_qty REAL NOT NULL DEFAULT 0.0,
+                updated_ts_ms INTEGER NOT NULL,
+                PRIMARY KEY (venue, order_id)
+            );
             "#,
         )?;
         // Forward-compatible migration for existing SQLite databases
@@ -562,6 +571,124 @@ impl VolStore {
             ],
         )?;
         Ok(inserted > 0)
+    }
+
+    /// Load persistent cumulative filled quantity already booked for `(venue, order_id)`.
+    pub fn load_order_recorded_fill_qty(&self, venue: VenueId, order_id: &str) -> Result<f64> {
+        if order_id.is_empty() {
+            return Ok(0.0);
+        }
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT recorded_qty FROM order_fill_watermarks WHERE venue = ?1 AND order_id = ?2",
+        )?;
+        let mut rows = stmt.query(params![venue.as_str(), order_id])?;
+        if let Some(row) = rows.next()? {
+            Ok(row.get::<_, f64>(0)?.max(0.0))
+        } else {
+            Ok(0.0)
+        }
+    }
+
+    /// Atomically deduplicate a fill by `(venue, trade_id)` AND reconcile it against the
+    /// persistent per-order fill watermark so delayed real WS fills arriving after terminal
+    /// summary or manual reconciliation NEVER double-count qty or fees (`#04h`)!
+    /// Returns `(effective_qty, effective_fee_usd)` to apply to inventory & CycleRecord.
+    pub fn record_order_fill_with_watermark(
+        &self,
+        task_id: &str,
+        cycle_id: &str,
+        fill: &FillEvent,
+        is_synthetic: bool,
+        dust: f64,
+    ) -> Result<(f64, f64)> {
+        let dedup = format!("{}:{}", fill.venue.as_str(), fill.trade_id);
+        let side_s = match fill.side {
+            vol_core::Side::Buy => "buy",
+            vol_core::Side::Sell => "sell",
+        };
+        let conn = self.conn.lock();
+        let already_exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM fills WHERE dedup_key = ?1",
+                params![dedup],
+                |_| Ok(true),
+            )
+            .unwrap_or(false);
+        if already_exists {
+            return Ok((0.0, 0.0));
+        }
+
+        let (prev_rec, prev_synth) = if !fill.order_id.is_empty() {
+            conn.query_row(
+                "SELECT recorded_qty, synthetic_covered_qty FROM order_fill_watermarks WHERE venue = ?1 AND order_id = ?2",
+                params![fill.venue.as_str(), fill.order_id],
+                |r| Ok((r.get::<_, f64>(0)?.max(0.0), r.get::<_, f64>(1)?.max(0.0))),
+            )
+            .unwrap_or((0.0, 0.0))
+        } else {
+            (0.0, 0.0)
+        };
+
+        let (eff_qty, new_rec, new_synth) = if is_synthetic {
+            let eq = fill.qty.max(0.0);
+            (eq, prev_rec + eq, prev_synth + eq)
+        } else {
+            let absorbed = fill.qty.max(0.0).min(prev_synth);
+            let eq = (fill.qty.max(0.0) - absorbed).max(0.0);
+            let rem_synth = (prev_synth - absorbed).max(0.0);
+            (eq, prev_rec + eq, rem_synth)
+        };
+
+        let eff_qty_clean = if eff_qty < dust { 0.0 } else { eff_qty };
+        let eff_fee = if eff_qty_clean > 0.0 && fill.qty > 1e-12 {
+            fill.fee_usd * (eff_qty_clean / fill.qty).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        conn.execute(
+            r#"
+            INSERT OR IGNORE INTO fills (
+                dedup_key, task_id, cycle_id, venue, symbol, side, price, qty, fee_usd, is_maker, ts_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "#,
+            params![
+                dedup,
+                task_id,
+                cycle_id,
+                fill.venue.as_str(),
+                fill.symbol,
+                side_s,
+                fill.price,
+                eff_qty_clean,
+                eff_fee,
+                if fill.is_maker { 1 } else { 0 },
+                fill.ts_ms
+            ],
+        )?;
+
+        if !fill.order_id.is_empty() {
+            conn.execute(
+                r#"
+                INSERT INTO order_fill_watermarks (venue, order_id, recorded_qty, synthetic_covered_qty, updated_ts_ms)
+                VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(venue, order_id) DO UPDATE SET
+                    recorded_qty = excluded.recorded_qty,
+                    synthetic_covered_qty = excluded.synthetic_covered_qty,
+                    updated_ts_ms = excluded.updated_ts_ms
+                "#,
+                params![
+                    fill.venue.as_str(),
+                    fill.order_id,
+                    if eff_qty_clean > 0.0 { new_rec } else { prev_rec },
+                    new_synth,
+                    now_ms()
+                ],
+            )?;
+        }
+
+        Ok((eff_qty_clean, eff_fee))
     }
 
     pub fn list_recent_fills(&self, limit: usize) -> Result<Vec<serde_json::Value>> {

@@ -1349,6 +1349,34 @@ impl VolEngine {
         config.id = id.to_string();
         config.symbols = config.canonical_symbols();
         config.validate()?;
+        let (prev_status, prev_cfg, has_active_exposure) = {
+            let existing = self
+                .tasks
+                .get(id)
+                .ok_or_else(|| anyhow!("task '{id}' not found"))?;
+            let mm_active = existing.mm_syms.values().any(|m| {
+                m.pos.qty.abs() > 1e-12
+                    || m.bid_order.is_some()
+                    || m.ask_order.is_some()
+                    || !m.pending_confirm_orders.is_empty()
+            });
+            (
+                existing.stored.status,
+                existing.stored.config.clone(),
+                existing.active_cycle.is_some() || mm_active,
+            )
+        };
+        let venue_or_mode_changed = prev_cfg.mode != config.mode
+            || prev_cfg.primary_venue != config.primary_venue
+            || prev_cfg.hedge_venue != config.hedge_venue;
+        if venue_or_mode_changed && has_active_exposure {
+            return Err(anyhow!(
+                "cannot change venue or mode of task '{id}' while open orders, inventory, or pending-confirm orders exist; stop and reconcile first"
+            ));
+        }
+        if prev_status == TaskStatus::Running {
+            self.check_m5_venue_support(&config)?;
+        }
         let now = now_ms();
         let tr = self
             .tasks
@@ -1398,7 +1426,29 @@ impl VolEngine {
                 })?
         };
         let dust = Self::qty_step_for(&self.specs, venue, &found.symbol);
-        let missing_qty = (filled_qty - found.recorded_filled_qty).max(0.0);
+        let recorded_store = self
+            .store
+            .load_order_recorded_fill_qty(venue, order_id)
+            .unwrap_or(0.0);
+        let already_recorded = found.recorded_filled_qty.max(recorded_store);
+        let orig_order_qty = found.qty + found.recorded_filled_qty;
+        if filled_qty > orig_order_qty + dust {
+            return Err(anyhow!(
+                "verified filled_qty ({:.6}) exceeds original order qty ({:.6}) for order '{}'",
+                filled_qty,
+                orig_order_qty,
+                order_id
+            ));
+        }
+        if filled_qty + dust < already_recorded {
+            return Err(anyhow!(
+                "verified filled_qty ({:.6}) is below already recorded filled qty ({:.6}) for order '{}'",
+                filled_qty,
+                already_recorded,
+                order_id
+            ));
+        }
+        let missing_qty = (filled_qty - already_recorded).max(0.0);
         if missing_qty >= dust {
             let fill = FillEvent {
                 venue,
@@ -1414,7 +1464,7 @@ impl VolEngine {
                 is_maker: !found.is_exit,
                 ts_ms: now_ms(),
             };
-            self.handle_mm_fill(task_id, fill).await;
+            self.handle_mm_fill_with_source(task_id, fill, true).await;
         }
         self.clear_mm_pending_confirm(task_id, &found.symbol, venue, order_id);
         self.store.log_event(
@@ -6092,6 +6142,118 @@ mod tests {
                 .unwrap_or_default();
             assert!(qty.abs() < 1e-6, "manual resolve must flatten 0.1 ETH -> 0, got {qty}");
             assert_eq!(reboot.tasks["m5-manual"].stored.status, TaskStatus::Stopped);
+        }
+    }
+
+    #[tokio::test]
+    async fn m5_issue04hij_watermark_dedups_late_ws_update_gate_blocks_venue_switch_and_bounds_manual_qty() {
+        let make_cfg = |venue: VenueId| {
+            let mut cfg = base_sim_task("m5-hij", vec!["ETH"]);
+            cfg.mode = VolMode::SingleVenueMm;
+            cfg.primary_venue = venue;
+            cfg.hedge_venue = venue;
+            cfg.count_hedge_as_target = false;
+            cfg.mm_max_pos_notional_usd = 900.0;
+            cfg.mm_min_spread_bps = 0.5;
+            cfg.mm_edge_bps = 1.0;
+            cfg.mm_min_requote_ms = 500;
+            cfg.mm_deadband_bps = 0.5;
+            cfg
+        };
+
+        // 04i: Running task cannot update venue to unsupported venue; config and DB stay unchanged
+        {
+            let (mut e, _h, a, b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+            e.sim_mode = false;
+            b.set_unsupported_order_fills(true);
+            a.push_bbo("ETH", 2999.5, 3000.5, 0.0);
+            b.push_bbo("ETH", 2999.5, 3000.5, 0.0);
+            assert!(e.create_task_inner(make_cfg(VenueId::SimB), true).is_err());
+            e.create_task_inner(make_cfg(VenueId::SimA), true).unwrap();
+            assert!(
+                e.update_task_inner("m5-hij", make_cfg(VenueId::SimB)).is_err(),
+                "04i: updating Running M5 task to unsupported venue must fail"
+            );
+            assert_eq!(e.tasks["m5-hij"].stored.config.primary_venue, VenueId::SimA);
+            e.reconcile_all().await;
+            e.step_once_for_test().await;
+            assert_eq!(b.open_order_count(), 0);
+            // Also verify switching venue while resting orders exist is refused even for supported venue
+            b.set_unsupported_order_fills(false);
+            assert!(e.update_task_inner("m5-hij", make_cfg(VenueId::SimB)).is_err());
+        }
+
+        // 04j: Manual resolve rejects filled_qty > orig_order_qty (and < already_recorded), keeping pending intact
+        {
+            let (mut e, _h, sim, _b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+            sim.push_bbo("ETH", 2999.5, 3000.5, 0.0);
+            e.create_task_inner(make_cfg(VenueId::SimA), true).unwrap();
+            e.reconcile_all().await;
+            e.step_once_for_test().await;
+            let bid = e.tasks["m5-hij"].mm_syms["ETH"].bid_order.clone().unwrap();
+            sim.set_fail_order_fills(true);
+            e.stop_task_inner("m5-hij", false, "stop".into()).await.unwrap();
+            let res = e
+                .resolve_pending_order_inner("m5-hij", bid.venue, &bid.order_id, bid.qty * 2.0, bid.price)
+                .await;
+            assert!(res.is_err(), "04j: filled_qty > orig_order_qty must be rejected");
+            assert!(e.tasks["m5-hij"].mm_syms["ETH"].pos.qty.abs() < 1e-6);
+            assert!(
+                e.tasks["m5-hij"].mm_syms["ETH"]
+                    .pending_confirm_orders
+                    .iter()
+                    .any(|o| o.order_id == bid.order_id),
+                "04j: rejected manual input must keep pending order intact"
+            );
+        }
+
+        // 04h: Delayed real WS fill arriving AFTER manual synthetic resolve MUST be absorbed by persistent
+        //      per-order watermark -> only 0.1 ETH flattened, external 0.3 ETH preserved!
+        {
+            let (mut e, _h, sim, _b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+            sim.push_bbo("ETH", 2999.5, 3000.5, 0.0);
+            e.sim_mode = false;
+            e.create_task_inner(make_cfg(VenueId::SimA), true).unwrap();
+            e.reconcile_all().await;
+            e.step_once_for_test().await;
+            let bid = e.tasks["m5-hij"].mm_syms["ETH"].bid_order.clone().unwrap();
+            assert!((bid.qty - 0.1).abs() < 1e-6);
+            sim.inject_foreign_position("ETH", 0.3);
+            let delayed = e.event_rx.take();
+            sim.push_bbo("ETH", bid.price - 0.05, bid.price + 0.10, 0.0);
+            assert_eq!(sim.open_order_count(), 1);
+            sim.set_fail_order_fills(true);
+            e.stop_task_inner("m5-hij", true, "stop".into()).await.unwrap();
+            let pending = e.tasks["m5-hij"].mm_syms["ETH"].pending_confirm_orders.clone();
+            for ord in pending {
+                let q = if ord.order_id == bid.order_id { bid.qty } else { 0.0 };
+                e.resolve_pending_order_inner("m5-hij", ord.venue, &ord.order_id, q, ord.price)
+                    .await
+                    .unwrap();
+            }
+            sim.set_fail_order_fills(false);
+            e.event_rx = delayed;
+            for _ in 0..4 {
+                e.step_once_for_test().await;
+            }
+            e.tick_mm_flatten_all("m5-hij", &make_cfg(VenueId::SimA), now_ms() + 3_000)
+                .await;
+            e.step_once_for_test().await;
+            let net = sim
+                .fetch_account_snapshot()
+                .await
+                .unwrap()
+                .positions
+                .iter()
+                .find(|p| p.symbol == "ETH")
+                .map(|p| p.qty)
+                .unwrap_or_default();
+            assert!(
+                (net - 0.3).abs() < 1e-6,
+                "04h: delayed WS fill after manual resolve must NOT double-flatten external 0.3 ETH, got {net}"
+            );
+            assert!(e.tasks["m5-hij"].mm_syms["ETH"].pos.qty.abs() < 1e-6);
+            assert_eq!(e.tasks["m5-hij"].stored.status, TaskStatus::Stopped);
         }
     }
 }

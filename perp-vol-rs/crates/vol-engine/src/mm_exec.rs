@@ -721,7 +721,7 @@ impl VolEngine {
                 if !summary.terminal {
                     return false;
                 }
-                let recorded = self
+                let recorded_mem = self
                     .tasks
                     .get(task_id)
                     .and_then(|tr| tr.mm_syms.get(&ord.symbol))
@@ -732,6 +732,11 @@ impl VolEngine {
                             .map(|o| o.recorded_filled_qty)
                     })
                     .unwrap_or(ord.recorded_filled_qty);
+                let recorded_store = self
+                    .store
+                    .load_order_recorded_fill_qty(ord.venue, &ord.order_id)
+                    .unwrap_or(0.0);
+                let recorded = recorded_mem.max(recorded_store);
                 let dust = Self::qty_step_for(&self.specs, ord.venue, &ord.symbol);
                 let missing_qty = (summary.cum_filled_qty - recorded).max(0.0);
                 if missing_qty >= dust {
@@ -761,7 +766,7 @@ impl VolEngine {
                         is_maker: summary.is_maker,
                         ts_ms: summary.ts_ms,
                     };
-                    self.handle_mm_fill(task_id, fill).await;
+                    self.handle_mm_fill_with_source(task_id, fill, true).await;
                 }
                 self.clear_mm_pending_confirm(task_id, &ord.symbol, ord.venue, &ord.order_id);
                 true
@@ -1007,9 +1012,22 @@ impl VolEngine {
             .await;
     }
 
-    /// Handle an incoming fill owned by a Mode M5 (`SingleVenueMm`) task.
+    /// Handle an incoming real exchange fill owned by a Mode M5 (`SingleVenueMm`) task.
     /// Maintains exact flat-to-flat `CycleRecord` attribution & `venue-ledger.json` cashflow.
     pub(crate) async fn handle_mm_fill(&mut self, task_id: &str, fill: FillEvent) {
+        self.handle_mm_fill_with_source(task_id, fill, false).await;
+    }
+
+    /// Handle an M5 fill with explicit source (`is_synthetic = true` for terminal-summary / manual
+    /// reconciliation, `false` for real per-trade WS/REST fills). Uses persistent SQLite per-order
+    /// watermarks so delayed real WS fills arriving after synthetic reconciliation only apply any
+    /// uncovered remainder and NEVER double-count inventory or fees (`#04h`)!
+    pub(crate) async fn handle_mm_fill_with_source(
+        &mut self,
+        task_id: &str,
+        mut fill: FillEvent,
+        is_synthetic: bool,
+    ) {
         let now = now_ms();
         let (cfg, settled_opt) = {
             let Some(tr) = self.tasks.get_mut(task_id) else {
@@ -1018,20 +1036,24 @@ impl VolEngine {
             let cfg = tr.stored.config.clone();
             let dust = Self::qty_step_for(&self.specs, cfg.primary_venue, &fill.symbol);
 
-            // Idempotency guard FIRST so duplicate WS trade events NEVER double-apply inventory/PnL!
+            // Atomic trade_id dedup + persistent per-order watermark reconciliation FIRST so
+            // duplicate WS fills OR delayed real WS fills after summary/manual booking NEVER
+            // double-apply inventory, cycles, or fees!
             let preview_cid = tr
                 .mm_syms
                 .get(&fill.symbol)
                 .and_then(|m| m.active_cycle.as_ref())
                 .map(|c| c.cycle_id.clone())
                 .unwrap_or_else(|| format!("vmm_{}_{}", cfg.id, tr.stored.cycle_seq + 1));
-            let inserted = self
+            let (eff_qty, eff_fee) = self
                 .store
-                .insert_fill_idempotent(task_id, &preview_cid, &fill)
-                .unwrap_or(true);
-            if !inserted {
+                .record_order_fill_with_watermark(task_id, &preview_cid, &fill, is_synthetic, dust)
+                .unwrap_or((fill.qty, fill.fee_usd));
+            if eff_qty < dust {
                 return;
             }
+            fill.qty = eff_qty;
+            fill.fee_usd = eff_fee;
             self.markout.record_fill(
                 preview_cid,
                 fill.venue,
