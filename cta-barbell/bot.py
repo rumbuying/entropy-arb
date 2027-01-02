@@ -1087,14 +1087,49 @@ class CtaBarbellBot:
         )
 
         # Compute dollar deltas against current positions with deadband & min_trade filter
-        base_eq = eq if self.cfg["slot"].get("use_live_equity_for_sizing") else float(self.cfg["slot"]["slot_equity_usd"])
         deadband_w = float(self.cfg["execution"]["deadband_w"])
         min_trade = float(self.cfg["execution"]["min_trade_usd"])
 
-        all_syms = sorted(set(plan.w_net.keys()) | set(cur_pos.keys()))
+        oo_syms: set[str] = set()
+        uncertain_syms: set[str] = set()
+        if self.live:
+            # Always audit & cancel ANY leftover open orders before computing rebalance deltas,
+            # including symbols that are flat, removed from target, or already at target (#02c)!
+            ok_oo, open_orders, oo_err = self._query_open_orders_safe()
+            if not ok_oo:
+                log.error("Rebalance aborted: failed to verify open_orders (%s)", oo_err)
+                return None
+            if open_orders:
+                assert self.exchange is not None
+                for o in open_orders:
+                    coin = str(o["coin"])
+                    oid = int(o["oid"])
+                    oo_syms.add(coin)
+                    try:
+                        cres = self.exchange.cancel(coin, oid)
+                        if not (isinstance(cres, dict) and cres.get("status") == "ok"):
+                            log.warning("Pre-rebalance cancel(%s, %s) non-ok: %s", coin, oid, cres)
+                    except Exception as e:
+                        log.warning("Pre-rebalance cancel(%s, %s) exception: %s", coin, oid, e)
+                ok_oo2, rem_orders, oo_err2 = self._query_open_orders_safe()
+                if not ok_oo2:
+                    log.error("Pre-rebalance post-cancel open_orders failed: %s", oo_err2)
+                    uncertain_syms |= oo_syms
+                else:
+                    for o in rem_orders:
+                        uncertain_syms.add(str(o["coin"]))
+                # Re-read live positions AFTER canceling so fills during pre-flight cancel are reflected!
+                eq, cur_pos = self.get_live_account_state()
+
+        base_eq = eq if self.cfg["slot"].get("use_live_equity_for_sizing") else float(self.cfg["slot"]["slot_equity_usd"])
+
+        all_syms = sorted(set(plan.w_net.keys()) | set(cur_pos.keys()) | oo_syms)
         deltas: dict[str, float] = {}
         target_positions: dict[str, float] = {}
         for sym in all_syms:
+            if sym in uncertain_syms:
+                log.warning("Skipping rebalance delta for %s: leftover open order not confirmed canceled", sym)
+                continue
             px = info_map.get(sym, {}).get("mid_px") or plan.last_close.get(sym, 0.0)
             if px <= 0.0:
                 continue
@@ -1125,8 +1160,14 @@ class CtaBarbellBot:
 
         self.state["cur_longs"] = plan.new_longs
         self.state["cur_shorts"] = plan.new_shorts
-        self.state["last_rebal_slot"] = slot_key
-        self.state["rebalance_count"] = int(self.state.get("rebalance_count", 0)) + 1
+        if not uncertain_syms:
+            self.state["last_rebal_slot"] = slot_key
+            self.state["rebalance_count"] = int(self.state.get("rebalance_count", 0)) + 1
+        else:
+            log.error(
+                "Rebalance slot=%s left uncertain symbols with unconfirmed open orders: %s — NOT marking slot complete",
+                slot_key, sorted(uncertain_syms),
+            )
 
         eq_after, pos_after = (
             self.get_live_account_state() if self.live else self.get_virtual_account_state(info_map, now_utc)

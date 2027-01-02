@@ -610,6 +610,88 @@ class TestCtaBarbell(unittest.TestCase):
                 self.assertAlmostEqual(pos, 1.0, places=6, msg=f"filled={filled}")
                 self.assertEqual(book, [])
 
+    def test_issue02c_rebalance_cancels_leftover_orders_even_with_zero_delta(self):
+        """#02c: Rebalance MUST sweep & cancel leftover open orders even when target == cur_pos (0.0 or 1.0), and flatten if cancel triggers a fill."""
+        from types import SimpleNamespace
+
+        info_map = {"X": {"mid_px": 100.0, "sz_decimals": 2}}
+
+        for target in (0.0, 1.0):
+            with tempfile.TemporaryDirectory() as td:
+                bot, _ = self._make_live_bot(td)
+                bot.state.update(peak_initialized=True, initial_equity_usd=1800.0, peak_equity_usd=1800.0)
+                bot.fetch_meta_and_ctxs = lambda: (info_map, ["X"])
+                bot.fetch_candles_universe = lambda *a: {}
+                bot.get_live_account_state = lambda: (1800.0, {"X": target} if target else {})
+                book = [{"coin": "X", "oid": 123, "side": "B", "sz": "1"}]
+                bot.info.open_orders.side_effect = lambda _a: list(book)
+
+                def cancel(sym, oid):
+                    if sym == "X" and oid == 123:
+                        book.clear()
+                    return {"status": "ok"}
+
+                bot.exchange.cancel.side_effect = cancel
+                plan = SimpleNamespace(
+                    w_net={"X": 100.0 / 1800.0} if target else {},
+                    last_close={},
+                    new_longs=["X"] if target else [],
+                    new_shorts=[],
+                    eligible_symbols=["X"],
+                    gross_lev=target * 100.0 / 1800.0,
+                    net_lev=target * 100.0 / 1800.0,
+                )
+                with patch("bot.compute_signals_and_targets", return_value=plan):
+                    bot.run_rebalance(True, "test")
+                self.assertEqual(book, [], f"target={target}: leftover order must be canceled")
+                self.assertEqual(bot.exchange.order.call_count, 0, f"target={target}: must place 0 new orders")
+                self.assertGreaterEqual(bot.info.open_orders.call_count, 1)
+
+        # Bonus: leftover buy order fills during pre-flight cancel when target=0.0 -> must flatten back to 0.0!
+        with tempfile.TemporaryDirectory() as td:
+            bot, _ = self._make_live_bot(td)
+            bot.state.update(peak_initialized=True, initial_equity_usd=1800.0, peak_equity_usd=1800.0)
+            bot.fetch_meta_and_ctxs = lambda: (info_map, ["X"])
+            bot.fetch_candles_universe = lambda *a: {}
+            pos = 0.0
+            book = [{"coin": "X", "oid": 123, "side": "B", "sz": "1"}]
+            bot.get_live_account_state = lambda: (1800.0, {"X": pos} if abs(pos) > 1e-12 else {})
+            bot.info.open_orders.side_effect = lambda _a: list(book)
+
+            def cancel_fill(sym, oid):
+                nonlocal pos
+                if sym == "X" and oid == 123:
+                    pos += 1.0
+                    book.clear()
+                return {"status": "ok"}
+
+            def order_ioc(sym, buy, sz, px, order_type, **kw):
+                nonlocal pos
+                if order_type["limit"]["tif"] == "Alo":
+                    return {"status": "ok", "response": {"data": {"statuses": [{"error": "Post only"}]}}}
+                pos += sz if buy else -sz
+                return {"status": "ok", "response": {"data": {"statuses": [{"filled": {"totalSz": str(sz), "avgPx": str(px)}}]}}}
+
+            bot.exchange.cancel.side_effect = cancel_fill
+            bot.exchange.order.side_effect = order_ioc
+            clock = 1000.0
+
+            def adv(sec):
+                nonlocal clock
+                clock += sec
+
+            plan = SimpleNamespace(
+                w_net={}, last_close={}, new_longs=[], new_shorts=[],
+                eligible_symbols=["X"], gross_lev=0.0, net_lev=0.0,
+            )
+            with patch.object(bot, "fetch_bbo", return_value=(99.0, 101.0)), \
+                 patch("bot.compute_signals_and_targets", return_value=plan), \
+                 patch("bot.time.time", side_effect=lambda: clock), \
+                 patch("bot.time.sleep", side_effect=adv):
+                bot.run_rebalance(True, "test-fill-flat")
+            self.assertEqual(book, [])
+            self.assertAlmostEqual(pos, 0.0, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()
