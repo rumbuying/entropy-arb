@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use vol_core::{
@@ -67,6 +67,13 @@ pub struct WearSnapshot {
     pub net_pnl_usd: f64,
     pub wear_bps: f64,
     pub cpm_usd_per_m: f64,
+}
+
+#[derive(Debug, Default)]
+pub struct FillBooking {
+    pub qty: f64,
+    pub fee_usd: f64,
+    pub corrected_cycle: Option<CycleRecord>,
 }
 
 pub struct VolStore {
@@ -185,6 +192,18 @@ impl VolStore {
                 updated_ts_ms INTEGER NOT NULL,
                 PRIMARY KEY (venue, order_id)
             );
+            CREATE TABLE IF NOT EXISTS mm_fill_coverage (
+                venue TEXT NOT NULL,
+                order_id TEXT NOT NULL,
+                client_id TEXT,
+                task_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                cycle_id TEXT NOT NULL,
+                remaining_fee REAL NOT NULL,
+                PRIMARY KEY (venue, order_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_mm_coverage_client ON mm_fill_coverage(venue, client_id);
             "#,
         )?;
         // Forward-compatible migration for existing SQLite databases
@@ -369,8 +388,11 @@ impl VolStore {
     }
 
     pub fn upsert_cycle(&self, cycle: &CycleRecord) -> Result<()> {
+        Self::write_cycle(&self.conn.lock(), cycle)
+    }
+
+    fn write_cycle(conn: &Connection, cycle: &CycleRecord) -> Result<()> {
         let rec_json = serde_json::to_string(cycle)?;
-        let conn = self.conn.lock();
         conn.execute(
             r#"
             INSERT INTO cycles (
@@ -590,10 +612,29 @@ impl VolStore {
         }
     }
 
-    /// Atomically deduplicate a fill by `(venue, trade_id)` AND reconcile it against the
-    /// persistent per-order fill watermark so delayed real WS fills arriving after terminal
-    /// summary or manual reconciliation NEVER double-count qty or fees (`#04h`)!
-    /// Returns `(effective_qty, effective_fee_usd)` to apply to inventory & CycleRecord.
+    /// Recover ownership after the tracked order has been removed, including after a restart.
+    pub fn covered_order(&self, fill: &FillEvent) -> Result<Option<(String, String)>> {
+        let conn = self.conn.lock();
+        let side = if fill.side == Side::Buy { "buy" } else { "sell" };
+        let (key, value) = if !fill.order_id.is_empty() {
+            ("order_id", fill.order_id.as_str())
+        } else if let Some(cid) = fill.client_order_id.as_deref().filter(|s| !s.is_empty()) {
+            ("client_id", cid)
+        } else {
+            return Ok(None);
+        };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT task_id, order_id FROM mm_fill_coverage
+             WHERE venue=?1 AND {key}=?2 AND symbol=?3 AND side=?4 LIMIT 2"
+        ))?;
+        let mut rows = stmt.query(params![fill.venue.as_str(), value, fill.symbol, side])?;
+        let Some(row) = rows.next()? else { return Ok(None) };
+        let owner = (row.get(0)?, row.get(1)?);
+        anyhow::ensure!(rows.next()?.is_none(), "ambiguous M5 client order id {value}");
+        Ok(Some(owner))
+    }
+
+    /// Claim the trade ID, advance order coverage and correct provisional fees in one transaction.
     pub fn record_order_fill_with_watermark(
         &self,
         task_id: &str,
@@ -601,94 +642,110 @@ impl VolStore {
         fill: &FillEvent,
         is_synthetic: bool,
         dust: f64,
-    ) -> Result<(f64, f64)> {
-        let dedup = format!("{}:{}", fill.venue.as_str(), fill.trade_id);
-        let side_s = match fill.side {
-            vol_core::Side::Buy => "buy",
-            vol_core::Side::Sell => "sell",
-        };
-        let conn = self.conn.lock();
-        let already_exists: bool = conn
-            .query_row(
-                "SELECT 1 FROM fills WHERE dedup_key = ?1",
-                params![dedup],
-                |_| Ok(true),
-            )
-            .unwrap_or(false);
-        if already_exists {
-            return Ok((0.0, 0.0));
-        }
-
-        let (prev_rec, prev_synth) = if !fill.order_id.is_empty() {
-            conn.query_row(
-                "SELECT recorded_qty, synthetic_covered_qty FROM order_fill_watermarks WHERE venue = ?1 AND order_id = ?2",
-                params![fill.venue.as_str(), fill.order_id],
-                |r| Ok((r.get::<_, f64>(0)?.max(0.0), r.get::<_, f64>(1)?.max(0.0))),
-            )
-            .unwrap_or((0.0, 0.0))
-        } else {
-            (0.0, 0.0)
-        };
-
-        let (eff_qty, new_rec, new_synth) = if is_synthetic {
-            let eq = fill.qty.max(0.0);
-            (eq, prev_rec + eq, prev_synth + eq)
-        } else {
-            let absorbed = fill.qty.max(0.0).min(prev_synth);
-            let eq = (fill.qty.max(0.0) - absorbed).max(0.0);
-            let rem_synth = (prev_synth - absorbed).max(0.0);
-            (eq, prev_rec + eq, rem_synth)
-        };
-
-        let eff_qty_clean = if eff_qty < dust { 0.0 } else { eff_qty };
-        let eff_fee = if eff_qty_clean > 0.0 && fill.qty > 1e-12 {
-            fill.fee_usd * (eff_qty_clean / fill.qty).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-
-        conn.execute(
-            r#"
-            INSERT OR IGNORE INTO fills (
-                dedup_key, task_id, cycle_id, venue, symbol, side, price, qty, fee_usd, is_maker, ts_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-            "#,
-            params![
-                dedup,
-                task_id,
-                cycle_id,
-                fill.venue.as_str(),
-                fill.symbol,
-                side_s,
-                fill.price,
-                eff_qty_clean,
-                eff_fee,
-                if fill.is_maker { 1 } else { 0 },
-                fill.ts_ms
-            ],
+    ) -> Result<FillBooking> {
+        anyhow::ensure!(
+            fill.qty.is_finite() && fill.qty > 0.0 && fill.fee_usd.is_finite(),
+            "invalid M5 fill quantity or fee"
+        );
+        let venue = fill.venue.as_str();
+        let dedup = format!("{}:{}", venue, fill.trade_id);
+        let side = if fill.side == Side::Buy { "buy" } else { "sell" };
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM fills WHERE dedup_key=?1)",
+            params![dedup], |r| r.get(0),
         )?;
-
-        if !fill.order_id.is_empty() {
-            conn.execute(
-                r#"
-                INSERT INTO order_fill_watermarks (venue, order_id, recorded_qty, synthetic_covered_qty, updated_ts_ms)
-                VALUES (?1, ?2, ?3, ?4, ?5)
-                ON CONFLICT(venue, order_id) DO UPDATE SET
-                    recorded_qty = excluded.recorded_qty,
-                    synthetic_covered_qty = excluded.synthetic_covered_qty,
-                    updated_ts_ms = excluded.updated_ts_ms
-                "#,
-                params![
-                    fill.venue.as_str(),
-                    fill.order_id,
-                    if eff_qty_clean > 0.0 { new_rec } else { prev_rec },
-                    new_synth,
-                    now_ms()
-                ],
-            )?;
+        if exists {
+            return Ok(FillBooking::default());
         }
 
-        Ok((eff_qty_clean, eff_fee))
+        // A replay may carry only a client ID after all provisional coverage has been consumed.
+        anyhow::ensure!(!fill.order_id.is_empty(), "missing canonical M5 order id");
+        let (recorded, covered): (f64, f64) = tx.query_row(
+            "SELECT recorded_qty, synthetic_covered_qty FROM order_fill_watermarks
+             WHERE venue=?1 AND order_id=?2",
+            params![venue, fill.order_id], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?.unwrap_or_default();
+        let absorbed = if is_synthetic { 0.0 } else { fill.qty.min(covered) };
+        let uncovered = fill.qty - absorbed;
+        let qty = if uncovered < dust { 0.0 } else { uncovered };
+        let fee_usd = fill.fee_usd * (qty / fill.qty);
+        let mut adjustment = 0.0;
+        let mut corrected_cycle = None;
+        let mut booked_cycle = cycle_id.to_owned();
+        if is_synthetic && qty > 0.0 {
+            tx.execute(
+                "INSERT INTO mm_fill_coverage
+                 (venue,order_id,client_id,task_id,symbol,side,cycle_id,remaining_fee)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+                 ON CONFLICT(venue,order_id) DO UPDATE SET
+                    remaining_fee=remaining_fee+excluded.remaining_fee",
+                params![venue, fill.order_id, fill.client_order_id, task_id, fill.symbol, side, cycle_id, fee_usd],
+            )?;
+        } else if absorbed > 0.0 {
+            // Replace only the covered portion of the provisional fee, even for a settled cycle.
+            let coverage: Option<(String, f64)> = tx.query_row(
+                "SELECT cycle_id, remaining_fee FROM mm_fill_coverage WHERE venue=?1 AND order_id=?2",
+                params![venue, fill.order_id], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional()?;
+            if let Some((original, remaining_fee)) = coverage {
+                let provisional = remaining_fee * (absorbed / covered);
+                adjustment = fill.fee_usd * (absorbed / fill.qty) - provisional;
+                if qty == 0.0 {
+                    booked_cycle = original.clone();
+                }
+                if adjustment.abs() > 1e-12 {
+                    let json: String = tx.query_row(
+                        "SELECT record_json FROM cycles WHERE cycle_id=?1 AND task_id=?2",
+                        params![original, task_id], |r| r.get(0),
+                    )?;
+                    let mut cycle: CycleRecord = serde_json::from_str(&json)?;
+                    cycle.primary_fee_usd += adjustment;
+                    cycle.net_pnl_usd -= adjustment;
+                    if cycle.target_volume_usd > 1e-6 {
+                        cycle.wear_bps = -cycle.net_pnl_usd / cycle.target_volume_usd * 10_000.0;
+                        cycle.cpm_usd_per_m = cycle.wear_bps * 100.0;
+                    }
+                    Self::write_cycle(&tx, &cycle)?;
+                    corrected_cycle = Some(cycle);
+                }
+                if covered - absorbed < dust {
+                    tx.execute("DELETE FROM mm_fill_coverage WHERE venue=?1 AND order_id=?2",
+                               params![venue, fill.order_id])?;
+                } else {
+                    tx.execute("UPDATE mm_fill_coverage SET remaining_fee=?3 WHERE venue=?1 AND order_id=?2",
+                               params![venue, fill.order_id, remaining_fee - provisional])?;
+                }
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO fills
+             (dedup_key,task_id,cycle_id,venue,symbol,side,price,qty,fee_usd,is_maker,ts_ms)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![dedup, task_id, booked_cycle, venue, fill.symbol, side, fill.price,
+                    qty, fee_usd + adjustment, fill.is_maker, fill.ts_ms],
+        )?;
+        let remaining = if is_synthetic {
+            covered + qty
+        } else if covered - absorbed < dust {
+            0.0
+        } else {
+            covered - absorbed
+        };
+        tx.execute(
+            "INSERT INTO order_fill_watermarks
+             (venue,order_id,recorded_qty,synthetic_covered_qty,updated_ts_ms)
+             VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(venue,order_id) DO UPDATE SET
+                recorded_qty=excluded.recorded_qty,
+                synthetic_covered_qty=excluded.synthetic_covered_qty,
+                updated_ts_ms=excluded.updated_ts_ms",
+            params![venue, fill.order_id, recorded + qty, remaining, now_ms()],
+        )?;
+        tx.commit()?;
+        Ok(FillBooking { qty, fee_usd, corrected_cycle })
     }
 
     pub fn list_recent_fills(&self, limit: usize) -> Result<Vec<serde_json::Value>> {
@@ -837,6 +894,40 @@ impl VolStore {
 mod tests {
     use super::*;
     use vol_core::{DirectionPolicy, Side, VolMode};
+
+    #[test]
+    fn retry_after_watermark_write_failure() {
+        let store = VolStore::open_in_memory().unwrap();
+        let mut fill = FillEvent {
+            venue: VenueId::SimA, symbol: "ETH".into(),
+            trade_id: "manual:ETH:7:0.1".into(), order_id: "7".into(),
+            client_order_id: None, side: Side::Buy, price: 3000.0,
+            qty: 0.1, fee_usd: 0.0, is_maker: true, ts_ms: 1005,
+        };
+        // Reject the watermark after both coverage and fill detail have been written.
+        store.conn.lock().execute_batch(
+            "CREATE TEMP TRIGGER fail_once BEFORE INSERT ON order_fill_watermarks
+             BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;"
+        ).unwrap();
+        let book = |f: &FillEvent, synthetic| {
+            store.record_order_fill_with_watermark("t", "c", f, synthetic, 1e-6)
+        };
+        assert!(book(&fill, true).is_err());
+        assert!(store.list_recent_fills(10).unwrap().is_empty());
+        assert!(store.covered_order(&fill).unwrap().is_none());
+        assert_eq!(store.load_order_recorded_fill_qty(fill.venue, "7").unwrap(), 0.0);
+        store.conn.lock().execute_batch("DROP TRIGGER fail_once").unwrap();
+        let retry = book(&fill, true).unwrap();
+        fill.trade_id = "exchange-trade-1".into();
+        let late = book(&fill, false).unwrap();
+        let booked: f64 = store.list_recent_fills(10).unwrap().iter()
+            .map(|row| row["qty"].as_f64().unwrap()).sum();
+        assert_eq!(retry.qty, 0.1);
+        assert_eq!(late.qty, 0.0);
+        assert!((booked - 0.1).abs() < 1e-9);
+        fill.order_id.clear();
+        assert_eq!(book(&fill, false).unwrap().qty, 0.0);
+    }
 
     #[test]
     fn store_persists_tasks_cycles_and_dedups_fills() {

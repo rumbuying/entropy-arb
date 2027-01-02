@@ -1,0 +1,129 @@
+--- a/perp-vol-rs/crates/vol-engine/src/engine.rs
++++ b/perp-vol-rs/crates/vol-engine/src/engine.rs
+@@ -6145,6 +6145,87 @@
+         }
+     }
+
++    async fn fifth_late_fill(client_id_only: bool, maker_bps: f64) -> (f64, f64, f64) {
++        let (mut e, _h, sim, _b, _sd) = setup_sim_engine(maker_bps, 0.0, 0.0).await;
++        sim.push_bbo("ETH", 2999.5, 3000.5, 0.0);
++        let mut cfg = base_sim_task("fifth", vec!["ETH"]);
++        cfg.mode = VolMode::SingleVenueMm;
++        cfg.primary_venue = VenueId::SimA;
++        cfg.hedge_venue = VenueId::SimA;
++        cfg.count_hedge_as_target = false;
++        cfg.mm_max_pos_notional_usd = 900.0;
++        cfg.mm_min_spread_bps = 0.5;
++        cfg.mm_edge_bps = 1.0;
++        cfg.mm_min_requote_ms = 500;
++        cfg.mm_deadband_bps = 0.5;
++        e.sim_mode = false;
++        e.create_task_inner(cfg, true).unwrap();
++        e.reconcile_all().await;
++        e.step_once_for_test().await;
++        let bid = e.tasks["fifth"].mm_syms["ETH"].bid_order.clone().unwrap();
++        assert!((bid.qty - 0.1).abs() < 1e-6);
++        sim.inject_foreign_position("ETH", 0.3);
++        sim.push_bbo("ETH", bid.price - 0.05, bid.price + 0.10, 0.0);
++        let mut late = None;
++        while let Ok(ev) = e.event_rx.as_mut().unwrap().try_recv() {
++            if let VenueEvent::Fill(f) = ev {
++                late = Some(f);
++            } else {
++                e.handle_event(ev).await;
++            }
++        }
++        let mut fill = late.unwrap();
++        assert_eq!(fill.order_id, bid.order_id);
++        assert_eq!(fill.client_order_id.as_deref(), Some(bid.client_order_id.as_str()));
++        let expected_fee = fill.fee_usd;
++        sim.set_fail_order_fills(true);
++        e.stop_task_inner("fifth", true, "stop".into()).await.unwrap();
++        let pending = e.tasks["fifth"].mm_syms["ETH"].pending_confirm_orders.clone();
++        assert!(pending.iter().any(|ord| ord.order_id == bid.order_id));
++        for ord in pending {
++            let qty = if ord.order_id == bid.order_id { bid.qty } else { 0.0 };
++            e.resolve_pending_order_inner("fifth", ord.venue, &ord.order_id, qty, ord.price)
++                .await.unwrap();
++        }
++        assert!((e.tasks["fifth"].mm_syms["ETH"].pos.qty - bid.qty).abs() < 1e-6);
++        sim.set_fail_order_fills(false);
++        if client_id_only {
++            fill.order_id.clear();
++        }
++        e.handle_event(VenueEvent::Fill(fill)).await;
++        let booked = e.tasks["fifth"].mm_syms["ETH"].pos.qty;
++        for _ in 0..4 {
++            e.step_once_for_test().await;
++        }
++        let net = sim.fetch_account_snapshot().await.unwrap().positions.iter()
++            .find(|p| p.symbol == "ETH").map(|p| p.qty).unwrap_or_default();
++        let buy_fee: f64 = e.store.list_recent_fills(50).unwrap().iter()
++            .filter(|row| row["side"] == "buy")
++            .map(|row| row["fee_usd"].as_f64().unwrap()).sum();
++        println!("CLIENT_ONLY={client_id_only} booked={booked} net={net} fee={buy_fee} actual_fee={expected_fee}");
++        (net, buy_fee, expected_fee)
++    }
++
++    #[tokio::test]
++    async fn fifth_full_id_control() {
++        let (net, _, _) = fifth_late_fill(false, 0.0).await;
++        assert!((net - 0.3).abs() < 1e-6);
++    }
++
++    #[tokio::test]
++    async fn fifth_client_id_only() {
++        let (net, _, _) = fifth_late_fill(true, 0.0).await;
++        assert!((net - 0.3).abs() < 1e-6);
++    }
++
++    #[tokio::test]
++    async fn fifth_manual_then_real_fee() {
++        let (net, fee, actual) = fifth_late_fill(false, 1.0).await;
++        assert!((net - 0.3).abs() < 1e-6);
++        assert!(actual > 0.0);
++        assert!((fee - actual).abs() < 1e-9);
++    }
++
+     #[tokio::test]
+     async fn m5_issue04hij_watermark_dedups_late_ws_update_gate_blocks_venue_switch_and_bounds_manual_qty() {
+         let make_cfg = |venue: VenueId| {
+--- a/perp-vol-rs/crates/vol-store/src/lib.rs
++++ b/perp-vol-rs/crates/vol-store/src/lib.rs
+@@ -837,6 +837,36 @@
+ mod tests {
+     use super::*;
+     use vol_core::{DirectionPolicy, Side, VolMode};
++
++    #[test]
++    fn fifth_retry_after_watermark_write_failure() {
++        let store = VolStore::open_in_memory().unwrap();
++        let mut fill = FillEvent {
++            venue: VenueId::SimA, symbol: "ETH".into(),
++            trade_id: "manual:ETH:7:0.1".into(), order_id: "7".into(),
++            client_order_id: None, side: Side::Buy, price: 3000.0,
++            qty: 0.1, fee_usd: 0.0, is_maker: true, ts_ms: 1005,
++        };
++        // Fail only the second SQLite write. This database exists only for this test.
++        store.conn.lock().execute_batch(
++            "CREATE TEMP TRIGGER fail_once BEFORE INSERT ON order_fill_watermarks
++             BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;"
++        ).unwrap();
++        let book = |f: &FillEvent, synthetic| {
++            store.record_order_fill_with_watermark("t", "c", f, synthetic, 1e-6)
++        };
++        assert!(book(&fill, true).is_err());
++        let partial = store.list_recent_fills(10).unwrap().len();
++        store.conn.lock().execute_batch("DROP TRIGGER fail_once").unwrap();
++        let retry = book(&fill, true).unwrap();
++        fill.trade_id = "exchange-trade-1".into();
++        let late = book(&fill, false).unwrap();
++        let booked: f64 = store.list_recent_fills(10).unwrap().iter()
++            .map(|row| row["qty"].as_f64().unwrap()).sum();
++        println!("WRITE_FAILURE rows_after_error={partial} retry={retry:?} delayed={late:?} total={booked}");
++        assert!((booked - 0.1).abs() < 1e-9);
++        assert_eq!(partial, 0);
++    }
+
+     #[test]
+     fn store_persists_tasks_cycles_and_dedups_fills() {

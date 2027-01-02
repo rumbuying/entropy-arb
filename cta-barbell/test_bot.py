@@ -746,6 +746,76 @@ class TestCtaBarbell(unittest.TestCase):
                     self.assertFalse(bot.state.get("halted"), f"equity={equity}: must stay active")
                     self.assertAlmostEqual(pos, 1.0, places=6)
 
+    def test_guard_checks_fresh_equity_before_first_order_and_ioc(self):
+        from types import SimpleNamespace
+
+        mi = {"X": {"mid_px": 100.0, "sz_decimals": 2}}
+        for phase in ("above_limit", "before_first_order", "before_ioc", "after_ioc"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as td:
+                bot, _ = self._make_live_bot(td)
+                bot.state.update(peak_initialized=True, initial_equity_usd=1800.0, peak_equity_usd=1800.0)
+                bot.fetch_bbo = lambda *args: (99.0, 101.0)
+                bot.fetch_meta_and_ctxs = lambda: (mi, ["X"])
+                bot.fetch_candles_universe = lambda *args: {}
+                bot.info.open_orders.return_value = []
+                position = 0.0
+                equity = 1800.0
+                readings = []
+                orders = []
+
+                def fetch_signals(*args, **kwargs):
+                    nonlocal equity
+                    if phase == "before_first_order":
+                        equity = 1550.0
+                    return SimpleNamespace(
+                        w_net={"X": 100 / 1800},
+                        last_close={},
+                        new_longs=["X"],
+                        new_shorts=[],
+                        eligible_symbols=["X"],
+                        gross_lev=100 / 1800,
+                        net_lev=100 / 1800,
+                    )
+
+                def account():
+                    readings.append(equity)
+                    return equity, {"X": position} if position else {}
+
+                def order(symbol, buy, size, px, order_type, **kw):
+                    nonlocal position, equity
+                    tif = order_type["limit"]["tif"]
+                    orders.append((tif, readings[-1], kw.get("reduce_only", False)))
+                    if tif == "Alo":
+                        equity = 1551.0 if phase in ("above_limit", "after_ioc") else 1550.0
+                        return {
+                            "status": "ok",
+                            "response": {"data": {"statuses": [{"error": "Post only"}]}},
+                        }
+                    position += size if buy else -size
+                    if phase == "after_ioc":
+                        equity = 1550.0
+                    filled = {"totalSz": str(size), "avgPx": str(px)}
+                    return {
+                        "status": "ok",
+                        "response": {"data": {"statuses": [{"filled": filled}]}},
+                    }
+
+                bot.get_live_account_state = account
+                bot.exchange.order.side_effect = order
+                with patch("bot.compute_signals_and_targets", side_effect=fetch_signals):
+                    bot.run_rebalance(True, "test")
+                if phase == "above_limit":
+                    self.assertFalse(bot.state.get("halted"))
+                    self.assertEqual(position, 1)
+                else:
+                    self.assertFalse(any(eq <= 1550 and not reduce for _, eq, reduce in orders))
+                    self.assertTrue(bot.state.get("halted"))
+                    self.assertEqual(position, 0)
+                    self.assertNotEqual(bot.state.get("last_rebal_slot"), "test")
+                    if phase == "after_ioc":
+                        self.assertEqual(orders[-1], ("Ioc", 1550.0, True))
+                        self.assertFalse(bot.state["pending_flatten"])
+
 
 if __name__ == "__main__":
     unittest.main()

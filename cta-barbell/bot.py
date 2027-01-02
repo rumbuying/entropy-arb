@@ -599,6 +599,21 @@ class CtaBarbellBot:
         exec_log: list[dict[str, Any]] = []
         errors: list[str] = []
 
+        def result():
+            if return_report:
+                return {"exec_log": exec_log, "errors": errors, "uncertain_syms": sorted(uncertain_syms)}
+            return exec_log
+
+        def execution_positions() -> dict[str, float] | None:
+            # Flattening is invoked by the guard itself. Keep that path reduce-only and non-recursive.
+            if reduce_only:
+                return self.get_live_account_state()[1]
+            _, positions, triggered = self.check_drawdown_guard(info_map, datetime.now(timezone.utc))
+            if triggered or self.state.get("halted") or self.state.get("pending_flatten"):
+                errors.append("Drawdown guard stopped rebalance")
+                return None
+            return positions
+
         # Pre-flight: check & clear any pre-existing resting orders on target symbols BEFORE
         # placing the first order so stale orders from a prior round/restart can NEVER cause duplicates!
         preflight_cleared_orders = False
@@ -617,10 +632,12 @@ class CtaBarbellBot:
                     c_errs = self._cancel_and_confirm_clear(watched_syms, active_oids, uncertain_syms)
                     errors.extend(c_errs)
 
-        if start_pos_override is not None and not preflight_cleared_orders and not uncertain_syms:
+        if reduce_only and start_pos_override is not None and not preflight_cleared_orders and not uncertain_syms:
             start_pos = dict(start_pos_override)
         else:
-            _, start_pos = self.get_live_account_state()
+            start_pos = execution_positions()
+            if start_pos is None:
+                return result()
 
         target_pos: dict[str, float] = {}
         if target_positions is not None:
@@ -666,11 +683,14 @@ class CtaBarbellBot:
                     first_iter = False
                 else:
                     try:
-                        _, live_pos = self.get_live_account_state()
+                        live_pos = execution_positions()
+                        if live_pos is None:
+                            return result()
                     except Exception as e:
                         errors.append(f"get_live_account_state failed during ALO chase: {e}")
                         log.warning("ALO position query failed: %s — pausing order placement", e)
-                        break
+                        uncertain_syms.update(watched_syms)
+                        return result()
 
                 pending_clearable = 0
                 for sym, tgt_qty in target_pos.items():
@@ -744,12 +764,15 @@ class CtaBarbellBot:
                 live_pos = start_pos
             else:
                 try:
-                    _, live_pos = self.get_live_account_state()
+                    live_pos = execution_positions()
+                    if live_pos is None:
+                        return result()
                 except Exception as e:
                     err_msg = f"get_live_account_state failed before IOC sweep: {e}"
                     log.error(err_msg)
                     errors.append(err_msg)
-                    return {"exec_log": exec_log, "errors": errors, "uncertain_syms": sorted(uncertain_syms)} if return_report else exec_log
+                    uncertain_syms.update(watched_syms)
+                    return result()
 
             for sym, tgt_qty in target_pos.items():
                 if sym in uncertain_syms:
@@ -762,10 +785,13 @@ class CtaBarbellBot:
                         errors.append(err_msg)
                         continue
                     try:
-                        _, live_pos = self.get_live_account_state()
+                        live_pos = execution_positions()
+                        if live_pos is None:
+                            return result()
                     except Exception as e:
                         errors.append(f"get_live_account_state failed after re-check for {sym}: {e}")
-                        continue
+                        uncertain_syms.update(watched_syms)
+                        return result()
 
                 cur_q = float(live_pos.get(sym, 0.0))
                 want_delta = tgt_qty - cur_q
@@ -836,9 +862,7 @@ class CtaBarbellBot:
             c_errs = self._cancel_and_confirm_clear(watched_syms, active_oids, uncertain_syms)
             errors.extend(c_errs)
 
-        if return_report:
-            return {"exec_log": exec_log, "errors": errors, "uncertain_syms": sorted(uncertain_syms)}
-        return exec_log
+        return result()
 
     def _execute_delta_dryrun(
         self,
@@ -1150,16 +1174,29 @@ class CtaBarbellBot:
 
         if deltas:
             if self.live:
-                exec_log = self._execute_delta_live(
+                report = self._execute_delta_live(
                     deltas,
                     info_map,
                     reduce_only=False,
                     target_positions=target_positions,
+                    return_report=True,
                 )
+                if self.state.get("halted") or self.state.get("pending_flatten"):
+                    return None
+                exec_log = report["exec_log"]
+                uncertain_syms.update(report["uncertain_syms"])
             else:
                 exec_log = self._execute_delta_dryrun(deltas, info_map)
         else:
             exec_log = []
+
+        # A final fill can cross the limit even if the pre-order snapshot was safe.
+        if self.live:
+            eq_after, pos_after, killed = self.check_drawdown_guard(info_map, datetime.now(timezone.utc))
+            if killed or self.state.get("halted") or self.state.get("pending_flatten"):
+                return None
+        else:
+            eq_after, pos_after = self.get_virtual_account_state(info_map, now_utc)
 
         self.state["cur_longs"] = plan.new_longs
         self.state["cur_shorts"] = plan.new_shorts
@@ -1168,13 +1205,10 @@ class CtaBarbellBot:
             self.state["rebalance_count"] = int(self.state.get("rebalance_count", 0)) + 1
         else:
             log.error(
-                "Rebalance slot=%s left uncertain symbols with unconfirmed open orders: %s — NOT marking slot complete",
+                "Rebalance slot=%s left symbols with unverified order or position state: %s — NOT marking slot complete",
                 slot_key, sorted(uncertain_syms),
             )
 
-        eq_after, pos_after = (
-            self.get_live_account_state() if self.live else self.get_virtual_account_state(info_map, now_utc)
-        )
         self.state["last_equity_usd"] = eq_after
         self._save_state()
         self._write_ledger_snapshot(eq_after, pos_after, info_map)

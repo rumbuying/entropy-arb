@@ -286,6 +286,9 @@ pub struct VolEngine {
     cached_summaries_day_ms: i64,
     cmd_rx: mpsc::Receiver<EngineCmd>,
     event_rx: Option<mpsc::Receiver<VenueEvent>>,
+    priority_tx: mpsc::UnboundedSender<VenueEvent>,
+    priority_rx: mpsc::UnboundedReceiver<VenueEvent>,
+    flush_tx: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
     event_tx: mpsc::Sender<VenueEvent>,
     tg_client: Option<(reqwest::Client, String, String)>,
 }
@@ -334,6 +337,7 @@ impl VolEngine {
     ) -> Result<(Self, EngineHandle)> {
         let (cmd_tx, cmd_rx) = mpsc::channel(128);
         let (event_tx, event_rx) = mpsc::channel(4096);
+        let (priority_tx, priority_rx) = mpsc::unbounded_channel();
         let guard = SharedAccountGuard::new(&risk.static_exclusions);
         let snapshot = Arc::new(RwLock::new(EngineStatusSnapshot {
             dry_run: risk.dry_run,
@@ -412,6 +416,9 @@ impl VolEngine {
             cached_summaries_day_ms: 0,
             cmd_rx,
             event_rx: Some(event_rx),
+            priority_tx,
+            priority_rx,
+            flush_tx: None,
             event_tx,
             tg_client,
         };
@@ -670,42 +677,7 @@ impl VolEngine {
         }
 
         // 4. Spawn dedicated priority event demuxer so Fill / OrderClosed NEVER queue behind BBO/Leader bursts!
-        let (priority_tx, mut priority_rx) = mpsc::unbounded_channel::<VenueEvent>();
-        let coalesced_market = Arc::new(Mutex::new(CoalescedMarket::default()));
-        let market_notify = Arc::new(Notify::new());
-        if let Some(mut raw_rx) = self.event_rx.take() {
-            let mkt = coalesced_market.clone();
-            let notify = market_notify.clone();
-            let mut sd = shutdown.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = sd.changed() => {
-                            if *sd.borrow() {
-                                break;
-                            }
-                        }
-                        ev = raw_rx.recv() => {
-                            let Some(ev) = ev else { break; };
-                            match ev {
-                                VenueEvent::LeaderTick { symbol, mid, bid, ask, ts_ms } => {
-                                    mkt.lock().leader_ticks.insert(symbol, (mid, bid, ask, ts_ms));
-                                    notify.notify_one();
-                                }
-                                VenueEvent::BboUpdated { venue, symbol, bbo } => {
-                                    mkt.lock().bbos.insert((venue, symbol), bbo);
-                                    notify.notify_one();
-                                }
-                                priority_ev => {
-                                    let _ = priority_tx.send(priority_ev);
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-        }
+        let (coalesced_market, market_notify) = self.start_event_demux(shutdown.clone());
 
         // 5. Perform initial reconcile to detect foreign arb/grid positions BEFORE placing a single order!
         self.reconcile_all().await;
@@ -720,7 +692,7 @@ impl VolEngine {
 
         loop {
             // Drain all pending high-priority private/stream events first before anything else
-            while let Ok(ev) = priority_rx.try_recv() {
+            while let Ok(ev) = self.priority_rx.try_recv() {
                 self.handle_event(ev).await;
             }
             tokio::select! {
@@ -732,9 +704,9 @@ impl VolEngine {
                         break;
                     }
                 }
-                Some(ev) = priority_rx.recv() => {
+                Some(ev) = self.priority_rx.recv() => {
                     self.handle_event(ev).await;
-                    while let Ok(more) = priority_rx.try_recv() {
+                    while let Ok(more) = self.priority_rx.try_recv() {
                         self.handle_event(more).await;
                     }
                 }
@@ -769,12 +741,74 @@ impl VolEngine {
         Ok(())
     }
 
-    /// Expose a single deterministic step for offline integration tests (no background loops required).
-    pub async fn step_once_for_test(&mut self) {
+    fn start_event_demux(
+        &mut self,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> (Arc<Mutex<CoalescedMarket>>, Arc<Notify>) {
+        let mut raw_rx = self.event_rx.take().expect("event demux already running");
+        let priority_tx = self.priority_tx.clone();
+        let (flush_tx, mut flush_rx) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+        self.flush_tx = Some(flush_tx);
+        let market = Arc::new(Mutex::new(CoalescedMarket::default()));
+        let notify = Arc::new(Notify::new());
+        let result = (market.clone(), notify.clone());
+        tokio::spawn(async move {
+            let dispatch = |ev| match ev {
+                VenueEvent::LeaderTick { symbol, mid, bid, ask, ts_ms } => {
+                    market.lock().leader_ticks.insert(symbol, (mid, bid, ask, ts_ms));
+                    notify.notify_one();
+                }
+                VenueEvent::BboUpdated { venue, symbol, bbo } => {
+                    market.lock().bbos.insert((venue, symbol), bbo);
+                    notify.notify_one();
+                }
+                private => {
+                    let _ = priority_tx.send(private);
+                }
+            };
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() { break; }
+                    }
+                    Some(ack) = flush_rx.recv() => {
+                        // Bound the drain even if market data never stops arriving.
+                        for _ in 0..raw_rx.len() {
+                            let Ok(ev) = raw_rx.try_recv() else { break };
+                            dispatch(ev);
+                        }
+                        let _ = ack.send(());
+                    }
+                    ev = raw_rx.recv() => {
+                        let Some(ev) = ev else { break };
+                        dispatch(ev);
+                    }
+                }
+            }
+        });
+        result
+    }
+
+    /// Process reports already received during cancellation before acknowledging a stop.
+    /// A missing report stays pending for venue lookup or manual confirmation.
+    async fn flush_received_events(&mut self) {
+        if let Some(tx) = &self.flush_tx {
+            let (ack, done) = oneshot::channel();
+            if tx.send(ack).is_ok() {
+                let _ = done.await;
+            }
+        }
+        for _ in 0..self.priority_rx.len() {
+            let Ok(ev) = self.priority_rx.try_recv() else { break };
+            self.handle_event(ev).await;
+        }
+        // A directly stepped engine has no background demultiplexer.
         let mut priority = Vec::new();
         let mut market = Vec::new();
         if let Some(ref mut rx) = self.event_rx {
-            while let Ok(ev) = rx.try_recv() {
+            for _ in 0..rx.len() {
+                let Ok(ev) = rx.try_recv() else { break };
                 match ev {
                     VenueEvent::LeaderTick { .. } | VenueEvent::BboUpdated { .. } => {
                         market.push(ev);
@@ -789,6 +823,11 @@ impl VolEngine {
         for ev in market {
             self.handle_event(ev).await;
         }
+    }
+
+    /// Expose a single deterministic step for offline integration tests (no background loops required).
+    pub async fn step_once_for_test(&mut self) {
+        self.flush_received_events().await;
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             self.handle_cmd(cmd).await;
         }
@@ -1338,6 +1377,7 @@ impl VolEngine {
         if let Some(cfg) = mm_stop_cfg {
             // Immediately kick off reliable M5 order cancel (and optional flatten) right away.
             self.tick_mm_flatten_all(id, &cfg, now).await;
+            self.flush_received_events().await;
         }
         self.store
             .log_event("WARN", Some(id), &format!("Stop requested (flatten={flatten}): {reason}"));
@@ -1428,8 +1468,7 @@ impl VolEngine {
         let dust = Self::qty_step_for(&self.specs, venue, &found.symbol);
         let recorded_store = self
             .store
-            .load_order_recorded_fill_qty(venue, order_id)
-            .unwrap_or(0.0);
+            .load_order_recorded_fill_qty(venue, order_id)?;
         let already_recorded = found.recorded_filled_qty.max(recorded_store);
         let orig_order_qty = found.qty + found.recorded_filled_qty;
         if filled_qty > orig_order_qty + dust {
@@ -1464,7 +1503,7 @@ impl VolEngine {
                 is_maker: !found.is_exit,
                 ts_ms: now_ms(),
             };
-            self.handle_mm_fill_with_source(task_id, fill, true).await;
+            self.handle_mm_fill_with_source(task_id, fill, true).await?;
         }
         self.clear_mm_pending_confirm(task_id, &found.symbol, venue, order_id);
         self.store.log_event(
@@ -1973,7 +2012,31 @@ impl VolEngine {
         }
     }
 
-    async fn handle_fill(&mut self, fill: FillEvent) {
+    // A venue can send a trade with only the client ID. Resolve it before deduplication,
+    // including provisional fills whose resting/pending slots have already been cleared.
+    fn resolve_mm_trade(&self, fill: &FillEvent) -> Result<Option<(String, String)>> {
+        let mut found = self.store.covered_order(fill)?;
+        if fill.order_id.is_empty() {
+            let Some(cid) = fill.client_order_id.as_deref().filter(|c| !c.is_empty()) else {
+                return Ok(None);
+            };
+            for (tid, task) in &self.tasks {
+                let Some(mm) = task.mm_syms.get(&fill.symbol) else { continue };
+                for ord in mm.bid_order.iter().chain(&mm.ask_order).chain(&mm.pending_confirm_orders) {
+                    if ord.venue == fill.venue && ord.side == fill.side && ord.client_order_id == cid {
+                        let matched = (tid.clone(), ord.order_id.clone());
+                        if found.as_ref().is_some_and(|prev| *prev != matched) {
+                            anyhow::bail!("ambiguous M5 client order id {cid}");
+                        }
+                        found = Some(matched);
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    async fn handle_fill(&mut self, mut fill: FillEvent) {
         // Match strictly against vol-owned orders so foreign arb/grid fills are NEVER ingested!
         let owner_match = self
             .owned_orders_by_id
@@ -1987,6 +2050,24 @@ impl VolEngine {
                 })
             });
 
+        if owner_match.is_none() || (fill.order_id.is_empty()
+            && owner_match.as_ref().is_some_and(|o| o.cycle_id.starts_with("mm:")))
+        {
+            match self.resolve_mm_trade(&fill) {
+                Ok(Some((tid, oid))) => {
+                    fill.order_id = oid;
+                    if let Err(err) = self.handle_mm_fill_with_source(&tid, fill, false).await {
+                        error!("[vol-mm] [{tid}] could not persist recovered fill: {err}");
+                    }
+                    return;
+                }
+                Err(err) => {
+                    error!("[vol-mm] cannot resolve trade {}: {err}", fill.trade_id);
+                    return;
+                }
+                Ok(None) => {}
+            }
+        }
         let Some(owner) = owner_match else {
             // Buffer briefly in case WS beat HTTP place_limit ACK (especially on Bulk / Lighter)
             let now = now_ms();
@@ -2011,7 +2092,9 @@ impl VolEngine {
 
         let task_id = owner.task_id.clone();
         if owner.cycle_id.starts_with("mm:") {
-            self.handle_mm_fill(&task_id, fill).await;
+            if let Err(err) = self.handle_mm_fill_with_source(&task_id, fill, false).await {
+                error!("[vol-mm] [{task_id}] could not persist fill: {err}");
+            }
             return;
         }
         let is_hedge = owner.is_hedge;
@@ -5876,7 +5959,8 @@ mod tests {
             sim.push_bbo("ETH", px - 0.05, px + 0.10, 0.0);
             assert_eq!(sim.open_order_count(), 1);
 
-            // Simulate fill query unsupported/unavailable during stop & initial reboot
+            // Lose the entire private stream as well as the lookup during stop & initial reboot.
+            let _lost_stream = engine.event_rx.take();
             sim.set_unsupported_order_fills(true);
             engine
                 .stop_task_inner("m5-unconf", true, "stop".into())
@@ -6086,6 +6170,7 @@ mod tests {
                 .clone()
                 .unwrap();
             sim.push_bbo("ETH", bid.price - 0.05, bid.price + 0.10, 0.0);
+            let _lost_stream = e.event_rx.take(); // No queued WS evidence for manual recovery.
             sim.set_unsupported_order_fills(true);
             e.stop_task_inner("m5-manual", true, "stop".into())
                 .await
@@ -6145,6 +6230,171 @@ mod tests {
         }
     }
 
+    fn mm_recovery_config(id: &str) -> VolTaskConfig {
+        let mut cfg = base_sim_task(id, vec!["ETH"]);
+        cfg.mode = VolMode::SingleVenueMm;
+        cfg.primary_venue = VenueId::SimA;
+        cfg.hedge_venue = VenueId::SimA;
+        cfg.count_hedge_as_target = false;
+        cfg.mm_max_pos_notional_usd = 900.0;
+        cfg.mm_min_spread_bps = 0.5;
+        cfg.mm_edge_bps = 1.0;
+        cfg.mm_min_requote_ms = 500;
+        cfg.mm_deadband_bps = 0.5;
+        cfg
+    }
+
+    #[tokio::test]
+    async fn m5_stop_flushes_queued_reports_before_restart_without_lookup() {
+        let (mut e, _h, sim, _b, sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+        sim.push_bbo("ETH", 2999.5, 3000.5, 0.0);
+        e.create_task_inner(mm_recovery_config("queued"), true).unwrap();
+        e.reconcile_all().await;
+        e.step_once_for_test().await;
+        let bid = e.tasks["queued"].mm_syms["ETH"].bid_order.clone().unwrap();
+        e.start_event_demux(sd.subscribe());
+        sim.set_unsupported_order_fills(true);
+        sim.inject_foreign_position("ETH", 0.3);
+        sim.push_bbo("ETH", bid.price - 0.05, bid.price + 0.10, 0.0);
+        e.sim_mode = false;
+        e.stop_task_inner("queued", true, "stop".into()).await.unwrap();
+        let (mut reboot, _h2) = VolEngine::new(
+            e.venues.clone(), None, e.specs.clone(), e.bbos.clone(), e.store.clone(),
+            e.risk.clone(), false, 15, Some(42),
+        ).unwrap();
+        drop(e);
+        let mm = &reboot.tasks["queued"].mm_syms["ETH"];
+        assert!((mm.pos.qty - bid.qty).abs() < 1e-6);
+        assert!(mm.pending_confirm_orders.is_empty());
+        let venue = sim.clone();
+        let events = reboot.event_sender();
+        let rx = sd.subscribe();
+        tokio::spawn(async move { venue.start_streams(vec!["ETH".into()], events, rx).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        for _ in 0..4 {
+            reboot.reconcile_all().await;
+            reboot.step_once_for_test().await;
+        }
+        assert_eq!(reboot.tasks["queued"].stored.status, TaskStatus::Stopped);
+        let account = sim.fetch_account_snapshot().await.unwrap();
+        let eth = account.positions.iter().find(|p| p.symbol == "ETH").unwrap();
+        assert!((eth.qty - 0.3).abs() < 1e-6);
+    }
+
+    async fn late_fill_after_manual_booking(
+        client_id_only: bool,
+        maker_bps: f64,
+        restart: bool,
+    ) -> (f64, f64, f64) {
+        let (mut e, _h, sim, _b, _sd) = setup_sim_engine(maker_bps, 0.0, 0.0).await;
+        sim.push_bbo("ETH", 2999.5, 3000.5, 0.0);
+        let cfg = mm_recovery_config("manual");
+        e.sim_mode = false;
+        e.create_task_inner(cfg, true).unwrap();
+        e.reconcile_all().await;
+        e.step_once_for_test().await;
+        let bid = e.tasks["manual"].mm_syms["ETH"].bid_order.clone().unwrap();
+        assert!((bid.qty - 0.1).abs() < 1e-6);
+        sim.inject_foreign_position("ETH", 0.3);
+        sim.push_bbo("ETH", bid.price - 0.05, bid.price + 0.10, 0.0);
+        let mut late = None;
+        while let Ok(ev) = e.event_rx.as_mut().unwrap().try_recv() {
+            if let VenueEvent::Fill(f) = ev {
+                late = Some(f);
+            } else {
+                e.handle_event(ev).await;
+            }
+        }
+        let mut fill = late.unwrap();
+        assert_eq!(fill.order_id, bid.order_id);
+        assert_eq!(fill.client_order_id.as_deref(), Some(bid.client_order_id.as_str()));
+        let expected_fee = fill.fee_usd;
+        sim.set_fail_order_fills(true);
+        e.stop_task_inner("manual", true, "stop".into()).await.unwrap();
+        let pending = e.tasks["manual"].mm_syms["ETH"].pending_confirm_orders.clone();
+        assert!(pending.iter().any(|ord| ord.order_id == bid.order_id));
+        for ord in pending {
+            let qty = if ord.order_id == bid.order_id { bid.qty } else { 0.0 };
+            e.resolve_pending_order_inner("manual", ord.venue, &ord.order_id, qty, ord.price)
+                .await.unwrap();
+        }
+        assert!((e.tasks["manual"].mm_syms["ETH"].pos.qty - bid.qty).abs() < 1e-6);
+        sim.set_fail_order_fills(false);
+        if client_id_only {
+            fill.order_id.clear();
+        }
+        if restart {
+            // Finish closing, then clear all in-memory ownership by rebuilding the engine.
+            for _ in 0..4 {
+                e.step_once_for_test().await;
+            }
+            assert_eq!(e.tasks["manual"].stored.status, TaskStatus::Stopped);
+            let (reboot, _handle) = VolEngine::new(
+                e.venues.clone(), None, e.specs.clone(), e.bbos.clone(), e.store.clone(),
+                e.risk.clone(), true, 15, Some(42),
+            ).unwrap();
+            e = reboot;
+        }
+        if restart {
+            // Real private streams can deliver one provisional fill as multiple trades.
+            let mut part = fill.clone();
+            part.trade_id.push_str("-part");
+            part.qty *= 0.4;
+            part.fee_usd *= 0.4;
+            fill.qty -= part.qty;
+            fill.fee_usd -= part.fee_usd;
+            e.handle_event(VenueEvent::Fill(part.clone())).await;
+            e.handle_event(VenueEvent::Fill(part)).await;
+        }
+        e.handle_event(VenueEvent::Fill(fill.clone())).await;
+        e.handle_event(VenueEvent::Fill(fill)).await;
+        let booked = e.tasks["manual"].mm_syms.get("ETH").map_or(0.0, |mm| mm.pos.qty);
+        assert!((booked - if restart { 0.0 } else { bid.qty }).abs() < 1e-6);
+        for _ in 0..4 {
+            e.step_once_for_test().await;
+        }
+        let net = sim.fetch_account_snapshot().await.unwrap().positions.iter()
+            .find(|p| p.symbol == "ETH").map(|p| p.qty).unwrap_or_default();
+        let buy_fee: f64 = e.store.list_recent_fills(50).unwrap().iter()
+            .filter(|row| row["side"] == "buy")
+            .map(|row| row["fee_usd"].as_f64().unwrap()).sum();
+        let cycles = e.store.load_all_cycles().unwrap();
+        assert_eq!(cycles.len(), 1);
+        let total_fee: f64 = e.store.list_recent_fills(50).unwrap().iter()
+            .map(|row| row["fee_usd"].as_f64().unwrap()).sum();
+        assert!((cycles[0].primary_fee_usd - total_fee).abs() < 1e-9);
+        assert!((cycles[0].gross_spread_pnl_usd - total_fee - cycles[0].net_pnl_usd).abs() < 1e-9);
+        (net, buy_fee, expected_fee)
+    }
+
+    #[tokio::test]
+    async fn m5_manual_fee_after_settlement_and_restart() {
+        let (net, fee, actual) = late_fill_after_manual_booking(true, 1.0, true).await;
+        assert!((net - 0.3).abs() < 1e-6);
+        assert!(actual > 0.0);
+        assert!((fee - actual).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn m5_manual_full_id_control() {
+        let (net, _, _) = late_fill_after_manual_booking(false, 0.0, false).await;
+        assert!((net - 0.3).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn m5_manual_client_id_only() {
+        let (net, _, _) = late_fill_after_manual_booking(true, 0.0, false).await;
+        assert!((net - 0.3).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn m5_manual_then_real_fee() {
+        let (net, fee, actual) = late_fill_after_manual_booking(false, 1.0, false).await;
+        assert!((net - 0.3).abs() < 1e-6);
+        assert!(actual > 0.0);
+        assert!((fee - actual).abs() < 1e-9);
+    }
+
     #[tokio::test]
     async fn m5_issue04hij_watermark_dedups_late_ws_update_gate_blocks_venue_switch_and_bounds_manual_qty() {
         let make_cfg = |venue: VenueId| {
@@ -6192,6 +6442,7 @@ mod tests {
             e.step_once_for_test().await;
             let bid = e.tasks["m5-hij"].mm_syms["ETH"].bid_order.clone().unwrap();
             sim.set_fail_order_fills(true);
+            let _lost_stream = e.event_rx.take(); // Withhold the authoritative zero-fill cancel.
             e.stop_task_inner("m5-hij", false, "stop".into()).await.unwrap();
             let res = e
                 .resolve_pending_order_inner("m5-hij", bid.venue, &bid.order_id, bid.qty * 2.0, bid.price)

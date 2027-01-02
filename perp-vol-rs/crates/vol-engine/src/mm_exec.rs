@@ -695,8 +695,22 @@ impl VolEngine {
         let cloid_opt = (!ord.client_order_id.is_empty()).then_some(ord.client_order_id.as_str());
         match v.fetch_order_fills(&ord.symbol, &ord.order_id, cloid_opt).await {
             Ok(Some(fills)) => {
-                for fill in fills {
-                    self.handle_mm_fill(task_id, fill).await;
+                for mut fill in fills {
+                    if fill.venue != ord.venue
+                        || fill.symbol != ord.symbol
+                        || fill.side != ord.side
+                        || (!fill.order_id.is_empty() && fill.order_id != ord.order_id)
+                    {
+                        self.record_pending_confirm_alert(task_id, ord, "order fill identity mismatch");
+                        return false;
+                    }
+                    if fill.order_id.is_empty() {
+                        fill.order_id = ord.order_id.clone();
+                    }
+                    if let Err(err) = self.handle_mm_fill_with_source(task_id, fill, false).await {
+                        self.record_pending_confirm_alert(task_id, ord, &err.to_string());
+                        return false;
+                    }
                 }
                 self.clear_mm_pending_confirm(task_id, &ord.symbol, ord.venue, &ord.order_id);
                 return true;
@@ -732,10 +746,13 @@ impl VolEngine {
                             .map(|o| o.recorded_filled_qty)
                     })
                     .unwrap_or(ord.recorded_filled_qty);
-                let recorded_store = self
-                    .store
-                    .load_order_recorded_fill_qty(ord.venue, &ord.order_id)
-                    .unwrap_or(0.0);
+                let recorded_store = match self.store.load_order_recorded_fill_qty(ord.venue, &ord.order_id) {
+                    Ok(qty) => qty,
+                    Err(err) => {
+                        self.record_pending_confirm_alert(task_id, ord, &err.to_string());
+                        return false;
+                    }
+                };
                 let recorded = recorded_mem.max(recorded_store);
                 let dust = Self::qty_step_for(&self.specs, ord.venue, &ord.symbol);
                 let missing_qty = (summary.cum_filled_qty - recorded).max(0.0);
@@ -766,7 +783,10 @@ impl VolEngine {
                         is_maker: summary.is_maker,
                         ts_ms: summary.ts_ms,
                     };
-                    self.handle_mm_fill_with_source(task_id, fill, true).await;
+                    if let Err(err) = self.handle_mm_fill_with_source(task_id, fill, true).await {
+                        self.record_pending_confirm_alert(task_id, ord, &err.to_string());
+                        return false;
+                    }
                 }
                 self.clear_mm_pending_confirm(task_id, &ord.symbol, ord.venue, &ord.order_id);
                 true
@@ -1012,26 +1032,17 @@ impl VolEngine {
             .await;
     }
 
-    /// Handle an incoming real exchange fill owned by a Mode M5 (`SingleVenueMm`) task.
-    /// Maintains exact flat-to-flat `CycleRecord` attribution & `venue-ledger.json` cashflow.
-    pub(crate) async fn handle_mm_fill(&mut self, task_id: &str, fill: FillEvent) {
-        self.handle_mm_fill_with_source(task_id, fill, false).await;
-    }
-
-    /// Handle an M5 fill with explicit source (`is_synthetic = true` for terminal-summary / manual
-    /// reconciliation, `false` for real per-trade WS/REST fills). Uses persistent SQLite per-order
-    /// watermarks so delayed real WS fills arriving after synthetic reconciliation only apply any
-    /// uncovered remainder and NEVER double-count inventory or fees (`#04h`)!
+    /// Apply only the quantity not already covered by a real or provisional fill.
     pub(crate) async fn handle_mm_fill_with_source(
         &mut self,
         task_id: &str,
         mut fill: FillEvent,
         is_synthetic: bool,
-    ) {
+    ) -> anyhow::Result<()> {
         let now = now_ms();
         let (cfg, settled_opt) = {
             let Some(tr) = self.tasks.get_mut(task_id) else {
-                return;
+                anyhow::bail!("unknown M5 task {task_id}");
             };
             let cfg = tr.stored.config.clone();
             let dust = Self::qty_step_for(&self.specs, cfg.primary_venue, &fill.symbol);
@@ -1045,15 +1056,27 @@ impl VolEngine {
                 .and_then(|m| m.active_cycle.as_ref())
                 .map(|c| c.cycle_id.clone())
                 .unwrap_or_else(|| format!("vmm_{}_{}", cfg.id, tr.stored.cycle_seq + 1));
-            let (eff_qty, eff_fee) = self
-                .store
-                .record_order_fill_with_watermark(task_id, &preview_cid, &fill, is_synthetic, dust)
-                .unwrap_or((fill.qty, fill.fee_usd));
-            if eff_qty < dust {
-                return;
+            let booking = self.store.record_order_fill_with_watermark(
+                task_id, &preview_cid, &fill, is_synthetic, dust,
+            )?;
+            if let Some(corrected) = booking.corrected_cycle {
+                if let Some(active) = tr.mm_syms.get_mut(&fill.symbol)
+                    .and_then(|mm| mm.active_cycle.as_mut())
+                    .filter(|c| c.cycle_id == corrected.cycle_id)
+                {
+                    *active = corrected;
+                }
+                if booking.qty < dust {
+                    self.refresh_task_stats();
+                    let _ = self.store.compute_and_write_venue_ledger();
+                    return Ok(());
+                }
             }
-            fill.qty = eff_qty;
-            fill.fee_usd = eff_fee;
+            if booking.qty < dust {
+                return Ok(());
+            }
+            fill.qty = booking.qty;
+            fill.fee_usd = booking.fee_usd;
             self.markout.record_fill(
                 preview_cid,
                 fill.venue,
@@ -1308,6 +1331,7 @@ impl VolEngine {
         let _ = cfg;
         self.refresh_task_stats();
         let _ = self.store.compute_and_write_venue_ledger();
+        Ok(())
     }
 
     /// Reliably cancel all resting M5 orders, reconcile closed-order fills, and (when
