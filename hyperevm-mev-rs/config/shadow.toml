@@ -49,8 +49,9 @@ logs_block_span = 900
 logs_poll_interval_secs = 60
 # Backfill up to ~1,000,000 historical blocks (~11.5 days on 1s blocks) for Aave V3 multi-event discovery
 max_backfill_blocks = 1000000
-# Full 2,600+-borrower sweep every 10 minutes on FREE cold_rpc ($0 Alchemy CU!)
-hf_poll_interval_secs = 600
+# Full 2,600+-borrower sweep every 2 minutes on FREE cold_rpc ($0 Alchemy CU!)
+# Goal B Phase 3: faster sweep prevents 10-min blind window on volatile Felix WHYPE/USDC borrowers!
+hf_poll_interval_secs = 120
 # Periodic FREE Morpho GraphQL full-history sync every 6 hours ($0 Alchemy CU!)
 morpho_gql_interval_secs = 21600
 # Immediate <250ms Alchemy hot-list scan when HyperCore HYPE/BTC/ETH moves by >= 0.25%!
@@ -125,8 +126,8 @@ max_tx_per_minute = 5
 borrower_cooldown_secs = 15
 trigger_hf_threshold = 1.0005
 # 15s Alchemy hot-list cadence (~4.5M CU/mo = ~$2.25/mo) + instant <250ms HyperCore shock wakeup!
-hot_watch_hf_threshold = 1.08
-hot_poll_interval_secs = 15
+hot_watch_hf_threshold = 1.20
+hot_poll_interval_secs = 12
 telegram_notify_script = "/root/code/entropy/hyperevm-mev-rs/scripts/tg_notify.py"
 
 # ---------------------------------------------------------------------------

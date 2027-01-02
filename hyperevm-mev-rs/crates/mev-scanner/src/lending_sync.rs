@@ -1126,7 +1126,7 @@ impl LendingScanner {
                     (
                         "query($chainId: Int!, $first: Int!, $skip: Int!, $markets: [String!]) { \
                            marketPositions(first: $first, skip: $skip, orderBy: HealthFactor, orderDirection: Asc, \
-                             where: { chainId_in: [$chainId], marketUniqueKey_in: $markets, borrowShares_gte: 1, healthFactor_lte: 1.35 }) { \
+                             where: { chainId_in: [$chainId], marketUniqueKey_in: $markets, borrowShares_gte: 1, healthFactor_lte: 1.65 }) { \
                              items { user { address } market { marketId collateralAsset { address } loanAsset { address } } state { borrowAssetsUsd collateralUsd } } \
                            } \
                          }",
@@ -1141,7 +1141,7 @@ impl LendingScanner {
                     (
                         "query($chainId: Int!, $first: Int!, $skip: Int!) { \
                            marketPositions(first: $first, skip: $skip, orderBy: HealthFactor, orderDirection: Asc, \
-                             where: { chainId_in: [$chainId], borrowShares_gte: 1, healthFactor_lte: 1.35 }) { \
+                             where: { chainId_in: [$chainId], borrowShares_gte: 1, healthFactor_lte: 1.65 }) { \
                              items { user { address } market { marketId collateralAsset { address } loanAsset { address } } state { borrowAssetsUsd collateralUsd } } \
                            } \
                          }",
@@ -1433,6 +1433,16 @@ impl LendingScanner {
         self.last_stats.total_borrowers = total;
         let _ = self.save();
         if added > 0 {
+            // Goal B Phase 3: when live forward logs discover brand-new borrowers, accelerate the
+            // next free cold_rpc HF sweep (if none is running and >45s since last sweep) so fresh
+            // high-LTV positions enter `hot_list` quickly instead of waiting a full poll interval.
+            if is_forward && self.cold_sweep.is_none() {
+                if let Some(last) = self.last_hf_poll {
+                    if last.elapsed() >= Duration::from_secs(45) {
+                        self.last_hf_poll = None;
+                    }
+                }
+            }
             info!(
                 kind = kind,
                 mode = if is_forward { "forward" } else { "backfill" },

@@ -52,10 +52,10 @@ logs_block_span = 20000
 logs_poll_interval_secs = 60
 # Backfill ~3 days (~1.3M blocks) of recent active borrowers on Base (runs on free cold_rpc!)
 max_backfill_blocks = 1300000
-# Full 8,000+-borrower sweep every 10 minutes on FREE cold_rpc ($0 Alchemy CU!)
-hf_poll_interval_secs = 600
-# Periodic FREE Morpho GraphQL full-history sync every 6 hours ($0 Alchemy CU!)
-morpho_gql_interval_secs = 21600
+# Full borrower sweep every 3 minutes on FREE cold_rpc ($0 Alchemy CU!)
+hf_poll_interval_secs = 180
+# Periodic FREE Morpho GraphQL full-history sync every 1 hour ($0 Alchemy CU!)
+morpho_gql_interval_secs = 3600
 # Instant <250ms Alchemy hot-list wakeup whenever BTC/ETH/SOL/XRP/DOGE/ZEC/HYPE/VVV/AAVE moves >= 0.25%!
 oracle_shock_trigger_pct = 0.25
 min_debt_usd = 200.0
@@ -100,7 +100,9 @@ kind = "aave_v3"
 pool_address = "0xA238Dd80C259a72e81d7e4664a9801593F98d1c5"
 flashloan_fee_bps = 0.0
 logs_block_span = 20000
-max_backfill_blocks = 15000000
+# Goal B Phase 3: extend backfill floor back toward Base Aave V3 launch (~block 2.35M) on FREE cold_rpc
+# so pre-25M legacy whales (e.g. EURC/USDC) are indexed without missing!
+max_backfill_blocks = 76000000
 
 # ---------------------------------------------------------------------------
 # Stage 1 Execution Config for Base Mainnet (armed once ETH lands & contract deployed)
@@ -121,7 +123,7 @@ gas_limit_aave = 1150000
 max_tx_per_minute = 5
 borrower_cooldown_secs = 15
 trigger_hf_threshold = 1.0005
-hot_watch_hf_threshold = 1.06
+hot_watch_hf_threshold = 1.12
 # 10s Alchemy hot-list cadence (~6.7M CU/mo = ~$3.37/mo) + instant 0ms HyperCore shock wakeup!
 hot_poll_interval_secs = 10
 min_wallet_gas_warn = 0.0008
