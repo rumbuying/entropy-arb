@@ -28,6 +28,12 @@ struct SimState {
     fail_cancels: bool,
     /// Optional artificial open-order read failure (for testing cancel reconciliation failures)
     fail_open_orders: bool,
+    /// Optional artificial order-fill query failure (for testing pending fill confirmation retries)
+    fail_order_fills: bool,
+    /// Optional toggle simulating a venue without per-order fill lookup (`Ok(None)`)
+    unsupported_order_fills: bool,
+    /// Authoritative fill history for `fetch_order_fills`
+    recent_fills: Vec<FillEvent>,
     event_tx: Option<mpsc::Sender<VenueEvent>>,
 }
 
@@ -68,6 +74,9 @@ impl SimVenue {
                 block_maker_fills: false,
                 fail_cancels: false,
                 fail_open_orders: false,
+                fail_order_fills: false,
+                unsupported_order_fills: false,
+                recent_fills: Vec::new(),
                 event_tx: None,
             })),
             stream_ok: Arc::new(AtomicBool::new(true)),
@@ -85,6 +94,14 @@ impl SimVenue {
 
     pub fn set_fail_open_orders(&self, fail: bool) {
         self.state.lock().fail_open_orders = fail;
+    }
+
+    pub fn set_fail_order_fills(&self, fail: bool) {
+        self.state.lock().fail_order_fills = fail;
+    }
+
+    pub fn set_unsupported_order_fills(&self, unsupported: bool) {
+        self.state.lock().unsupported_order_fills = unsupported;
     }
 
     pub fn inject_foreign_position(&self, symbol: &str, qty: f64) {
@@ -152,7 +169,7 @@ impl SimVenue {
                         st.equity_usd -= fee;
                         Self::apply_position_fill(&mut st, self.venue_id, &o.symbol, o.side, o.qty, fill_px);
                         let tid = format!("sim:{}:{}", self.venue_id, self.seq.fetch_add(1, Ordering::Relaxed));
-                        triggered.push(FillEvent {
+                        let fill = FillEvent {
                             venue: self.venue_id,
                             symbol: o.symbol,
                             trade_id: tid,
@@ -164,7 +181,9 @@ impl SimVenue {
                             fee_usd: fee,
                             is_maker: true,
                             ts_ms: now_ms(),
-                        });
+                        };
+                        st.recent_fills.push(fill.clone());
+                        triggered.push(fill);
                     }
                 }
             }
@@ -204,7 +223,7 @@ impl SimVenue {
                     st.equity_usd -= fee;
                     Self::apply_position_fill(&mut st, self.venue_id, &o.symbol, o.side, o.qty, o.price);
                     let tid = format!("sim:{}:{}", self.venue_id, self.seq.fetch_add(1, Ordering::Relaxed));
-                    out.push(FillEvent {
+                    let fill = FillEvent {
                         venue: self.venue_id,
                         symbol: o.symbol,
                         trade_id: tid,
@@ -216,7 +235,9 @@ impl SimVenue {
                         fee_usd: fee,
                         is_maker: true,
                         ts_ms: now_ms(),
-                    });
+                    };
+                    st.recent_fills.push(fill.clone());
+                    out.push(fill);
                 }
             }
             (st.event_tx.clone(), out)
@@ -436,27 +457,29 @@ impl VolVenue for SimVenue {
                 Side::Sell => bbo.bid,
             };
             let fee = fill_px * req.qty * (self.taker_fee_bps / 10_000.0);
+            let tid = format!("sim_ioc_{}_{}", self.venue_id, self.seq.fetch_add(1, Ordering::Relaxed));
+            let fill = FillEvent {
+                venue: self.venue_id,
+                symbol: canon.clone(),
+                trade_id: tid,
+                order_id: oid.clone(),
+                client_order_id: Some(req.client_order_id.clone()),
+                side: req.side,
+                price: fill_px,
+                qty: req.qty,
+                fee_usd: fee,
+                is_maker: false,
+                ts_ms: now_ms(),
+            };
             let tx = {
                 let mut st = self.state.lock();
                 st.equity_usd -= fee;
                 Self::apply_position_fill(&mut st, self.venue_id, &canon, req.side, req.qty, fill_px);
+                st.recent_fills.push(fill.clone());
                 st.event_tx.clone()
             };
-            let tid = format!("sim_ioc_{}_{}", self.venue_id, self.seq.fetch_add(1, Ordering::Relaxed));
             if let Some(tx) = tx {
-                let _ = tx.try_send(VenueEvent::Fill(FillEvent {
-                    venue: self.venue_id,
-                    symbol: canon,
-                    trade_id: tid,
-                    order_id: oid.clone(),
-                    client_order_id: Some(req.client_order_id.clone()),
-                    side: req.side,
-                    price: fill_px,
-                    qty: req.qty,
-                    fee_usd: fee,
-                    is_maker: false,
-                    ts_ms: now_ms(),
-                }));
+                let _ = tx.try_send(VenueEvent::Fill(fill));
             }
             let mut out = SubmitOutcome::ok(oid, req.client_order_id);
             out.filled_qty = req.qty;
@@ -488,24 +511,55 @@ impl VolVenue for SimVenue {
         order_id: &str,
         _client_order_id: Option<&str>,
     ) -> Result<()> {
-        let tx = {
+        let (removed, tx) = {
             let mut st = self.state.lock();
             if st.fail_cancels {
                 return Err(anyhow::anyhow!("sim_cancel_error"));
             }
-            st.open_orders.remove(order_id);
-            st.event_tx.clone()
+            let removed = st.open_orders.remove(order_id).is_some();
+            (removed, st.event_tx.clone())
         };
-        if let Some(tx) = tx {
-            let _ = tx.try_send(VenueEvent::OrderClosed {
-                venue: self.venue_id,
-                symbol: String::new(),
-                order_id: order_id.to_string(),
-                client_order_id: None,
-                status: "canceled".into(),
-            });
+        if removed {
+            if let Some(tx) = tx {
+                let _ = tx.try_send(VenueEvent::OrderClosed {
+                    venue: self.venue_id,
+                    symbol: String::new(),
+                    order_id: order_id.to_string(),
+                    client_order_id: None,
+                    status: "canceled".into(),
+                });
+            }
         }
         Ok(())
+    }
+
+    async fn fetch_order_fills(
+        &self,
+        canonical_symbol_in: &str,
+        order_id: &str,
+        client_order_id: Option<&str>,
+    ) -> Result<Option<Vec<FillEvent>>> {
+        let st = self.state.lock();
+        if st.fail_order_fills {
+            return Err(anyhow::anyhow!("sim_order_fills_read_error"));
+        }
+        if st.unsupported_order_fills {
+            return Ok(None);
+        }
+        let target_sym = canonical_symbol(canonical_symbol_in);
+        let matched = st
+            .recent_fills
+            .iter()
+            .filter(|f| {
+                f.symbol == target_sym
+                    && (f.order_id == order_id
+                        || client_order_id
+                            .map(|c| !c.is_empty() && f.client_order_id.as_deref() == Some(c))
+                            .unwrap_or(false))
+            })
+            .cloned()
+            .collect();
+        Ok(Some(matched))
     }
 
     async fn start_streams(

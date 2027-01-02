@@ -497,9 +497,22 @@ impl VolEngine {
                         placed_ts_ms: so.placed_ts_ms,
                     };
                     let mm = tr.mm_syms.entry(so.symbol).or_default();
-                    match so.side {
-                        Side::Buy => mm.bid_order = Some(tracked),
-                        Side::Sell => mm.ask_order = Some(tracked),
+                    if so.pending_confirm {
+                        if !mm
+                            .pending_confirm_orders
+                            .iter()
+                            .any(|existing| existing.order_id == tracked.order_id)
+                        {
+                            mm.pending_confirm_orders.push(tracked);
+                        }
+                    } else {
+                        let prev = match so.side {
+                            Side::Buy => mm.bid_order.replace(tracked),
+                            Side::Sell => mm.ask_order.replace(tracked),
+                        };
+                        if let Some(prev_ord) = prev {
+                            mm.pending_confirm_orders.push(prev_ord);
+                        }
                     }
                 }
             }
@@ -738,6 +751,11 @@ impl VolEngine {
     }
 
     pub async fn reconcile_all(&mut self) {
+        // Reconcile tracked/pending-confirm M5 orders against exchange open orders & authoritative
+        // per-order fills FIRST so unconsumed fills after restart are booked as M5 inventory
+        // BEFORE `guard.update_venue_snapshot()` classifies remaining positions as foreign!
+        self.reconcile_mm_tracked_orders().await;
+
         let (own_pos, own_oids, own_cloids) = self.collect_vol_ownership();
         let mut leases = HashMap::new();
         for (tid, tr) in &self.tasks {
@@ -746,7 +764,11 @@ impl VolEngine {
                 leases.insert((ac.cycle.hedge_venue, ac.cycle.symbol.clone()), tid.clone());
             }
             for (sym, mm) in &tr.mm_syms {
-                if mm.pos.qty.abs() > 1e-12 || mm.bid_order.is_some() || mm.ask_order.is_some() {
+                if mm.pos.qty.abs() > 1e-12
+                    || mm.bid_order.is_some()
+                    || mm.ask_order.is_some()
+                    || !mm.pending_confirm_orders.is_empty()
+                {
                     leases.insert((tr.stored.config.primary_venue, sym.clone()), tid.clone());
                 }
             }
@@ -922,6 +944,10 @@ impl VolEngine {
                     own_cloids.insert(o.client_order_id.clone());
                 }
                 if let Some(ref o) = mm.ask_order {
+                    own_oids.insert(o.order_id.clone());
+                    own_cloids.insert(o.client_order_id.clone());
+                }
+                for o in &mm.pending_confirm_orders {
                     own_oids.insert(o.order_id.clone());
                     own_cloids.insert(o.client_order_id.clone());
                 }
@@ -1159,10 +1185,11 @@ impl VolEngine {
                 .ok_or_else(|| anyhow!("task '{id}' not found"))?;
             let is_mm = tr.stored.config.mode == VolMode::SingleVenueMm;
             let has_mm_orders = is_mm
-                && tr
-                    .mm_syms
-                    .values()
-                    .any(|m| m.bid_order.is_some() || m.ask_order.is_some());
+                && tr.mm_syms.values().any(|m| {
+                    m.bid_order.is_some()
+                        || m.ask_order.is_some()
+                        || !m.pending_confirm_orders.is_empty()
+                });
             let has_mm_pos = is_mm
                 && tr
                     .mm_syms
@@ -1171,12 +1198,11 @@ impl VolEngine {
             tr.stop_flatten = flatten;
             tr.stored.stop_flatten = flatten;
             // For M5:
-            // - ALWAYS enter Stopping whenever resting orders exist (even flatten=false!)
-            // - When flatten=true (and not dry_run), ALWAYS enter Stopping so tick_mm_flatten_all
-            //   verifies actual exchange open orders & position before transitioning to Stopped
-            //   (catches fills queued in event_rx or in-flight over WS!).
+            // - ALWAYS enter Stopping whenever resting or pending-confirm orders exist (even flatten=false!)
+            // - When flatten=true, enter Stopping whenever confirmed task-owned inventory exists.
+            // - Never enter Stopping solely to guess ownership of external shared-account positions!
             let needs_stopping = if is_mm {
-                has_mm_orders || has_mm_pos || (flatten && !self.risk.dry_run)
+                has_mm_orders || (flatten && has_mm_pos)
             } else {
                 flatten && tr.active_cycle.is_some()
             };
@@ -1265,10 +1291,12 @@ impl VolEngine {
 
     fn delete_task_inner(&mut self, id: &str) -> Result<()> {
         if let Some(tr) = self.tasks.get(id) {
-            let has_mm_open = tr
-                .mm_syms
-                .values()
-                .any(|m| m.pos.qty.abs() > 1e-12 || m.bid_order.is_some() || m.ask_order.is_some());
+            let has_mm_open = tr.mm_syms.values().any(|m| {
+                m.pos.qty.abs() > 1e-12
+                    || m.bid_order.is_some()
+                    || m.ask_order.is_some()
+                    || !m.pending_confirm_orders.is_empty()
+            });
             if tr.active_cycle.is_some() || has_mm_open {
                 return Err(anyhow!("cannot delete task '{id}' while a cycle or M5 inventory is active; stop & flatten first"));
             }
@@ -1370,6 +1398,12 @@ impl VolEngine {
                         }
                     }
                     if !status.eq_ignore_ascii_case("filled") {
+                        // Collect closed M5 orders so we reconcile any partial fills before dropping ownership
+                    }
+                }
+                if !status.eq_ignore_ascii_case("filled") {
+                    let mut closed_mm_orders: Vec<(String, TrackedOrder)> = Vec::new();
+                    for (tid, tr) in &mut self.tasks {
                         for mm in tr.mm_syms.values_mut() {
                             for slot in [&mut mm.bid_order, &mut mm.ask_order] {
                                 let matched = slot
@@ -1379,15 +1413,20 @@ impl VolEngine {
                                             && (o.order_id == order_id
                                                 || client_order_id
                                                     .as_deref()
-                                                    .map(|c| c == o.client_order_id)
+                                                    .map(|c| !c.is_empty() && c == o.client_order_id)
                                                     .unwrap_or(false))
                                     })
                                     .unwrap_or(false);
                                 if matched {
-                                    *slot = None;
+                                    if let Some(ord) = slot.take() {
+                                        closed_mm_orders.push((tid.clone(), ord));
+                                    }
                                 }
                             }
                         }
+                    }
+                    for (tid, ord) in closed_mm_orders {
+                        self.reconcile_closed_mm_order(&tid, &ord).await;
                     }
                 }
             }
@@ -3880,15 +3919,16 @@ impl VolEngine {
 
     /// Cancel a tracked order and return `true` ONLY when cancellation (or absence on exchange)
     /// is confirmed; returns `false` if cancel failed AND order cannot be verified absent.
+    /// Does NOT delete from persistent `tracked_orders`: M5 callers MUST reconcile per-order fills
+    /// via `reconcile_closed_mm_order()` before removing persistent order ownership!
     pub(crate) async fn cancel_tracked_order(&self, ord: &TrackedOrder) -> bool {
         if self.risk.dry_run {
-            let _ = self.store.delete_tracked_order(ord.venue, &ord.order_id);
             return true;
         }
         let Some(v) = self.venues.get(&ord.venue) else {
             return false;
         };
-        let confirmed = match v
+        match v
             .cancel_order(&ord.symbol, &ord.order_id, Some(&ord.client_order_id))
             .await
         {
@@ -3913,11 +3953,7 @@ impl VolEngine {
                     }
                 }
             }
-        };
-        if confirmed {
-            let _ = self.store.delete_tracked_order(ord.venue, &ord.order_id);
         }
-        confirmed
     }
 
     pub(crate) fn qty_step_for(specs: &SharedSpecs, venue: VenueId, symbol: &str) -> f64 {
@@ -5456,6 +5492,215 @@ mod tests {
             assert!(qty.abs() < 1e-6, "exchange ETH pos must be flat, got {qty}");
             assert!(t.mm_syms["ETH"].pos.qty.abs() < 1e-6);
             assert_eq!(sim_a.open_order_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn m5_issue04cd_foreign_position_preserved_and_restart_reconciles_unconsumed_fill() {
+        let make_m5_cfg = |id: &str| {
+            let mut cfg = base_sim_task(id, vec!["ETH"]);
+            cfg.mode = VolMode::SingleVenueMm;
+            cfg.primary_venue = VenueId::SimA;
+            cfg.hedge_venue = VenueId::SimA;
+            cfg.count_hedge_as_target = false;
+            cfg.mm_max_pos_notional_usd = 900.0;
+            cfg.mm_min_spread_bps = 0.5;
+            cfg.mm_edge_bps = 1.0;
+            cfg.mm_min_requote_ms = 500;
+            cfg.mm_deadband_bps = 0.5;
+            cfg
+        };
+
+        // 04c: External strategy increases shared-account ETH position 0.1 -> 0.3 between reconciliations
+        //      while M5 never placed orders or had fills -> MUST emit 0 exit orders and leave 0.3 ETH intact!
+        for refresh in [true, false] {
+            let (mut engine, _handle, sim, _other, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+            sim.push_bbo("ETH", 2999.5, 3000.5, 0.0);
+            sim.inject_foreign_position("ETH", 0.1);
+            engine.create_task_inner(make_m5_cfg("m5-ext"), true).unwrap();
+            engine.reconcile_all().await;
+            engine.step_once_for_test().await;
+            assert_eq!(sim.open_order_count(), 0);
+            assert_eq!(engine.guard.foreign_pos_qty(VenueId::SimA, "ETH"), 0.1);
+            assert!(engine.owned_orders_by_id.is_empty());
+
+            sim.inject_foreign_position("ETH", 0.3);
+            if refresh {
+                engine.reconcile_all().await;
+            }
+            engine
+                .stop_task_inner("m5-ext", true, "stop".into())
+                .await
+                .unwrap();
+            engine.step_once_for_test().await;
+
+            let qty = sim
+                .fetch_account_snapshot()
+                .await
+                .unwrap()
+                .positions
+                .iter()
+                .find(|p| p.symbol == "ETH")
+                .map(|p| p.qty)
+                .unwrap_or_default();
+            let exits = engine
+                .owned_orders_by_id
+                .values()
+                .filter(|o| o.is_exit)
+                .count();
+            assert_eq!(exits, 0, "04c refresh={refresh}: must emit 0 exit orders");
+            assert!(
+                (qty - 0.3).abs() < 1e-6,
+                "04c refresh={refresh}: external 0.3 ETH must remain untouched, got {qty}"
+            );
+        }
+
+        // 04d (part 1): Buy order fills 0.1 ETH, stop(flatten=true) runs, engine restarts BEFORE consuming
+        //               queued WS fills -> reboot reconciles fills via fetch_order_fills, finishes flattening
+        //               to 0.0 ETH with 0.0 foreign, and transitions cleanly to Stopped!
+        {
+            let (mut engine, _handle, sim, _other, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+            sim.push_bbo("ETH", 2999.5, 3000.5, 0.0);
+            engine.create_task_inner(make_m5_cfg("m5-ext"), true).unwrap();
+            engine.reconcile_all().await;
+            engine.step_once_for_test().await;
+            assert_eq!(sim.open_order_count(), 2);
+
+            let px = engine.tasks["m5-ext"].mm_syms["ETH"]
+                .bid_order
+                .as_ref()
+                .unwrap()
+                .price;
+            sim.push_bbo("ETH", px - 0.05, px + 0.10, 0.0);
+            assert_eq!(sim.open_order_count(), 1);
+            engine
+                .stop_task_inner("m5-ext", true, "stop".into())
+                .await
+                .unwrap();
+            assert_eq!(engine.tasks["m5-ext"].stored.status, TaskStatus::Stopping);
+
+            let (mut reboot, _handle2) = VolEngine::new(
+                engine.venues.clone(),
+                None,
+                engine.specs.clone(),
+                engine.bbos.clone(),
+                engine.store.clone(),
+                engine.risk.clone(),
+                true,
+                15,
+                Some(42),
+            )
+            .unwrap();
+            drop(engine);
+            let (_tx, rx) = watch::channel(false);
+            let v = sim.clone();
+            let events = reboot.event_sender();
+            tokio::spawn(async move { v.start_streams(vec!["ETH".into()], events, rx).await });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            reboot.reconcile_all().await;
+            for _ in 0..3 {
+                reboot.step_once_for_test().await;
+            }
+            let task = &reboot.tasks["m5-ext"];
+            let qty = sim
+                .fetch_account_snapshot()
+                .await
+                .unwrap()
+                .positions
+                .iter()
+                .find(|p| p.symbol == "ETH")
+                .map(|p| p.qty)
+                .unwrap_or_default();
+            let foreign = reboot.guard.foreign_pos_qty(VenueId::SimA, "ETH");
+            assert!(task.stop_flatten);
+            assert!(qty.abs() < 1e-6, "04d: ETH must be flat after reboot, got {qty}");
+            assert!(foreign.abs() < 1e-6, "04d: foreign must be 0, got {foreign}");
+            assert_eq!(task.stored.status, TaskStatus::Stopped);
+        }
+
+        // 04d (part 2): Fill lookup fails during stop_task_inner AND process restarts before consuming
+        //               the 0.1 ETH buy fill -> reboot MUST keep ownership, NOT classify 0.1 ETH as foreign
+        //               once lookup recovers, and flatten cleanly to 0.0 ETH!
+        //               And if venue does NOT support fill lookup (`Ok(None)`), MUST stay Stopping!
+        {
+            let (mut engine, _handle, sim, _other, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+            sim.push_bbo("ETH", 2999.5, 3000.5, 0.0);
+            engine.create_task_inner(make_m5_cfg("m5-unconf"), true).unwrap();
+            engine.reconcile_all().await;
+            engine.step_once_for_test().await;
+            assert_eq!(sim.open_order_count(), 2);
+
+            let px = engine.tasks["m5-unconf"].mm_syms["ETH"]
+                .bid_order
+                .as_ref()
+                .unwrap()
+                .price;
+            sim.push_bbo("ETH", px - 0.05, px + 0.10, 0.0);
+            assert_eq!(sim.open_order_count(), 1);
+
+            // Simulate fill query unsupported/unavailable during stop & initial reboot
+            sim.set_unsupported_order_fills(true);
+            engine
+                .stop_task_inner("m5-unconf", true, "stop".into())
+                .await
+                .unwrap();
+            assert_eq!(engine.tasks["m5-unconf"].stored.status, TaskStatus::Stopping);
+
+            let (mut reboot, _handle2) = VolEngine::new(
+                engine.venues.clone(),
+                None,
+                engine.specs.clone(),
+                engine.bbos.clone(),
+                engine.store.clone(),
+                engine.risk.clone(),
+                true,
+                15,
+                Some(42),
+            )
+            .unwrap();
+            drop(engine);
+            let (_tx, rx) = watch::channel(false);
+            let v = sim.clone();
+            let events = reboot.event_sender();
+            tokio::spawn(async move { v.start_streams(vec!["ETH".into()], events, rx).await });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            // While venue cannot confirm fills -> MUST remain Stopping (never Stopped with 0.1 ETH!)
+            reboot.reconcile_all().await;
+            reboot.step_once_for_test().await;
+            assert_eq!(
+                reboot.tasks["m5-unconf"].stored.status,
+                TaskStatus::Stopping,
+                "unconfirmable order fills must keep task Stopping"
+            );
+            assert!(
+                !reboot.tasks["m5-unconf"].mm_syms["ETH"]
+                    .pending_confirm_orders
+                    .is_empty()
+            );
+
+            // Once fill query recovers -> reboot reconciles 0.1 ETH buy fill as M5-owned (NOT foreign!),
+            // flattens it to 0.0 ETH, and stops cleanly!
+            sim.set_unsupported_order_fills(false);
+            reboot.reconcile_all().await;
+            assert!(
+                reboot.guard.foreign_pos_qty(VenueId::SimA, "ETH").abs() < 1e-6,
+                "reconciled M5 fill must NOT be classified as foreign!"
+            );
+            for _ in 0..3 {
+                reboot.step_once_for_test().await;
+            }
+            let qty = sim
+                .fetch_account_snapshot()
+                .await
+                .unwrap()
+                .positions
+                .iter()
+                .find(|p| p.symbol == "ETH")
+                .map(|p| p.qty)
+                .unwrap_or_default();
+            assert!(qty.abs() < 1e-6, "recovered reboot must flatten ETH to 0, got {qty}");
+            assert_eq!(reboot.tasks["m5-unconf"].stored.status, TaskStatus::Stopped);
         }
     }
 }

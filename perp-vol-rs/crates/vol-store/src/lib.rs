@@ -39,6 +39,9 @@ pub struct StoredTrackedOrder {
     pub is_hedge: bool,
     pub is_exit: bool,
     pub placed_ts_ms: i64,
+    /// True once the order is closed/IOC and awaiting authoritative per-order fill confirmation.
+    #[serde(default)]
+    pub pending_confirm: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

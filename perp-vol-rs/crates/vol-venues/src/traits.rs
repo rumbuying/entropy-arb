@@ -171,6 +171,19 @@ pub trait VolVenue: Send + Sync {
         client_order_id: Option<&str>,
     ) -> Result<()>;
 
+    /// Query authoritative fills for a specific order (for post-cancel / restart reconciliation).
+    /// - `Ok(Some(fills))`: authoritative fill list for this order (empty = confirmed 0 fills).
+    /// - `Ok(None)`: venue does not implement per-order fill queries.
+    /// - `Err(e)`: transient read error; caller must keep the order pending confirmation.
+    async fn fetch_order_fills(
+        &self,
+        _canonical_symbol: &str,
+        _order_id: &str,
+        _client_order_id: Option<&str>,
+    ) -> Result<Option<Vec<FillEvent>>> {
+        Ok(None)
+    }
+
     /// Spawn background WS tasks (public BBO + private fills/orders) for watched canonical symbols.
     async fn start_streams(
         self: Arc<Self>,

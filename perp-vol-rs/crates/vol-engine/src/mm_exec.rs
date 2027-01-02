@@ -2,9 +2,9 @@ use crate::engine::{make_vol_cloid, OrderOwnership, TrackedOrder, VolEngine};
 use chrono::{Timelike, Utc};
 use tracing::{info, warn};
 use vol_core::{
-    canonical_symbol, compute_ioc_price, compute_mm_quote, now_ms, pacer_allows_new_cycle,
-    CyclePhase, CycleRecord, FillEvent, MmPosition, MmQuoteTarget, MmSymbolSignal, OrderPolicy,
-    Side, TaskStatus, VenueId, VolMode, VolTaskConfig,
+    compute_ioc_price, compute_mm_quote, now_ms, pacer_allows_new_cycle, CyclePhase, CycleRecord,
+    FillEvent, MmPosition, MmQuoteTarget, MmSymbolSignal, OrderPolicy, Side, TaskStatus, VenueId,
+    VolMode, VolTaskConfig,
 };
 use vol_store::StoredTrackedOrder;
 use vol_venues::PlaceLimitReq;
@@ -16,11 +16,12 @@ pub(crate) struct MmSymbolRuntime {
     pub pos: MmPosition,
     pub bid_order: Option<TrackedOrder>,
     pub ask_order: Option<TrackedOrder>,
+    /// Closed / IOC orders retained until per-order fills are authoritatively confirmed.
+    pub pending_confirm_orders: Vec<TrackedOrder>,
     pub active_cycle: Option<CycleRecord>,
     pub last_bid_req_ms: i64,
     pub last_ask_req_ms: i64,
     pub last_flatten_ms: i64,
-    pub unaccounted_stop_seen: bool,
     pub last_note: String,
 }
 
@@ -56,26 +57,27 @@ impl VolEngine {
             if mm.signal.is_bid_toxic(now) {
                 if let Some(ref ord) = mm.bid_order {
                     if !ord.reduce_only {
-                        let o = mm.bid_order.take().unwrap();
-                        urgent_cancels.push((tid.clone(), o));
+                        urgent_cancels.push((tid.clone(), ord.clone()));
                     }
                 }
             }
             if mm.signal.is_ask_toxic(now) {
                 if let Some(ref ord) = mm.ask_order {
                     if !ord.reduce_only {
-                        let o = mm.ask_order.take().unwrap();
-                        urgent_cancels.push((tid.clone(), o));
+                        urgent_cancels.push((tid.clone(), ord.clone()));
                     }
                 }
             }
         }
         for (tid, ord) in urgent_cancels {
-            self.cancel_tracked_order(&ord).await;
-            info!(
-                "[vol-mm] [{}] toxic hard-pull {} {:?}",
-                tid, ord.symbol, ord.side
-            );
+            if self.cancel_tracked_order(&ord).await {
+                self.clear_mm_order_slot_if_id(&tid, &ord.symbol, ord.side, &ord.order_id);
+                self.reconcile_closed_mm_order(&tid, &ord).await;
+                info!(
+                    "[vol-mm] [{}] toxic hard-pull {} {:?}",
+                    tid, ord.symbol, ord.side
+                );
+            }
         }
     }
 
@@ -148,6 +150,7 @@ impl VolEngine {
                         let dust = Self::qty_step_for(&self.specs, cfg.primary_venue, sym);
                         mm.bid_order.is_some()
                             || mm.ask_order.is_some()
+                            || !mm.pending_confirm_orders.is_empty()
                             || (tr.stop_flatten && mm.has_open_pos(dust))
                     })
                 })
@@ -252,13 +255,34 @@ impl VolEngine {
                 .filter(|b| b.is_valid())
                 .map(|b| b.mid());
 
-            // Check SharedAccountGuard conflict and optional 0bp fee enforcement
+            // Reconcile any pending-confirmation orders on this symbol BEFORE deciding new quotes!
+            let pending_for_sym: Vec<TrackedOrder> = self
+                .tasks
+                .get(task_id)
+                .and_then(|tr| tr.mm_syms.get(&sym))
+                .map(|mm| mm.pending_confirm_orders.clone())
+                .unwrap_or_default();
+            for ord in pending_for_sym {
+                self.reconcile_closed_mm_order(task_id, &ord).await;
+            }
+            let has_pending_confirm = self
+                .tasks
+                .get(task_id)
+                .and_then(|tr| tr.mm_syms.get(&sym))
+                .map(|mm| !mm.pending_confirm_orders.is_empty())
+                .unwrap_or(false);
+
+            // Check SharedAccountGuard conflict, pending fill confirmation, and optional 0bp fee enforcement
             let conflict = self.candidate_conflict(task_id, venue, venue, &sym);
             let fee_blocked = cfg.require_zero_fee_hedge
                 && (spec.maker_fee_bps > 0.05
                     || (matches!(venue, VenueId::Lighter | VenueId::LighterRh)
                         && spec.taker_fee_bps > 0.05));
-            let sym_allow_open = allow_open && conflict.is_none() && !fee_blocked;
+            let sym_allow_open =
+                allow_open && conflict.is_none() && !fee_blocked && !has_pending_confirm;
+            if has_pending_confirm && block_reason.is_none() {
+                block_reason = Some(format!("pending_fill_confirm({sym})"));
+            }
             if fee_blocked && block_reason.is_none() {
                 block_reason = Some(format!(
                     "fee_gate_{venue}({}: m={:.2}bp t={:.2}bp)",
@@ -333,15 +357,19 @@ impl VolEngine {
             if let Some((close_side, qty, ioc_px)) = dec.emergency_flatten {
                 if now - last_flat_ms >= 2_500 || self.sim_mode {
                     if let Some(ord) = cur_bid {
-                        self.cancel_tracked_order(&ord).await;
+                        if self.cancel_tracked_order(&ord).await {
+                            self.clear_mm_order_slot_if_id(task_id, &sym, Side::Buy, &ord.order_id);
+                            self.reconcile_closed_mm_order(task_id, &ord).await;
+                        }
                     }
                     if let Some(ord) = cur_ask {
-                        self.cancel_tracked_order(&ord).await;
+                        if self.cancel_tracked_order(&ord).await {
+                            self.clear_mm_order_slot_if_id(task_id, &sym, Side::Sell, &ord.order_id);
+                            self.reconcile_closed_mm_order(task_id, &ord).await;
+                        }
                     }
                     if let Some(tr) = self.tasks.get_mut(task_id) {
                         if let Some(mm) = tr.mm_syms.get_mut(&sym) {
-                            mm.bid_order = None;
-                            mm.ask_order = None;
                             mm.last_flatten_ms = now;
                             mm.signal.record_hard_stop(now, 300);
                         }
@@ -454,8 +482,10 @@ impl VolEngine {
             (Some(ord), None) => {
                 // Cancel resting order no longer desired
                 if urgent_cancel || now - ord.placed_ts_ms >= 300 || self.sim_mode {
-                    self.clear_mm_order_slot(task_id, symbol, side);
-                    self.cancel_tracked_order(&ord).await;
+                    if self.cancel_tracked_order(&ord).await {
+                        self.clear_mm_order_slot_if_id(task_id, symbol, side, &ord.order_id);
+                        self.reconcile_closed_mm_order(task_id, &ord).await;
+                    }
                 }
             }
             (None, Some(tgt)) => {
@@ -478,20 +508,22 @@ impl VolEngine {
                 let qty_changed = (tgt.qty - ord.qty).abs() > ord.qty * 0.25;
                 if (price_diff_bps >= db_bps || qty_changed) && now - ord.placed_ts_ms >= req_ms {
                     // Cancel-first to guarantee zero duplicate resting orders on exchange!
-                    self.clear_mm_order_slot(task_id, symbol, side);
-                    self.cancel_tracked_order(&ord).await;
-                    if self.sim_mode {
-                        self.place_mm_order(
-                            task_id,
-                            cfg,
-                            symbol,
-                            side,
-                            tgt.price,
-                            tgt.qty,
-                            OrderPolicy::PostOnly,
-                            tgt.reduce_only,
-                        )
-                        .await;
+                    if self.cancel_tracked_order(&ord).await {
+                        self.clear_mm_order_slot_if_id(task_id, symbol, side, &ord.order_id);
+                        let confirmed = self.reconcile_closed_mm_order(task_id, &ord).await;
+                        if confirmed && self.sim_mode {
+                            self.place_mm_order(
+                                task_id,
+                                cfg,
+                                symbol,
+                                side,
+                                tgt.price,
+                                tgt.qty,
+                                OrderPolicy::PostOnly,
+                                tgt.reduce_only,
+                            )
+                            .await;
+                        }
                     }
                 }
             }
@@ -499,13 +531,236 @@ impl VolEngine {
         }
     }
 
-    fn clear_mm_order_slot(&mut self, task_id: &str, symbol: &str, side: Side) {
+    pub(crate) fn clear_mm_order_slot_if_id(
+        &mut self,
+        task_id: &str,
+        symbol: &str,
+        side: Side,
+        order_id: &str,
+    ) {
         if let Some(tr) = self.tasks.get_mut(task_id) {
             if let Some(mm) = tr.mm_syms.get_mut(symbol) {
-                match side {
-                    Side::Buy => mm.bid_order = None,
-                    Side::Sell => mm.ask_order = None,
+                let slot = match side {
+                    Side::Buy => &mut mm.bid_order,
+                    Side::Sell => &mut mm.ask_order,
+                };
+                if slot.as_ref().map(|o| o.order_id == order_id).unwrap_or(false) {
+                    *slot = None;
                 }
+            }
+        }
+    }
+
+    fn persist_mm_tracked_order(&self, task_id: &str, ord: &TrackedOrder, pending_confirm: bool) {
+        let _ = self.store.upsert_tracked_order(&StoredTrackedOrder {
+            task_id: task_id.to_string(),
+            cycle_id: format!("mm:{task_id}:{}", ord.symbol),
+            venue: ord.venue,
+            symbol: ord.symbol.clone(),
+            order_id: ord.order_id.clone(),
+            client_order_id: ord.client_order_id.clone(),
+            side: ord.side,
+            price: ord.price,
+            qty: ord.qty,
+            reduce_only: ord.reduce_only,
+            is_hedge: ord.is_hedge,
+            is_exit: ord.is_exit,
+            placed_ts_ms: ord.placed_ts_ms,
+            pending_confirm,
+        });
+    }
+
+    fn retain_mm_pending_confirm(&mut self, task_id: &str, ord: &TrackedOrder) {
+        let owner = OrderOwnership {
+            task_id: task_id.to_string(),
+            cycle_id: format!("mm:{task_id}:{}", ord.symbol),
+            symbol: ord.symbol.clone(),
+            side: ord.side,
+            is_hedge: ord.is_hedge,
+            is_exit: ord.is_exit,
+        };
+        let cloid_slice: [&str; 1] = [ord.client_order_id.as_str()];
+        let cloids: &[&str] = if ord.client_order_id.is_empty() {
+            &[]
+        } else {
+            &cloid_slice
+        };
+        self.register_owned_order(ord.venue, Some(&ord.order_id), cloids, owner);
+        if let Some(tr) = self.tasks.get_mut(task_id) {
+            let mm = tr.mm_syms.entry(ord.symbol.clone()).or_default();
+            if !mm
+                .pending_confirm_orders
+                .iter()
+                .any(|existing| existing.order_id == ord.order_id)
+            {
+                mm.pending_confirm_orders.push(ord.clone());
+            }
+        }
+        self.persist_mm_tracked_order(task_id, ord, true);
+    }
+
+    fn clear_mm_pending_confirm(&mut self, task_id: &str, symbol: &str, venue: VenueId, order_id: &str) {
+        if let Some(tr) = self.tasks.get_mut(task_id) {
+            if let Some(mm) = tr.mm_syms.get_mut(symbol) {
+                mm.pending_confirm_orders
+                    .retain(|existing| existing.order_id != order_id);
+            }
+        }
+        let _ = self.store.delete_tracked_order(venue, order_id);
+    }
+
+    /// Authoritatively reconcile a closed/IOC M5 order via per-order fill lookup.
+    /// Replays any unconsumed fills idempotently and removes ownership ONLY once confirmed.
+    /// Returns `true` if confirmed (0 or more fills reconciled), `false` if kept pending.
+    pub(crate) async fn reconcile_closed_mm_order(
+        &mut self,
+        task_id: &str,
+        ord: &TrackedOrder,
+    ) -> bool {
+        if self.risk.dry_run {
+            self.clear_mm_pending_confirm(task_id, &ord.symbol, ord.venue, &ord.order_id);
+            return true;
+        }
+        self.retain_mm_pending_confirm(task_id, ord);
+        let Some(v) = self.venues.get(&ord.venue).cloned() else {
+            return false;
+        };
+        let cloid_opt = (!ord.client_order_id.is_empty()).then_some(ord.client_order_id.as_str());
+        match v.fetch_order_fills(&ord.symbol, &ord.order_id, cloid_opt).await {
+            Ok(Some(fills)) => {
+                for fill in fills {
+                    self.handle_mm_fill(task_id, fill).await;
+                }
+                self.clear_mm_pending_confirm(task_id, &ord.symbol, ord.venue, &ord.order_id);
+                true
+            }
+            Ok(None) => {
+                warn!(
+                    "[vol-mm] [{}] venue {} has no per-order fill query for {} ({}) — keeping order pending confirmation",
+                    task_id, ord.venue, ord.symbol, ord.order_id
+                );
+                self.set_task_note(
+                    task_id,
+                    format!("pending_fill_confirm({}:{})", ord.symbol, ord.order_id),
+                );
+                false
+            }
+            Err(e) => {
+                warn!(
+                    "[vol-mm] [{}] fetch_order_fills failed for {} {} ({}): {} — keeping order pending confirmation",
+                    task_id, ord.venue, ord.symbol, ord.order_id, e
+                );
+                self.set_task_note(
+                    task_id,
+                    format!("pending_fill_confirm({}:{})", ord.symbol, ord.order_id),
+                );
+                false
+            }
+        }
+    }
+
+    /// Reconcile all tracked & pending-confirm M5 orders against live exchange open orders and
+    /// authoritative per-order fills. Called BEFORE `collect_vol_ownership()` / `guard.update_venue_snapshot()`
+    /// so unconsumed fills from before a crash/restart are attributed to M5 instead of foreign occupancy!
+    pub(crate) async fn reconcile_mm_tracked_orders(&mut self) {
+        if self.risk.dry_run {
+            return;
+        }
+        let mut by_venue: std::collections::HashMap<
+            VenueId,
+            (
+                Vec<(String, TrackedOrder)>,
+                Vec<(String, TrackedOrder)>,
+                std::collections::HashSet<String>,
+            ),
+        > = std::collections::HashMap::new();
+
+        for (tid, tr) in &self.tasks {
+            if tr.stored.config.mode != VolMode::SingleVenueMm {
+                continue;
+            }
+            let pv = tr.stored.config.primary_venue;
+            for (sym, mm) in &tr.mm_syms {
+                if let Some(ref o) = mm.bid_order {
+                    let entry = by_venue.entry(pv).or_default();
+                    entry.0.push((tid.clone(), o.clone()));
+                    entry.2.insert(sym.clone());
+                }
+                if let Some(ref o) = mm.ask_order {
+                    let entry = by_venue.entry(pv).or_default();
+                    entry.0.push((tid.clone(), o.clone()));
+                    entry.2.insert(sym.clone());
+                }
+                for o in &mm.pending_confirm_orders {
+                    let entry = by_venue.entry(pv).or_default();
+                    entry.1.push((tid.clone(), o.clone()));
+                    entry.2.insert(sym.clone());
+                }
+            }
+        }
+
+        for (vid, (resting, pending, syms)) in by_venue {
+            let Some(v) = self.venues.get(&vid).cloned() else {
+                continue;
+            };
+            if !v.has_credentials() {
+                continue;
+            }
+            if !resting.is_empty() {
+                let open_res = if matches!(vid, VenueId::Lighter | VenueId::LighterRh) {
+                    let mut acc = Vec::new();
+                    let mut ok = true;
+                    for sym in &syms {
+                        match v.fetch_open_orders(Some(sym)).await {
+                            Ok(mut os) => acc.append(&mut os),
+                            Err(e) => {
+                                warn!(
+                                    "[vol-mm] reconcile open_orders failed for {} {}: {}",
+                                    vid, sym, e
+                                );
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        Ok(acc)
+                    } else {
+                        Err(anyhow::anyhow!("lighter open_orders partial read failure"))
+                    }
+                } else {
+                    v.fetch_open_orders(None).await
+                };
+                match open_res {
+                    Ok(open_orders) => {
+                        for (tid, ord) in resting {
+                            let still_open = open_orders.iter().any(|o| {
+                                o.order_id == ord.order_id
+                                    || (!ord.client_order_id.is_empty()
+                                        && o.client_order_id.as_deref()
+                                            == Some(ord.client_order_id.as_str()))
+                            });
+                            if !still_open {
+                                self.clear_mm_order_slot_if_id(
+                                    &tid,
+                                    &ord.symbol,
+                                    ord.side,
+                                    &ord.order_id,
+                                );
+                                self.reconcile_closed_mm_order(&tid, &ord).await;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            "[vol-mm] reconcile open_orders failed for {}: {}",
+                            vid, e
+                        );
+                    }
+                }
+            }
+            for (tid, ord) in pending {
+                self.reconcile_closed_mm_order(&tid, &ord).await;
             }
         }
     }
@@ -593,43 +848,33 @@ impl VolEngine {
             owner,
         );
 
+        let tracked = TrackedOrder {
+            venue: cfg.primary_venue,
+            symbol: symbol.to_string(),
+            order_id: oid.clone(),
+            client_order_id: norm_cloid.clone(),
+            side,
+            price,
+            qty,
+            reduce_only,
+            is_hedge: false,
+            is_exit: reduce_only,
+            is_chase_maker: false,
+            placed_ts_ms: now,
+        };
         if policy != OrderPolicy::Ioc {
-            let _ = self.store.upsert_tracked_order(&StoredTrackedOrder {
-                task_id: task_id.to_string(),
-                cycle_id: format!("mm:{task_id}:{symbol}"),
-                venue: cfg.primary_venue,
-                symbol: symbol.to_string(),
-                order_id: oid.clone(),
-                client_order_id: norm_cloid.clone(),
-                side,
-                price,
-                qty,
-                reduce_only,
-                is_hedge: false,
-                is_exit: reduce_only,
-                placed_ts_ms: now,
-            });
+            self.persist_mm_tracked_order(task_id, &tracked, false);
             if let Some(tr) = self.tasks.get_mut(task_id) {
                 let mm = tr.mm_syms.entry(symbol.to_string()).or_default();
-                let tracked = TrackedOrder {
-                    venue: cfg.primary_venue,
-                    symbol: symbol.to_string(),
-                    order_id: oid.clone(),
-                    client_order_id: norm_cloid.clone(),
-                    side,
-                    price,
-                    qty,
-                    reduce_only,
-                    is_hedge: false,
-                    is_exit: reduce_only,
-                    is_chase_maker: false,
-                    placed_ts_ms: now,
-                };
                 match side {
                     Side::Buy => mm.bid_order = Some(tracked),
                     Side::Sell => mm.ask_order = Some(tracked),
                 }
             }
+        } else {
+            // Track accepted IOC orders as pending fill confirmation until their fills are
+            // consumed via WS or reconciled via `fetch_order_fills` (survives restarts!).
+            self.retain_mm_pending_confirm(task_id, &tracked);
         }
         self.replay_buffered_fills(cfg.primary_venue, &oid, &[cloid.as_str(), norm_cloid.as_str()])
             .await;
@@ -700,6 +945,28 @@ impl VolEngine {
             if let Some(oid) = cleared_oid {
                 let _ = self.store.delete_tracked_order(fill.venue, &oid);
             }
+            // Also clear/decrement any matching order in `pending_confirm_orders`
+            let mut cleared_pending: Vec<String> = Vec::new();
+            mm.pending_confirm_orders.retain_mut(|o| {
+                let matched = o.order_id == fill.order_id
+                    || fill
+                        .client_order_id
+                        .as_deref()
+                        .map(|c| !c.is_empty() && c == o.client_order_id)
+                        .unwrap_or(false);
+                if matched {
+                    if fill.qty + dust >= o.qty {
+                        cleared_pending.push(o.order_id.clone());
+                        return false;
+                    } else {
+                        o.qty = (o.qty - fill.qty).max(0.0);
+                    }
+                }
+                true
+            });
+            for oid in cleared_pending {
+                let _ = self.store.delete_tracked_order(fill.venue, &oid);
+            }
 
             // Determine whether this fill is opening/adding vs reducing
             let prev_qty = mm.pos.qty;
@@ -708,7 +975,6 @@ impl VolEngine {
                 mm.signal.record_fill_cooldown(fill.side, now, 2_000);
             }
             let (_closed, _rpnl) = mm.pos.apply_fill(fill.side, fill.price, fill.qty, fill.ts_ms);
-            mm.unaccounted_stop_seen = false;
 
             // If a delayed fill arrives AFTER the task transitioned to Stopped under flatten=true,
             // immediately re-enter Stopping so the next tick flattens the residual exposure!
@@ -847,20 +1113,25 @@ impl VolEngine {
         let _ = self.store.compute_and_write_venue_ledger();
     }
 
-    /// Reliably cancel all resting M5 orders and (when `stop_flatten || HaltedRisk`) IOC-flatten
-    /// any remaining inventory before transitioning `Stopping -> Stopped`.
-    /// Orders remain tracked until cancellation or exchange reconciliation confirms they are gone!
+    /// Reliably cancel all resting M5 orders, reconcile closed-order fills, and (when
+    /// `stop_flatten || HaltedRisk`) IOC-flatten ONLY confirmed task-owned inventory before
+    /// transitioning `Stopping -> Stopped`.
+    /// Never flattens unattributed shared-account positions (`#04c`), and never transitions
+    /// `Stopping -> Stopped` while any owned order is still open or pending fill confirmation (`#04d`).
     pub(crate) async fn tick_mm_flatten_all(&mut self, task_id: &str, cfg: &VolTaskConfig, now: i64) {
+        let mut pending_to_check: Vec<TrackedOrder> = Vec::new();
         let mut cancels: Vec<(String, bool, TrackedOrder)> = Vec::new();
-        let mut to_flatten: Vec<(String, Side, f64)> = Vec::new();
         let should_flatten = self
             .tasks
             .get(task_id)
             .map(|tr| tr.stored.status == TaskStatus::HaltedRisk || tr.stop_flatten)
             .unwrap_or(true);
 
-        if let Some(tr) = self.tasks.get_mut(task_id) {
-            for (sym, mm) in &mut tr.mm_syms {
+        if let Some(tr) = self.tasks.get(task_id) {
+            for (sym, mm) in &tr.mm_syms {
+                for o in &mm.pending_confirm_orders {
+                    pending_to_check.push(o.clone());
+                }
                 // Clone (do NOT `.take()`) so failed/timed-out cancels stay tracked for retry & fill matching!
                 if let Some(ref o) = mm.bid_order {
                     cancels.push((sym.clone(), true, o.clone()));
@@ -868,37 +1139,25 @@ impl VolEngine {
                 if let Some(ref o) = mm.ask_order {
                     cancels.push((sym.clone(), false, o.clone()));
                 }
-                if should_flatten {
-                    let dust = Self::qty_step_for(&self.specs, cfg.primary_venue, sym);
-                    if mm.has_open_pos(dust) && (now - mm.last_flatten_ms >= 2_500 || self.sim_mode) {
-                        let close_side = if mm.pos.qty > 0.0 {
-                            Side::Sell
-                        } else {
-                            Side::Buy
-                        };
-                        mm.last_flatten_ms = now;
-                        to_flatten.push((sym.clone(), close_side, mm.pos.qty.abs()));
-                    }
-                }
             }
         }
 
-        // 1. Cancel tracked orders and clear local tracking ONLY upon confirmation!
+        // 0. Reconcile any previously closed/IOC orders awaiting per-order fill confirmation.
+        for ord in pending_to_check {
+            self.reconcile_closed_mm_order(task_id, &ord).await;
+        }
+
+        // 1. Cancel tracked resting orders and reconcile their authoritative fills BEFORE clearing!
         for (sym, is_bid, ord) in cancels {
             let confirmed = self.cancel_tracked_order(&ord).await;
             if confirmed {
-                if let Some(tr) = self.tasks.get_mut(task_id) {
-                    if let Some(mm) = tr.mm_syms.get_mut(&sym) {
-                        let slot = if is_bid { &mut mm.bid_order } else { &mut mm.ask_order };
-                        if slot.as_ref().map(|o| o.order_id == ord.order_id).unwrap_or(false) {
-                            *slot = None;
-                        }
-                    }
-                }
+                let side = if is_bid { Side::Buy } else { Side::Sell };
+                self.clear_mm_order_slot_if_id(task_id, &sym, side, &ord.order_id);
+                self.reconcile_closed_mm_order(task_id, &ord).await;
             }
         }
 
-        // 2. Reconcile against exchange open orders for this task so zero stray opening quotes survive!
+        // 2. Reconcile against exchange open orders for this task so zero stray owned quotes survive!
         let mut exchange_orders_clear = true;
         if !self.risk.dry_run {
             if let Some(v_arc) = self.venues.get(&cfg.primary_venue).cloned() {
@@ -913,7 +1172,10 @@ impl VolEngine {
                                 .unwrap_or(false)
                                 || o.client_order_id
                                     .as_deref()
-                                    .and_then(|c| self.owned_orders_by_cloid.get(&(cfg.primary_venue, c.to_string())))
+                                    .and_then(|c| {
+                                        self.owned_orders_by_cloid
+                                            .get(&(cfg.primary_venue, c.to_string()))
+                                    })
                                     .map(|ow| ow.task_id == task_id)
                                     .unwrap_or(false);
                             if owned_by_task {
@@ -924,11 +1186,32 @@ impl VolEngine {
                             exchange_orders_clear = false;
                             for o in lingering {
                                 if v_arc
-                                    .cancel_order(&o.symbol, &o.order_id, o.client_order_id.as_deref())
+                                    .cancel_order(
+                                        &o.symbol,
+                                        &o.order_id,
+                                        o.client_order_id.as_deref(),
+                                    )
                                     .await
                                     .is_ok()
                                 {
-                                    let _ = self.store.delete_tracked_order(cfg.primary_venue, &o.order_id);
+                                    let tracked = TrackedOrder {
+                                        venue: cfg.primary_venue,
+                                        symbol: o.symbol.clone(),
+                                        order_id: o.order_id.clone(),
+                                        client_order_id: o
+                                            .client_order_id
+                                            .clone()
+                                            .unwrap_or_default(),
+                                        side: o.side,
+                                        price: o.price,
+                                        qty: o.qty,
+                                        reduce_only: o.reduce_only,
+                                        is_hedge: false,
+                                        is_exit: o.reduce_only,
+                                        is_chase_maker: false,
+                                        placed_ts_ms: o.ts_ms,
+                                    };
+                                    self.reconcile_closed_mm_order(task_id, &tracked).await;
                                 }
                             }
                             // Re-verify once after sweep
@@ -964,101 +1247,28 @@ impl VolEngine {
             }
         }
 
-        // 2b. When flattening, verify ACTUAL exchange position (minus foreign & other-task positions)
-        //     before allowing Stopping -> Stopped so queued or delayed fills never slip through!
-        let mut exchange_pos_clear = true;
-        if should_flatten && !self.risk.dry_run {
-            if let Some(v_arc) = self.venues.get(&cfg.primary_venue).cloned() {
-                match v_arc.fetch_account_snapshot().await {
-                    Ok(snap) => {
-                        let mut check_syms: std::collections::HashSet<String> =
-                            cfg.canonical_symbols().into_iter().collect();
-                        if let Some(tr) = self.tasks.get(task_id) {
-                            for s in tr.mm_syms.keys() {
-                                check_syms.insert(canonical_symbol(s));
-                            }
-                        }
-                        // Other vol tasks' tracked open positions on this venue
-                        let mut other_vol_pos: std::collections::HashMap<String, f64> =
-                            std::collections::HashMap::new();
-                        for (other_id, otr) in &self.tasks {
-                            if other_id == task_id {
-                                continue;
-                            }
-                            if let Some(ref ac) = otr.active_cycle {
-                                if ac.cycle.primary_venue == cfg.primary_venue {
-                                    *other_vol_pos
-                                        .entry(canonical_symbol(&ac.cycle.symbol))
-                                        .or_insert(0.0) += ac.cycle.primary_open_qty();
-                                }
-                                if ac.cycle.hedge_venue == cfg.primary_venue {
-                                    *other_vol_pos
-                                        .entry(canonical_symbol(&ac.cycle.symbol))
-                                        .or_insert(0.0) += ac.cycle.hedge_open_qty();
-                                }
-                            }
-                            if otr.stored.config.primary_venue == cfg.primary_venue {
-                                for (s, m) in &otr.mm_syms {
-                                    *other_vol_pos.entry(canonical_symbol(s)).or_insert(0.0) +=
-                                        m.pos.qty;
-                                }
-                            }
-                        }
-                        for sym in check_syms {
-                            let dust = Self::qty_step_for(&self.specs, cfg.primary_venue, &sym);
-                            let ex_qty = snap
-                                .positions
-                                .iter()
-                                .find(|p| canonical_symbol(&p.symbol) == sym)
-                                .map(|p| p.qty)
-                                .unwrap_or(0.0);
-                            let foreign_q = self.guard.foreign_pos_qty(cfg.primary_venue, &sym);
-                            let other_q = other_vol_pos.get(&sym).copied().unwrap_or(0.0);
-                            let owned_live_qty = ex_qty - other_q - foreign_q;
-                            if owned_live_qty.abs() >= dust {
-                                exchange_pos_clear = false;
-                                // If local `mm.pos.qty` doesn't reflect this exchange fill yet:
-                                // wait 1 tick for queued WS Fill events; if still unaccounted on
-                                // a subsequent tick, send protective reduce-only IOC directly!
-                                let already_queued_flat =
-                                    to_flatten.iter().any(|(s, _, _)| canonical_symbol(s) == sym);
-                                if !already_queued_flat {
-                                    if let Some(tr) = self.tasks.get_mut(task_id) {
-                                        let mm = tr.mm_syms.entry(sym.clone()).or_default();
-                                        if mm.unaccounted_stop_seen
-                                            && (now - mm.last_flatten_ms >= 2_500 || self.sim_mode)
-                                        {
-                                            let close_side = if owned_live_qty > 0.0 {
-                                                Side::Sell
-                                            } else {
-                                                Side::Buy
-                                            };
-                                            mm.last_flatten_ms = now;
-                                            to_flatten.push((
-                                                sym.clone(),
-                                                close_side,
-                                                owned_live_qty.abs(),
-                                            ));
-                                        } else {
-                                            mm.unaccounted_stop_seen = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        warn!(
-                            "[vol-mm] [{}] account snapshot verify during stop failed: {}",
-                            task_id, e
-                        );
-                        exchange_pos_clear = false;
+        // 3. Collect ONLY confirmed task-owned positions (`mm.pos.qty` from reconciled fills /
+        //    open CycleRecords) to flatten when `stop_flatten / HaltedRisk` is requested.
+        //    Never infer ownership by subtracting cached `foreign_pos_qty` from live net position!
+        let mut to_flatten: Vec<(String, Side, f64)> = Vec::new();
+        if should_flatten {
+            if let Some(tr) = self.tasks.get_mut(task_id) {
+                for (sym, mm) in &mut tr.mm_syms {
+                    let dust = Self::qty_step_for(&self.specs, cfg.primary_venue, sym);
+                    if mm.has_open_pos(dust) && (now - mm.last_flatten_ms >= 2_500 || self.sim_mode) {
+                        let close_side = if mm.pos.qty > 0.0 {
+                            Side::Sell
+                        } else {
+                            Side::Buy
+                        };
+                        mm.last_flatten_ms = now;
+                        to_flatten.push((sym.clone(), close_side, mm.pos.qty.abs()));
                     }
                 }
             }
         }
 
-        // 3. Flatten inventory ONLY when stop_flatten / HaltedRisk is requested!
+        // 4. Execute reduce-only IOC flatten for confirmed task-owned inventory.
         for (sym, side, qty) in &to_flatten {
             let spec = self.specs.read().get(&(cfg.primary_venue, sym.clone())).cloned();
             let bbo = self.bbos.read().get(&(cfg.primary_venue, sym.clone())).copied();
@@ -1078,10 +1288,10 @@ impl VolEngine {
             }
         }
 
-        // 4. Transition Stopping -> Stopped ONLY after ALL orders are confirmed cleared
-        //    (and when should_flatten, BOTH local & exchange positions are confirmed flat)!
+        // 5. Transition Stopping -> Stopped ONLY after ALL resting orders are confirmed cleared,
+        //    ALL closed/IOC orders have confirmed fills (`pending_confirm_orders` empty),
+        //    and (when `should_flatten`) confirmed task-owned inventory is flat!
         let ready_to_stop = exchange_orders_clear
-            && exchange_pos_clear
             && to_flatten.is_empty()
             && self
                 .tasks
@@ -1089,7 +1299,9 @@ impl VolEngine {
                 .map(|tr| {
                     tr.mm_syms.iter().all(|(sym, mm)| {
                         let dust = Self::qty_step_for(&self.specs, cfg.primary_venue, sym);
-                        let orders_gone = mm.bid_order.is_none() && mm.ask_order.is_none();
+                        let orders_gone = mm.bid_order.is_none()
+                            && mm.ask_order.is_none()
+                            && mm.pending_confirm_orders.is_empty();
                         let pos_ok = !should_flatten || !mm.has_open_pos(dust);
                         orders_gone && pos_ok
                     })
@@ -1126,14 +1338,9 @@ impl VolEngine {
         }
         for (sym, is_bid, o) in cancels {
             if self.cancel_tracked_order(&o).await {
-                if let Some(tr) = self.tasks.get_mut(task_id) {
-                    if let Some(mm) = tr.mm_syms.get_mut(&sym) {
-                        let slot = if is_bid { &mut mm.bid_order } else { &mut mm.ask_order };
-                        if slot.as_ref().map(|cur| cur.order_id == o.order_id).unwrap_or(false) {
-                            *slot = None;
-                        }
-                    }
-                }
+                let side = if is_bid { Side::Buy } else { Side::Sell };
+                self.clear_mm_order_slot_if_id(task_id, &sym, side, &o.order_id);
+                self.reconcile_closed_mm_order(task_id, &o).await;
             }
         }
     }
