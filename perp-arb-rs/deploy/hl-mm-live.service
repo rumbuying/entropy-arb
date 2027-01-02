@@ -1,0 +1,21 @@
+[Unit]
+Description=hl-mm Goal B Isolated Live Pure-Maker Engine (io-grid + quota-safe alt-spike)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/code/entropy/perp-arb-rs
+ExecStart=/root/code/entropy/perp-arb-rs/target/release/hl-mm --live --config /root/code/entropy/perp-arb-rs/config/mm-live.toml --env-file /root/code/entropy/perp-arb-rs/.env.mm-live
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+KillSignal=SIGINT
+StandardOutput=append:/root/code/entropy/perp-arb-rs/logs/mm-live/run.log
+StandardError=append:/root/code/entropy/perp-arb-rs/logs/mm-live/run.log
+Environment=RUST_LOG=info,hyper=warn,reqwest=warn,rustls=warn
+LimitNOFILE=65536
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

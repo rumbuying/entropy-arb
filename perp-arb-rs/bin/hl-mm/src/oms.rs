@@ -57,13 +57,26 @@ impl LiveRestingOrder {
 pub struct LiveOrders {
     pub bid: Option<LiveRestingOrder>,
     pub ask: Option<LiveRestingOrder>,
+    /// Optional outer passive grid rungs beyond L0 (`bid`/`ask`) for multi-level `io-grid` Live OMS.
+    pub extra_bids: Vec<LiveRestingOrder>,
+    pub extra_asks: Vec<LiveRestingOrder>,
     pub last_action_ms: i64,
     pub needs_reconcile: bool,
 }
 
 impl LiveOrders {
     pub fn has_any(&self) -> bool {
-        self.bid.is_some() || self.ask.is_some()
+        self.bid.is_some()
+            || self.ask.is_some()
+            || !self.extra_bids.is_empty()
+            || !self.extra_asks.is_empty()
+    }
+
+    pub fn has_any_side(&self, side: Side) -> bool {
+        match side {
+            Side::Buy => self.bid.is_some() || !self.extra_bids.is_empty(),
+            Side::Sell => self.ask.is_some() || !self.extra_asks.is_empty(),
+        }
     }
 
     pub fn has_pending_cancel(&self) -> bool {
@@ -76,6 +89,14 @@ impl LiveOrders {
                 .as_ref()
                 .map(|o| o.status == LiveSlotStatus::Canceling)
                 .unwrap_or(false)
+            || self
+                .extra_bids
+                .iter()
+                .any(|o| o.status == LiveSlotStatus::Canceling)
+            || self
+                .extra_asks
+                .iter()
+                .any(|o| o.status == LiveSlotStatus::Canceling)
     }
 
     #[allow(dead_code)]
@@ -93,8 +114,23 @@ impl LiveOrders {
         }
     }
 
+    pub fn extras(&self, side: Side) -> &[LiveRestingOrder] {
+        match side {
+            Side::Buy => &self.extra_bids,
+            Side::Sell => &self.extra_asks,
+        }
+    }
+
+    pub fn extras_mut(&mut self, side: Side) -> &mut Vec<LiveRestingOrder> {
+        match side {
+            Side::Buy => &mut self.extra_bids,
+            Side::Sell => &mut self.extra_asks,
+        }
+    }
+
     /// Mark an open order as `Canceling` WITHOUT deleting the local record before exchange confirmation.
     /// Returns `Some((order_id, cloid))` if a cancel request should be dispatched.
+    #[allow(dead_code)]
     pub fn begin_cancel(
         &mut self,
         side: Side,
@@ -110,7 +146,66 @@ impl LiveOrders {
         Some((ord.order_id.clone(), ord.cloid.clone()))
     }
 
-    /// Process exchange cancel outcome:
+    /// Mark L0 and/or all outer grid orders on `side` as `Canceling`, returning `(order_id, cloid)` items to cancel.
+    pub fn begin_cancel_all_side(
+        &mut self,
+        side: Side,
+        include_l0: bool,
+        include_extras: bool,
+        now_ms: i64,
+        retry_after_ms: i64,
+    ) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if include_l0 {
+            if let Some(ord) = self.slot_mut(side).as_mut() {
+                if ord.status != LiveSlotStatus::Canceling
+                    || now_ms - ord.cancel_sent_ms >= retry_after_ms
+                {
+                    ord.status = LiveSlotStatus::Canceling;
+                    ord.cancel_sent_ms = now_ms;
+                    out.push((ord.order_id.clone(), ord.cloid.clone()));
+                }
+            }
+        }
+        if include_extras {
+            for ord in self.extras_mut(side).iter_mut() {
+                if ord.status != LiveSlotStatus::Canceling
+                    || now_ms - ord.cancel_sent_ms >= retry_after_ms
+                {
+                    ord.status = LiveSlotStatus::Canceling;
+                    ord.cancel_sent_ms = now_ms;
+                    out.push((ord.order_id.clone(), ord.cloid.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Mark specific outer rung indices on `side` as `Canceling` for selective grid diff cancels.
+    pub fn begin_cancel_extra_indices(
+        &mut self,
+        side: Side,
+        indices: &[usize],
+        now_ms: i64,
+        retry_after_ms: i64,
+    ) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let extras = self.extras_mut(side);
+        for &idx in indices {
+            if let Some(ord) = extras.get_mut(idx) {
+                if ord.status != LiveSlotStatus::Canceling
+                    || now_ms - ord.cancel_sent_ms >= retry_after_ms
+                {
+                    ord.status = LiveSlotStatus::Canceling;
+                    ord.cancel_sent_ms = now_ms;
+                    out.push((ord.order_id.clone(), ord.cloid.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Process exchange cancel outcome across L0 or outer grid rungs:
     /// - `Ok(())`: exchange confirmed canceled (or already absent) -> remove slot cleanly.
     /// - `Err(_)`: keep slot in `Canceling` and set `needs_reconcile = true` so watchdog verifies truth!
     pub fn on_cancel_ack(
@@ -120,75 +215,131 @@ impl LiveOrders {
         cloid: &str,
         result: Result<(), &str>,
     ) {
-        let slot = self.slot_mut(side);
-        let matches = slot
-            .as_ref()
+        let matches_l0 = self
+            .slot(side)
             .map(|o| o.matches_id(order_id, cloid))
             .unwrap_or(false);
-        if !matches {
+        if matches_l0 {
+            let slot = self.slot_mut(side);
+            match result {
+                Ok(()) => {
+                    *slot = None;
+                }
+                Err(_) => {
+                    if let Some(o) = slot.as_mut() {
+                        o.status = LiveSlotStatus::Canceling;
+                    }
+                    self.needs_reconcile = true;
+                }
+            }
             return;
         }
-        match result {
-            Ok(()) => {
-                *slot = None;
-            }
-            Err(_) => {
-                if let Some(o) = slot.as_mut() {
-                    o.status = LiveSlotStatus::Canceling;
+        let pos_opt = self
+            .extras(side)
+            .iter()
+            .position(|o| o.matches_id(order_id, cloid));
+        if let Some(idx) = pos_opt {
+            match result {
+                Ok(()) => {
+                    self.extras_mut(side).remove(idx);
                 }
-                self.needs_reconcile = true;
+                Err(_) => {
+                    if let Some(o) = self.extras_mut(side).get_mut(idx) {
+                        o.status = LiveSlotStatus::Canceling;
+                    }
+                    self.needs_reconcile = true;
+                }
             }
         }
     }
 
-    /// Apply a fill by `order_id / cloid` with exact partial-fill `rem_qty` tracking!
+    /// Apply a fill by `order_id / cloid` with exact partial-fill `rem_qty` tracking across L0 & outer rungs!
     /// Never wipes a partially filled resting order! Handles late fills arriving while `Canceling`.
     /// Returns `true` if the order matched locally (`false` triggers an async reconcile flag).
     pub fn apply_fill_event(&mut self, fill: &FillEvent, min_base: f64) -> bool {
         let fill_qty = fill.qty_delta.abs();
-        let slot = self.slot_mut(fill.side);
-        if let Some(ord) = slot.as_mut() {
+        let eps = (min_base * 0.5).max(1e-10);
+        if let Some(ord) = self.slot_mut(fill.side).as_mut() {
             if ord.matches_id(&fill.order_id, &fill.client_order_id) {
                 ord.filled_qty += fill_qty;
                 ord.rem_qty = (ord.rem_qty - fill_qty).max(0.0);
                 if ord.order_id.is_empty() && !fill.order_id.is_empty() {
                     ord.order_id = fill.order_id.clone();
                 }
-                if ord.rem_qty <= (min_base * 0.5).max(1e-10) {
-                    *slot = None;
+                if ord.rem_qty <= eps {
+                    *self.slot_mut(fill.side) = None;
                 }
                 return true;
             }
+        }
+        if let Some(idx) = self
+            .extras(fill.side)
+            .iter()
+            .position(|o| o.matches_id(&fill.order_id, &fill.client_order_id))
+        {
+            let extras = self.extras_mut(fill.side);
+            let ord = &mut extras[idx];
+            ord.filled_qty += fill_qty;
+            ord.rem_qty = (ord.rem_qty - fill_qty).max(0.0);
+            if ord.order_id.is_empty() && !fill.order_id.is_empty() {
+                ord.order_id = fill.order_id.clone();
+            }
+            if ord.rem_qty <= eps {
+                extras.remove(idx);
+            }
+            return true;
+        }
+        if self.has_any_side(fill.side) {
             // Different order id on same side (late fill from previous order / orphan): flag reconcile
             self.needs_reconcile = true;
-            return false;
         }
-        // Fill arrived when no local resting order existed (late cancel race / orphan)
         false
     }
 
-    /// Apply an order status update by `order_id / cloid` with remaining qty sync.
+    /// Apply an order status update by `order_id / cloid` with remaining qty sync across L0 & outer rungs.
     pub fn apply_order_update(&mut self, ou: &OrderUpdateEvent, min_base: f64) {
-        let slot = self.slot_mut(ou.side);
-        let Some(ord) = slot.as_mut() else {
-            return;
-        };
-        if !ord.matches_id(&ou.order_id, &ou.client_order_id) {
-            return;
+        let eps = (min_base * 0.5).max(1e-10);
+        if let Some(ord) = self.slot_mut(ou.side).as_mut() {
+            if ord.matches_id(&ou.order_id, &ou.client_order_id) {
+                if ord.order_id.is_empty() && !ou.order_id.is_empty() {
+                    ord.order_id = ou.order_id.clone();
+                }
+                if ou.status.is_terminal() {
+                    *self.slot_mut(ou.side) = None;
+                    return;
+                }
+                if ou.orig_qty > 0.0 {
+                    ord.orig_qty = ou.orig_qty;
+                    ord.filled_qty = ou.filled_qty.max(ord.filled_qty);
+                    ord.rem_qty = (ord.orig_qty - ord.filled_qty).max(0.0);
+                    if ord.rem_qty <= eps {
+                        *self.slot_mut(ou.side) = None;
+                    }
+                }
+                return;
+            }
         }
-        if ord.order_id.is_empty() && !ou.order_id.is_empty() {
-            ord.order_id = ou.order_id.clone();
-        }
-        if ou.status.is_terminal() {
-            *slot = None;
-            return;
-        }
-        if ou.orig_qty > 0.0 {
-            ord.orig_qty = ou.orig_qty;
-            ord.filled_qty = ou.filled_qty.max(ord.filled_qty);
-            ord.rem_qty = (ord.orig_qty - ord.filled_qty).max(0.0);
-            if ord.rem_qty <= (min_base * 0.5).max(1e-10) {
-                *slot = None;
+        if let Some(idx) = self
+            .extras(ou.side)
+            .iter()
+            .position(|o| o.matches_id(&ou.order_id, &ou.client_order_id))
+        {
+            let extras = self.extras_mut(ou.side);
+            if ou.status.is_terminal() {
+                extras.remove(idx);
+                return;
+            }
+            let ord = &mut extras[idx];
+            if ord.order_id.is_empty() && !ou.order_id.is_empty() {
+                ord.order_id = ou.order_id.clone();
+            }
+            if ou.orig_qty > 0.0 {
+                ord.orig_qty = ou.orig_qty;
+                ord.filled_qty = ou.filled_qty.max(ord.filled_qty);
+                ord.rem_qty = (ord.orig_qty - ord.filled_qty).max(0.0);
+                if ord.rem_qty <= eps {
+                    extras.remove(idx);
+                }
             }
         }
     }
@@ -245,6 +396,9 @@ impl VenueHealth {
 pub struct LiveOmsGuard {
     pub deduper: FillDeduper,
     pub venues: HashMap<VenueId, VenueHealth>,
+    /// Per-(venue, symbol) max simultaneous open orders allowed per side (`1` for single-level tracks;
+    /// `grid_levels` for multi-level `io-grid` tracks so restart reconcile restores all rungs cleanly).
+    pub max_levels_per_side: HashMap<(VenueId, String), usize>,
 }
 
 impl Default for LiveOmsGuard {
@@ -252,6 +406,7 @@ impl Default for LiveOmsGuard {
         Self {
             deduper: FillDeduper::new(4096),
             venues: HashMap::new(),
+            max_levels_per_side: HashMap::new(),
         }
     }
 }
@@ -384,9 +539,22 @@ impl LiveOmsGuard {
         Ok(())
     }
 
+    pub fn set_symbol_max_levels(&mut self, venue: VenueId, symbol: &str, max_levels: usize) {
+        self.max_levels_per_side
+            .insert((venue, symbol.to_uppercase()), max_levels.max(1));
+    }
+
+    pub fn symbol_max_levels(&self, venue: VenueId, symbol: &str) -> usize {
+        self.max_levels_per_side
+            .get(&(venue, symbol.to_uppercase()))
+            .copied()
+            .unwrap_or(1)
+    }
+
     /// Lightweight order-only reconcile: rebuilds `live_orders` from authoritative `frontendOpenOrders`
     /// WITHOUT touching `ledger.qty` (eliminating WS fill vs REST position double-count races on
     /// routine ALO `WouldCross` / cancel-retry order checks!).
+    /// Supports both single-slot tracks (`max_levels = 1`) and multi-level `io-grid` (`max_levels > 1`).
     pub fn apply_open_orders_reconcile(
         &mut self,
         venue: VenueId,
@@ -400,23 +568,45 @@ impl LiveOmsGuard {
             let lo = live_orders.entry(k).or_default();
             lo.bid = None;
             lo.ask = None;
+            lo.extra_bids.clear();
+            lo.extra_asks.clear();
             lo.needs_reconcile = false;
         }
+        // Group managed open orders by (symbol, side) and sort best-to-worst (reduce_only first!)
+        let mut grouped: HashMap<(String, Side), Vec<&HlOpenOrder>> = HashMap::new();
         for oo in open_orders {
             let su = oo.symbol.to_uppercase();
             if !managed_symbols.contains(&su) {
                 continue;
             }
+            grouped.entry((su, oo.side)).or_default().push(oo);
+        }
+        for ((su, side), mut list) in grouped {
+            list.sort_by(|a, b| {
+                // Prioritize reduce_only into L0, then best price (highest Bid / lowest Ask)
+                b.reduce_only.cmp(&a.reduce_only).then_with(|| match side {
+                    Side::Buy => b
+                        .price
+                        .partial_cmp(&a.price)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                    Side::Sell => a
+                        .price
+                        .partial_cmp(&b.price)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                })
+            });
+            let max_lvls = self.symbol_max_levels(venue, &su);
             let k = format!("{}:{}", venue, su);
             let lo = live_orders.entry(k).or_default();
-            let slot = lo.slot_mut(oo.side);
-            if slot.is_some() {
-                rep.orphan_orders_to_cancel.push((
-                    su,
-                    oo.order_id.clone(),
-                    oo.cloid.clone(),
-                ));
-            } else {
+            for (idx, oo) in list.into_iter().enumerate() {
+                if idx >= max_lvls {
+                    rep.orphan_orders_to_cancel.push((
+                        su.clone(),
+                        oo.order_id.clone(),
+                        oo.cloid.clone(),
+                    ));
+                    continue;
+                }
                 let mut rec = LiveRestingOrder::new_open(
                     oo.order_id.clone(),
                     oo.cloid.clone(),
@@ -427,7 +617,11 @@ impl LiveOmsGuard {
                 );
                 rec.rem_qty = oo.qty;
                 rec.filled_qty = (rec.orig_qty - rec.rem_qty).max(0.0);
-                *slot = Some(rec);
+                if idx == 0 {
+                    *lo.slot_mut(side) = Some(rec);
+                } else {
+                    lo.extras_mut(side).push(rec);
+                }
                 rep.orders_restored += 1;
             }
         }
@@ -701,5 +895,64 @@ mod tests {
         assert!((nvda_ask.rem_qty - 1.0).abs() < 1e-9);
         assert!((nvda_ask.filled_qty - 0.25).abs() < 1e-9);
         assert!(guard.is_pair_allowed(VenueId::EntropyIo, Some(VenueId::HlXyz)).is_ok());
+    }
+
+    #[test]
+    fn test_multi_level_io_grid_reconcile_fills_and_cancel_acks() {
+        let mut guard = LiveOmsGuard::default();
+        guard.register_venue(VenueId::EntropyIo, true);
+        guard.set_symbol_max_levels(VenueId::EntropyIo, "PRL", 3);
+        let managed: HashSet<String> = ["PRL".to_string()].into_iter().collect();
+
+        // 4 resting bids on exchange (unsorted) when max_levels=3 -> best 3 restored, worst 1 flagged orphan!
+        let open_orders = vec![
+            HlOpenOrder { symbol: "PRL".into(), order_id: "b4".into(), cloid: "0xb4".into(), side: Side::Buy, price: 94.0, qty: 0.5, orig_qty: 0.5, reduce_only: false },
+            HlOpenOrder { symbol: "PRL".into(), order_id: "b2".into(), cloid: "0xb2".into(), side: Side::Buy, price: 98.0, qty: 0.5, orig_qty: 0.5, reduce_only: false },
+            HlOpenOrder { symbol: "PRL".into(), order_id: "b1".into(), cloid: "0xb1".into(), side: Side::Buy, price: 99.0, qty: 0.5, orig_qty: 0.5, reduce_only: false },
+            HlOpenOrder { symbol: "PRL".into(), order_id: "b3".into(), cloid: "0xb3".into(), side: Side::Buy, price: 96.0, qty: 0.5, orig_qty: 0.5, reduce_only: false },
+        ];
+        let mut live_orders = HashMap::new();
+        let rep = guard.apply_open_orders_reconcile(
+            VenueId::EntropyIo,
+            &managed,
+            &open_orders,
+            &mut live_orders,
+        );
+        assert_eq!(rep.orders_restored, 3);
+        assert_eq!(rep.orphan_orders_to_cancel.len(), 1);
+        assert_eq!(rep.orphan_orders_to_cancel[0].1, "b4");
+
+        let lo = live_orders.get_mut("entropy-io:PRL").unwrap();
+        assert_eq!(lo.bid.as_ref().unwrap().order_id, "b1");
+        assert_eq!(lo.extra_bids.len(), 2);
+        assert_eq!(lo.extra_bids[0].order_id, "b2");
+        assert_eq!(lo.extra_bids[1].order_id, "b3");
+
+        // Partial & full fill on outer rung b3 must leave L0 (b1) and b2 intact!
+        let f_part = mk_fill("b3", "0xb3", "tf1", Side::Buy, 0.2);
+        assert!(lo.apply_fill_event(&f_part, 0.01));
+        assert!((lo.extra_bids[1].rem_qty - 0.3).abs() < 1e-9);
+        assert_eq!(lo.bid.as_ref().unwrap().order_id, "b1");
+
+        let f_done = mk_fill("b3", "0xb3", "tf2", Side::Buy, 0.3);
+        assert!(lo.apply_fill_event(&f_done, 0.01));
+        assert_eq!(lo.extra_bids.len(), 1);
+        assert_eq!(lo.extra_bids[0].order_id, "b2");
+
+        // Begin cancel all on Buy cancels BOTH L0 (b1) and outer rung (b2)
+        let items = lo.begin_cancel_all_side(Side::Buy, true, true, 1000, 1200);
+        assert_eq!(items.len(), 2);
+        assert!(lo.has_pending_cancel());
+
+        // Failed ack on b2 keeps it in Canceling + sets needs_reconcile
+        lo.on_cancel_ack(Side::Buy, "b2", "0xb2", Err("timeout"));
+        assert!(lo.needs_reconcile);
+        assert_eq!(lo.extra_bids.len(), 1);
+        // Success ack on b1 clears L0, retry success on b2 clears outer rung
+        lo.on_cancel_ack(Side::Buy, "b1", "0xb1", Ok(()));
+        assert!(lo.bid.is_none());
+        lo.on_cancel_ack(Side::Buy, "b2", "0xb2", Ok(()));
+        assert!(lo.extra_bids.is_empty());
+        assert!(!lo.has_any_side(Side::Buy));
     }
 }

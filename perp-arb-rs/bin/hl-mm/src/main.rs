@@ -42,6 +42,9 @@ use tracing::{error, info, warn};
 struct Args {
     #[arg(long, default_value = "config/mm.toml")]
     config: PathBuf,
+    /// Optional dedicated env file loaded BEFORE default `.env` (for isolated --live MM wallet)
+    #[arg(long)]
+    env_file: Option<PathBuf>,
     /// Enable LIVE trading (requires isolated MM_HL_PRIVATE_KEY & MM_HL_ACCOUNT_ADDRESS)
     #[arg(long, default_value_t = false)]
     live: bool,
@@ -102,31 +105,25 @@ fn adapter_for_venue<'a>(
     }
 }
 
-/// Cancel resting live orders on a single symbol with explicit exchange confirmation tracking.
-/// Supports both `cloid` batch cancel AND `oid` fallback for restored orders without a `cloid`.
+/// Cancel resting live orders on a single symbol (L0 and/or outer grid rungs) with explicit
+/// exchange confirmation tracking. Supports both `cloid` batch cancel AND `oid` fallback.
 /// NEVER drops a local resting order unless the exchange confirms cancellation!
-async fn cancel_live_sides(
+async fn cancel_live_items(
     adp: &HyperliquidAdapter,
     sym: &str,
     lo: &mut LiveOrders,
-    cancel_bid: bool,
-    cancel_ask: bool,
+    items: Vec<(Side, String, String)>,
     now: i64,
 ) -> (bool, bool) {
     let mut cloid_items: Vec<(Side, String, String, String)> = Vec::new();
     let mut oid_only_items: Vec<(Side, String, String)> = Vec::new();
-    for (side, want) in [(Side::Buy, cancel_bid), (Side::Sell, cancel_ask)] {
-        if !want {
-            continue;
-        }
-        if let Some((oid, cloid)) = lo.begin_cancel(side, now, 1200) {
-            if !cloid.is_empty() {
-                cloid_items.push((side, sym.to_string(), oid, cloid));
-            } else if !oid.is_empty() {
-                oid_only_items.push((side, sym.to_string(), oid));
-            } else {
-                lo.needs_reconcile = true;
-            }
+    for (side, oid, cloid) in items {
+        if !cloid.is_empty() {
+            cloid_items.push((side, sym.to_string(), oid, cloid));
+        } else if !oid.is_empty() {
+            oid_only_items.push((side, sym.to_string(), oid));
+        } else {
+            lo.needs_reconcile = true;
         }
     }
     if cloid_items.is_empty() && oid_only_items.is_empty() {
@@ -176,6 +173,27 @@ async fn cancel_live_sides(
     (true, all_ok)
 }
 
+/// Cancel ALL resting live orders (L0 + outer grid rungs) on requested sides for a symbol.
+async fn cancel_live_sides(
+    adp: &HyperliquidAdapter,
+    sym: &str,
+    lo: &mut LiveOrders,
+    cancel_bid: bool,
+    cancel_ask: bool,
+    now: i64,
+) -> (bool, bool) {
+    let mut items: Vec<(Side, String, String)> = Vec::new();
+    for (side, want) in [(Side::Buy, cancel_bid), (Side::Sell, cancel_ask)] {
+        if !want {
+            continue;
+        }
+        for (oid, cloid) in lo.begin_cancel_all_side(side, true, true, now, 1200) {
+            items.push((side, oid, cloid));
+        }
+    }
+    cancel_live_items(adp, sym, lo, items, now).await
+}
+
 /// Cancel ALL resting open orders for our managed symbols on `venue` and verify 0 remain via
 /// `frontendOpenOrders` (never touches unmanaged symbols belonging to other bots!).
 async fn emergency_cancel_managed_on_venue(
@@ -190,8 +208,8 @@ async fn emergency_cancel_managed_on_venue(
     for sym in managed_syms {
         let k = sym_key(venue, sym);
         if let Some(lo) = live_orders.get_mut(&k) {
-            let has_b = lo.bid.is_some();
-            let has_a = lo.ask.is_some();
+            let has_b = lo.has_any_side(Side::Buy);
+            let has_a = lo.has_any_side(Side::Sell);
             if has_b || has_a {
                 let (_, ok) = cancel_live_sides(adp, sym, lo, has_b, has_a, now).await;
                 if !ok {
@@ -284,7 +302,7 @@ async fn reconcile_live_venue(
     ledgers: &mut HashMap<String, SymbolLedger>,
     live_orders: &mut HashMap<String, LiveOrders>,
     now: i64,
-) -> Result<f64> {
+) -> Result<(f64, f64)> {
     let snap_start_us = now_us();
     let snap = adp.fetch_account_snapshot().await?;
     let oo = adp.fetch_open_orders().await?;
@@ -319,19 +337,69 @@ async fn reconcile_live_venue(
             }
         }
     }
+    let mut restored_upnl = 0.0f64;
+    for p in &snap.positions {
+        let su = p.symbol.to_uppercase();
+        if managed_syms.contains(&su) && p.size.abs() > 1e-12 {
+            restored_upnl += p.unrealized_pnl.unwrap_or(0.0);
+        }
+    }
     info!(
-        "[hl-mm] LIVE reconciled {} | equity=${:.2} | positions_restored={} | orders_restored={} | duplicates_canceled={}",
+        "[hl-mm] LIVE reconciled {} | equity=${:.2} (restored_upnl=${:+.2}) | positions_restored={} | orders_restored={} | duplicates_canceled={}",
         venue,
         snap.equity_usd,
+        restored_upnl,
         rep.positions_restored,
         rep.orders_restored,
         rep.orphan_orders_to_cancel.len(),
     );
-    Ok(snap.equity_usd)
+    Ok((snap.equity_usd, restored_upnl))
+}
+
+/// Recover persistent live initial capital & CST day-start equity from `equity.jsonl` so restarts
+/// never reset cumulative/daily PnL baselines on `/mm/`.
+fn load_live_equity_baselines(equity_path: &Path, today_cst_key: &str) -> (Option<f64>, Option<f64>) {
+    let Ok(text) = std::fs::read_to_string(equity_path) else {
+        return (None, None);
+    };
+    let mut first_eq: Option<f64> = None;
+    let mut prev_day_close: Option<f64> = None;
+    let mut today_first: Option<f64> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v.get("mode").and_then(|x| x.as_str()) != Some("live") {
+            continue;
+        }
+        let eq = v.get("equity_usd").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let ts = v.get("ts_ms").and_then(|x| x.as_i64()).unwrap_or(0);
+        if eq <= 10.0 || ts <= 0 {
+            continue;
+        }
+        if first_eq.is_none() {
+            first_eq = Some(eq);
+        }
+        let d = cst_day_key(ts);
+        if d.as_str() < today_cst_key {
+            prev_day_close = Some(eq);
+        } else if d == today_cst_key && today_first.is_none() {
+            today_first = Some(eq);
+        }
+    }
+    (first_eq, prev_day_close.or(today_first))
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let args = Args::parse();
+    if let Some(ref ef) = args.env_file {
+        let _ = dotenvy::from_path(ef);
+    }
     let _ = dotenvy::from_path("/root/code/entropy/.env");
     let _ = dotenvy::dotenv();
 
@@ -342,7 +410,6 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let args = Args::parse();
     let cfg = MmConfig::load(&args.config)?;
 
     if let Some(tape_path) = &args.replay {
@@ -407,23 +474,22 @@ async fn main() -> Result<()> {
     let (market_tx, mut market_rx) = mpsc::unbounded_channel::<MarketEvent>();
     let (private_tx, mut private_rx) = mpsc::unbounded_channel::<PrivateEvent>();
 
-    // Multi-venue & multi-level Shadow-only tracks (strictly disabled in --live):
-    // - Arcus / Bulk: read-only isolation from co-located live `arb-bot`.
-    // - io_grid: multi-level grid requires multi-order Live OMS before enabling in --live.
-    let enable_io_grid_shadow = !is_live && cfg.track_io_grid.enabled && !cfg.track_io_grid.symbols.is_empty();
+    // Multi-level `io_grid` is supported in BOTH Shadow AND Live (multi-order Live OMS);
+    // Arcus / Bulk remain strictly Shadow-only (read-only isolation from co-located live `arb-bot`).
+    let enable_io_grid = cfg.track_io_grid.enabled && !cfg.track_io_grid.symbols.is_empty();
     let enable_arcus_shadow = !is_live && cfg.track_arcus.enabled && !cfg.track_arcus.symbols.is_empty();
     let enable_bulk_shadow = !is_live && cfg.track_bulk.enabled && !cfg.track_bulk.symbols.is_empty();
-    if is_live && (cfg.track_io_grid.enabled || cfg.track_arcus.enabled || cfg.track_bulk.enabled) {
-        warn!("[hl-mm] ignoring track_io_grid/track_arcus/track_bulk in --live mode (Shadow-only tracks)");
+    if is_live && (cfg.track_arcus.enabled || cfg.track_bulk.enabled) {
+        warn!("[hl-mm] ignoring track_arcus/track_bulk in --live mode (Shadow-only tracks)");
     }
 
     // Instantiate adapters (ensure exactly ONE enabled HL maker adapter reports unified Spot USDC equity
     // so disabling track_io does not cause `--live` boot to see equity == 0 on a Unified Account!)
-    let io_reports_spot = cfg.track_io.enabled || enable_io_grid_shadow;
+    let io_reports_spot = cfg.track_io.enabled || enable_io_grid;
     let hlm_reports_spot = !io_reports_spot && cfg.track_alt.enabled;
     let xyz_reports_spot = !io_reports_spot && !hlm_reports_spot && cfg.track_xyz.enabled;
 
-    let io_adapter = if cfg.track_io.enabled || enable_io_grid_shadow {
+    let io_adapter = if cfg.track_io.enabled || enable_io_grid {
         Some(Arc::new(
             HyperliquidAdapter::new(
                 VenueId::EntropyIo,
@@ -553,7 +619,7 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        if enable_io_grid_shadow {
+        if enable_io_grid {
             for s in &cfg.track_io_grid.symbols {
                 let su = s.to_uppercase();
                 if io_seen.insert(su.clone()) {
@@ -603,7 +669,7 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        if enable_io_grid_shadow {
+        if enable_io_grid {
             for sym in &cfg.track_io_grid.symbols {
                 let su = sym.to_uppercase();
                 let k = sym_key(VenueId::EntropyIo, &su);
@@ -928,17 +994,32 @@ async fn main() -> Result<()> {
         signals.insert(meta.key.clone(), SymbolSignalState::default());
         shadow_orders.insert(meta.key.clone(), ShadowOrders::default());
         live_orders.insert(meta.key.clone(), LiveOrders::default());
+        if meta.track == TrackKind::IoGrid {
+            oms_guard.set_symbol_max_levels(
+                meta.maker_venue,
+                &meta.symbol,
+                cfg.track_io_grid.grid_levels.max(1),
+            );
+        }
     }
 
     // Strict LIVE boot reconciliation: MUST succeed fetching equity + positions + openOrders
     // across every enabled maker venue (NEVER fall back to shadow_capital_usd on error!).
-    let mut start_capital = cfg.general.shadow_capital_usd;
+    let state_path = PathBuf::from(&cfg.general.state_path);
+    let fills_path = PathBuf::from(&cfg.general.fills_path);
+    let equity_path = PathBuf::from(&cfg.general.equity_path);
+    let mut cur_day = cst_day_key(started_ts_ms);
+
+    let mut initial_capital = cfg.general.shadow_capital_usd;
+    let mut equity_cash_base = cfg.general.shadow_capital_usd;
+    let mut day_start_equity = cfg.general.shadow_capital_usd;
     if is_live {
         let mut live_eq = 0.0f64;
+        let mut live_restored_upnl = 0.0f64;
         for (&venue, syms) in &managed_syms_by_venue {
             let adp = adapter_for_venue(venue, &io_adapter, &hl_main_adapter, &xyz_adapter)
                 .ok_or_else(|| anyhow!("Missing adapter for live maker venue {}", venue))?;
-            let eq = reconcile_live_venue(
+            let (eq, upnl) = reconcile_live_venue(
                 venue,
                 adp,
                 syms,
@@ -950,6 +1031,7 @@ async fn main() -> Result<()> {
             .await
             .map_err(|e| anyhow!("Refusing --live boot: reconcile failed on {}: {:#}", venue, e))?;
             live_eq += eq;
+            live_restored_upnl += upnl;
         }
         if live_eq <= 0.0 {
             return Err(anyhow!(
@@ -957,8 +1039,16 @@ async fn main() -> Result<()> {
                 live_eq
             ));
         }
-        start_capital = live_eq;
-        info!("[hl-mm] LIVE boot reconciliation PASSED | equity=${:.2}", start_capital);
+        // Subtract restored open positions' unrealized PnL from cash basis so `equity_cash_base + tot_upnl`
+        // equals true exchange equity without double-counting pre-restart unrealized PnL!
+        equity_cash_base = live_eq - live_restored_upnl;
+        let (hist_init_cap, hist_day_open) = load_live_equity_baselines(&equity_path, &cur_day);
+        initial_capital = hist_init_cap.unwrap_or(live_eq);
+        day_start_equity = hist_day_open.unwrap_or(live_eq);
+        info!(
+            "[hl-mm] LIVE boot reconciliation PASSED | live_eq=${:.2} cash_base=${:.2} init_cap=${:.2} day_open=${:.2}",
+            live_eq, equity_cash_base, initial_capital, day_start_equity
+        );
     }
 
     // Spawn WS streams
@@ -1009,16 +1099,10 @@ async fn main() -> Result<()> {
 
     let mut markouts = MarkoutTracker::default();
     let mut quota = QuotaState::default();
-    let mut peak_net_pnl_usd = 0.0f64;
+    let mut peak_equity_usd = equity_cash_base.max(initial_capital);
     let mut max_drawdown_usd = 0.0f64;
-    let mut cur_day = cst_day_key(started_ts_ms);
-    let mut day_start_net_pnl_usd = 0.0f64;
     let mut daily_halted = false;
     let mut halt_reason: Option<String> = None;
-
-    let state_path = PathBuf::from(&cfg.general.state_path);
-    let fills_path = PathBuf::from(&cfg.general.fills_path);
-    let equity_path = PathBuf::from(&cfg.general.equity_path);
 
     let mut watchdog_iv = tokio::time::interval(Duration::from_millis(250));
     let mut flush_iv = tokio::time::interval(Duration::from_millis(cfg.general.state_flush_interval_ms.max(500)));
@@ -1062,8 +1146,8 @@ async fn main() -> Result<()> {
                 }
                 if let Some(adp) = adapter_opt {
                     if let Some(lo) = live_orders.get_mut(key) {
-                        let has_b = lo.bid.is_some();
-                        let has_a = lo.ask.is_some();
+                        let has_b = lo.has_any_side(Side::Buy);
+                        let has_a = lo.has_any_side(Side::Sell);
                         if has_b || has_a {
                             let (sent, _) = cancel_live_sides(adp, &meta.symbol, lo, has_b, has_a, now).await;
                             if sent {
@@ -1144,8 +1228,8 @@ async fn main() -> Result<()> {
                 }
             } else if let Some(adp) = adapter_opt {
                 if let Some(lo) = live_orders.get_mut(key) {
-                    let has_b = lo.bid.is_some();
-                    let has_a = lo.ask.is_some();
+                    let has_b = lo.has_any_side(Side::Buy);
+                    let has_a = lo.has_any_side(Side::Sell);
                     if has_b || has_a {
                         let (sent, _) = cancel_live_sides(adp, &meta.symbol, lo, has_b, has_a, now).await;
                         if sent {
@@ -1286,6 +1370,7 @@ async fn main() -> Result<()> {
                     sig.disarm();
                     if dec.status_note == "hard_stop_flatten" {
                         sig.record_hard_stop(now, cfg.risk.hard_stop_cooldown_sec);
+                        sig.reset_self_ema(maker_bbo.mid, now);
                     } else if dec.status_note == "max_hold_flatten" {
                         sig.record_fill_cooldown(Side::Buy, now, 5_000);
                         sig.record_fill_cooldown(Side::Sell, now, 5_000);
@@ -1333,6 +1418,7 @@ async fn main() -> Result<()> {
                     sig.disarm();
                     if dec.status_note == "hard_stop_flatten" {
                         sig.record_hard_stop(now, cfg.risk.hard_stop_cooldown_sec);
+                        sig.reset_self_ema(maker_bbo.mid, now);
                     } else if dec.status_note == "max_hold_flatten" {
                         sig.record_fill_cooldown(Side::Buy, now, 5_000);
                         sig.record_fill_cooldown(Side::Sell, now, 5_000);
@@ -1340,8 +1426,8 @@ async fn main() -> Result<()> {
                 }
                 if let Some(adp) = adapter_opt {
                     let lo = live_orders.entry(key.to_string()).or_default();
-                    let has_b = lo.bid.is_some();
-                    let has_a = lo.ask.is_some();
+                    let has_b = lo.has_any_side(Side::Buy);
+                    let has_a = lo.has_any_side(Side::Sell);
                     if has_b || has_a {
                         let _ = cancel_live_sides(adp, &meta.symbol, lo, has_b, has_a, now).await;
                     }
@@ -1410,10 +1496,10 @@ async fn main() -> Result<()> {
 
         // Never place/modify new orders on a symbol awaiting exchange reconciliation!
         let want_cancel_b = dec.bid.is_none()
-            && lo.bid.is_some()
+            && lo.has_any_side(Side::Buy)
             && (dec.urgent_cancel_bid || now - lo.last_action_ms >= eff_min_requote_ms);
         let want_cancel_a = dec.ask.is_none()
-            && lo.ask.is_some()
+            && lo.has_any_side(Side::Sell)
             && (dec.urgent_cancel_ask || now - lo.last_action_ms >= eff_min_requote_ms);
         if want_cancel_b || want_cancel_a {
             let (sent, _) = cancel_live_sides(adp, &meta.symbol, lo, want_cancel_b, want_cancel_a, now).await;
@@ -1436,29 +1522,34 @@ async fn main() -> Result<()> {
             return;
         }
 
-        let mut to_place: Vec<(Side, QuoteSideTarget, String)> = Vec::new();
-        let mut to_modify: Vec<(Side, QuoteSideTarget, LiveRestingOrder, String)> = Vec::new();
+        let mut to_place: Vec<(Side, bool, QuoteSideTarget, String)> = Vec::new();
+        let mut to_modify: Vec<(Side, Option<usize>, QuoteSideTarget, LiveRestingOrder, String)> = Vec::new();
+        let mut extra_cancel_items: Vec<(Side, String, String)> = Vec::new();
 
         if let Some(t) = dec.bid {
             match &lo.bid {
                 None => {
                     if now - lo.last_action_ms >= eff_min_requote_ms || lo.last_action_ms == 0 || t.reduce_only {
-                        to_place.push((Side::Buy, t, adp.next_cloid()));
+                        to_place.push((Side::Buy, false, t, adp.next_cloid()));
                     }
                 }
                 Some(r) if r.status == LiveSlotStatus::Open => {
-                    if r.reduce_only != t.reduce_only
-                        || needs_requote(
-                            r.price,
-                            r.rem_qty,
-                            &t,
-                            lo.last_action_ms,
-                            now,
-                            eff_min_requote_ms,
-                            eff_deadband_bps,
-                        )
-                    {
-                        to_modify.push((Side::Buy, t, r.clone(), adp.next_cloid()));
+                    if r.reduce_only != t.reduce_only {
+                        // Hyperliquid `batchModify` rejects flipping `reduceOnly` (false <-> true);
+                        // cancel first and let the next tick place a clean order with the new flag!
+                        if let Some((oid, cloid)) = lo.begin_cancel(Side::Buy, now, 1200) {
+                            extra_cancel_items.push((Side::Buy, oid, cloid));
+                        }
+                    } else if needs_requote(
+                        r.price,
+                        r.rem_qty,
+                        &t,
+                        lo.last_action_ms,
+                        now,
+                        eff_min_requote_ms,
+                        eff_deadband_bps,
+                    ) {
+                        to_modify.push((Side::Buy, None, t, r.clone(), adp.next_cloid()));
                     }
                 }
                 Some(_) => {} // Canceling in-flight -> wait for confirmation!
@@ -1468,32 +1559,123 @@ async fn main() -> Result<()> {
             match &lo.ask {
                 None => {
                     if now - lo.last_action_ms >= eff_min_requote_ms || lo.last_action_ms == 0 || t.reduce_only {
-                        to_place.push((Side::Sell, t, adp.next_cloid()));
+                        to_place.push((Side::Sell, false, t, adp.next_cloid()));
                     }
                 }
                 Some(r) if r.status == LiveSlotStatus::Open => {
-                    if r.reduce_only != t.reduce_only
-                        || needs_requote(
-                            r.price,
-                            r.rem_qty,
-                            &t,
-                            lo.last_action_ms,
-                            now,
-                            eff_min_requote_ms,
-                            eff_deadband_bps,
-                        )
-                    {
-                        to_modify.push((Side::Sell, t, r.clone(), adp.next_cloid()));
+                    if r.reduce_only != t.reduce_only {
+                        // Hyperliquid `batchModify` rejects flipping `reduceOnly` (false <-> true);
+                        // cancel first and let the next tick place a clean order with the new flag!
+                        if let Some((oid, cloid)) = lo.begin_cancel(Side::Sell, now, 1200) {
+                            extra_cancel_items.push((Side::Sell, oid, cloid));
+                        }
+                    } else if needs_requote(
+                        r.price,
+                        r.rem_qty,
+                        &t,
+                        lo.last_action_ms,
+                        now,
+                        eff_min_requote_ms,
+                        eff_deadband_bps,
+                    ) {
+                        to_modify.push((Side::Sell, None, t, r.clone(), adp.next_cloid()));
                     }
                 }
                 Some(_) => {}
             }
         }
 
+        // Multi-level outer grid diff sync (`extra_bids` / `extra_asks`) for `io-grid` Live OMS.
+        // Uses calm outer deadband (>=6bp) and pairs drifted rungs into `batch_modify_maker` so queue
+        // priority is preserved and API request count stays minimal (<0.4 req/$).
+        let outer_deadband = eff_deadband_bps.max(6.0);
+        for (side, targets, urgent) in [
+            (Side::Buy, &dec.extra_bids, dec.urgent_cancel_bid),
+            (Side::Sell, &dec.extra_asks, dec.urgent_cancel_ask),
+        ] {
+            if targets.is_empty() && lo.extras(side).is_empty() {
+                continue;
+            }
+            if targets.is_empty() {
+                if urgent || now - lo.last_action_ms >= eff_min_requote_ms {
+                    for (oid, cloid) in lo.begin_cancel_all_side(side, false, true, now, 1200) {
+                        extra_cancel_items.push((side, oid, cloid));
+                    }
+                }
+                continue;
+            }
+            if (lo.last_action_ms > 0 && now - lo.last_action_ms < eff_min_requote_ms)
+                || lo.has_pending_cancel()
+            {
+                continue;
+            }
+            let existing = lo.extras(side).to_vec();
+            let mut used_existing = vec![false; existing.len()];
+            let mut unmatched_targets: Vec<QuoteSideTarget> = Vec::new();
+            for &t in targets {
+                let mut best_match: Option<(usize, f64)> = None;
+                for (i, r) in existing.iter().enumerate() {
+                    if used_existing[i] || r.status != LiveSlotStatus::Open || r.reduce_only != t.reduce_only {
+                        continue;
+                    }
+                    let px_bps = if t.price > 0.0 {
+                        ((r.price - t.price).abs() / t.price) * 1e4
+                    } else {
+                        9999.0
+                    };
+                    let qty_diff = if t.qty > 0.0 {
+                        (r.rem_qty - t.qty).abs() / t.qty
+                    } else {
+                        1.0
+                    };
+                    if px_bps <= outer_deadband && qty_diff <= 0.15 {
+                        if best_match.map(|(_, d)| px_bps < d).unwrap_or(true) {
+                            best_match = Some((i, px_bps));
+                        }
+                    }
+                }
+                if let Some((idx, _)) = best_match {
+                    used_existing[idx] = true;
+                } else {
+                    unmatched_targets.push(t);
+                }
+            }
+            let mut unmatched_existing: Vec<usize> = existing
+                .iter()
+                .enumerate()
+                .filter(|(i, r)| !used_existing[*i] && r.status == LiveSlotStatus::Open)
+                .map(|(i, _)| i)
+                .collect();
+            let pair_cnt = unmatched_existing.len().min(unmatched_targets.len());
+            for p in 0..pair_cnt {
+                let e_idx = unmatched_existing[p];
+                let t = unmatched_targets[p];
+                to_modify.push((side, Some(e_idx), t, existing[e_idx].clone(), adp.next_cloid()));
+            }
+            if unmatched_existing.len() > pair_cnt {
+                let excess_idxs: Vec<usize> = unmatched_existing.drain(pair_cnt..).collect();
+                for (oid, cloid) in lo.begin_cancel_extra_indices(side, &excess_idxs, now, 1200) {
+                    extra_cancel_items.push((side, oid, cloid));
+                }
+            }
+            for &t in &unmatched_targets[pair_cnt..] {
+                to_place.push((side, true, t, adp.next_cloid()));
+            }
+        }
+
+        if !extra_cancel_items.is_empty() {
+            let (sent, _) = cancel_live_items(adp, &meta.symbol, lo, extra_cancel_items, now).await;
+            if sent {
+                if let Some(l) = ledgers.get_mut(key) {
+                    l.sim_requests += 1;
+                }
+            }
+        }
+
         if !to_modify.is_empty() {
             let reqs: Vec<ModifyOrderReq> = to_modify
                 .iter()
-                .map(|(side, t, old, nc)| ModifyOrderReq {
+                .map(|(side, _eidx, t, old, nc)| ModifyOrderReq {
                     symbol: meta.symbol.clone(),
                     order_id: old.order_id.clone(),
                     old_client_order_id: old.cloid.clone(),
@@ -1509,7 +1691,8 @@ async fn main() -> Result<()> {
             if let Some(l) = ledgers.get_mut(key) {
                 l.sim_requests += 1;
             }
-            for ((side, t, _old, nc), out) in to_modify.into_iter().zip(outs.into_iter()) {
+            let mut rejected_modify_cancels: Vec<(Side, String, String)> = Vec::new();
+            for ((side, eidx, t, old, nc), out) in to_modify.into_iter().zip(outs.into_iter()) {
                 match out.status {
                     OrderStatus::Open => {
                         let rec = LiveRestingOrder::new_open(
@@ -1520,22 +1703,69 @@ async fn main() -> Result<()> {
                             t.qty,
                             t.reduce_only,
                         );
-                        *lo.slot_mut(side) = Some(rec);
+                        if eidx.is_none() {
+                            *lo.slot_mut(side) = Some(rec);
+                        } else if let Some(pos_i) = lo
+                            .extras(side)
+                            .iter()
+                            .position(|o| o.matches_id(&old.order_id, &old.cloid))
+                        {
+                            lo.extras_mut(side)[pos_i] = rec;
+                        } else {
+                            lo.extras_mut(side).push(rec);
+                        }
                     }
                     OrderStatus::WouldCross => {
                         if let Some(l) = ledgers.get_mut(key) {
                             l.alo_rejections += 1;
                         }
-                        // HL may cancel or keep the old order on ALO modify reject; schedule
-                        // lightweight orders-only reconcile (never clobbers positions!).
                         lo.needs_reconcile = true;
                     }
                     OrderStatus::Rejected => {
-                        // Modify rejected -> old order may still be alive or canceled; schedule orders-only reconcile!
+                        let err_msg = out.err.as_deref().unwrap_or("unknown");
+                        warn!(
+                            "[hl-mm] LIVE modify rejected {} {:?} oid={} px={:.5} qty={:.4} ro={}: {}",
+                            meta.symbol, side, old.order_id, t.price, t.qty, t.reduce_only, err_msg
+                        );
+                        let err_lo = err_msg.to_ascii_lowercase();
+                        let already_gone = err_lo.contains("never placed")
+                            || err_lo.contains("already canceled")
+                            || err_lo.contains("filled");
+                        if !already_gone {
+                            if eidx.is_none() {
+                                if let Some((oid, cloid)) = lo.begin_cancel(side, now, 1200) {
+                                    rejected_modify_cancels.push((side, oid, cloid));
+                                }
+                            } else if let Some(pos_i) = lo
+                                .extras(side)
+                                .iter()
+                                .position(|o| o.matches_id(&old.order_id, &old.cloid))
+                            {
+                                for (oid, cloid) in lo.begin_cancel_extra_indices(side, &[pos_i], now, 1200) {
+                                    rejected_modify_cancels.push((side, oid, cloid));
+                                }
+                            }
+                        }
                         lo.needs_reconcile = true;
                     }
                     _ => {
+                        warn!(
+                            "[hl-mm] LIVE modify unknown status {:?} {} {:?} oid={}: {}",
+                            out.status,
+                            meta.symbol,
+                            side,
+                            old.order_id,
+                            out.err.as_deref().unwrap_or("")
+                        );
                         lo.needs_reconcile = true;
+                    }
+                }
+            }
+            if !rejected_modify_cancels.is_empty() {
+                let (sent, _) = cancel_live_items(adp, &meta.symbol, lo, rejected_modify_cancels, now).await;
+                if sent {
+                    if let Some(l) = ledgers.get_mut(key) {
+                        l.sim_requests += 1;
                     }
                 }
             }
@@ -1544,7 +1774,7 @@ async fn main() -> Result<()> {
         if !to_place.is_empty() {
             let reqs: Vec<MakerOrderReq> = to_place
                 .iter()
-                .map(|(side, t, cl)| MakerOrderReq {
+                .map(|(side, _is_extra, t, cl)| MakerOrderReq {
                     symbol: meta.symbol.clone(),
                     side: *side,
                     price: t.price,
@@ -1558,7 +1788,7 @@ async fn main() -> Result<()> {
             if let Some(l) = ledgers.get_mut(key) {
                 l.sim_requests += 1;
             }
-            for ((side, t, cl), out) in to_place.into_iter().zip(outs.into_iter()) {
+            for ((side, is_extra, t, cl), out) in to_place.into_iter().zip(outs.into_iter()) {
                 if out.status == OrderStatus::Open {
                     let rec = LiveRestingOrder::new_open(
                         out.order_id.unwrap_or_default(),
@@ -1568,11 +1798,25 @@ async fn main() -> Result<()> {
                         t.qty,
                         t.reduce_only,
                     );
-                    *lo.slot_mut(side) = Some(rec);
+                    if !is_extra {
+                        *lo.slot_mut(side) = Some(rec);
+                    } else {
+                        lo.extras_mut(side).push(rec);
+                    }
                 } else if out.status == OrderStatus::WouldCross {
                     if let Some(l) = ledgers.get_mut(key) {
                         l.alo_rejections += 1;
                     }
+                } else if out.status == OrderStatus::Rejected {
+                    warn!(
+                        "[hl-mm] LIVE place rejected {} {:?} px={:.5} qty={:.4} ro={}: {}",
+                        meta.symbol,
+                        side,
+                        t.price,
+                        t.qty,
+                        t.reduce_only,
+                        out.err.as_deref().unwrap_or("unknown")
+                    );
                 } else if out.status == OrderStatus::Unknown {
                     lo.needs_reconcile = true;
                 }
@@ -1825,8 +2069,12 @@ async fn main() -> Result<()> {
             )
         };
 
-        let total_net = tot_rpnl + tot_upnl - tot_fees;
-        let total_exec_net = tot_rpnl + tot_exec_upnl - tot_fees;
+        let session_net = tot_rpnl + tot_upnl - tot_fees;
+        let session_exec_net = tot_rpnl + tot_exec_upnl - tot_fees;
+        let cur_equity = equity_cash_base + session_net;
+        let cur_exec_equity = equity_cash_base + session_exec_net;
+        let total_net = cur_equity - initial_capital;
+        let total_exec_net = cur_exec_equity - initial_capital;
         let usage_pct = if quota.hl_cap > 0 {
             (quota.hl_used as f64 / quota.hl_cap as f64) * 100.0
         } else {
@@ -1838,8 +2086,8 @@ async fn main() -> Result<()> {
             updated_ts_ms: now,
             started_ts_ms,
             uptime_sec: (now - started_ts_ms) / 1000,
-            capital_usd: start_capital,
-            equity_usd: start_capital + total_net,
+            capital_usd: initial_capital,
+            equity_usd: cur_equity,
             total_net_pnl_usd: total_net,
             total_exec_net_pnl_usd: total_exec_net,
             daily_net_pnl_usd: daily_pnl,
@@ -2250,22 +2498,23 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
-                let total_net: f64 = ledgers.values().map(|l| l.net_pnl_usd()).sum();
-                if total_net > peak_net_pnl_usd {
-                    peak_net_pnl_usd = total_net;
+                let session_net: f64 = ledgers.values().map(|l| l.net_pnl_usd()).sum();
+                let cur_equity = equity_cash_base + session_net;
+                if cur_equity > peak_equity_usd {
+                    peak_equity_usd = cur_equity;
                 }
-                let dd = peak_net_pnl_usd - total_net;
+                let dd = peak_equity_usd - cur_equity;
                 if dd > max_drawdown_usd {
                     max_drawdown_usd = dd;
                 }
                 let today = cst_day_key(now);
                 if today != cur_day {
                     cur_day = today;
-                    day_start_net_pnl_usd = total_net;
+                    day_start_equity = cur_equity;
                     daily_halted = false;
                     halt_reason = None;
                 }
-                let daily_pnl = total_net - day_start_net_pnl_usd;
+                let daily_pnl = cur_equity - day_start_equity;
                 if !daily_halted && daily_pnl <= -cfg.risk.max_daily_loss_usd {
                     daily_halted = true;
                     halt_reason = Some(format!(
@@ -2365,8 +2614,8 @@ async fn main() -> Result<()> {
             }
             _ = flush_iv.tick() => {
                 let now = now_ms();
-                let total_net: f64 = ledgers.values().map(|l| l.net_pnl_usd()).sum();
-                let daily_pnl = total_net - day_start_net_pnl_usd;
+                let session_net: f64 = ledgers.values().map(|l| l.net_pnl_usd()).sum();
+                let daily_pnl = (equity_cash_base + session_net) - day_start_equity;
                 let snap = build_snapshot(now, &ledgers, &quota, daily_pnl, max_drawdown_usd, daily_halted, &halt_reason);
                 if let Err(e) = write_json_atomic(&state_path, &snap) {
                     warn!("[hl-mm] failed writing {}: {}", state_path.display(), e);
@@ -2374,9 +2623,12 @@ async fn main() -> Result<()> {
             }
             _ = equity_iv.tick() => {
                 let now = now_ms();
-                let total_net: f64 = ledgers.values().map(|l| l.net_pnl_usd()).sum();
-                let total_exec_net: f64 = ledgers.values().map(|l| l.exec_net_pnl_usd()).sum();
-                let daily_pnl = total_net - day_start_net_pnl_usd;
+                let session_net: f64 = ledgers.values().map(|l| l.net_pnl_usd()).sum();
+                let session_exec_net: f64 = ledgers.values().map(|l| l.exec_net_pnl_usd()).sum();
+                let cur_equity = equity_cash_base + session_net;
+                let total_net = cur_equity - initial_capital;
+                let total_exec_net = (equity_cash_base + session_exec_net) - initial_capital;
+                let daily_pnl = cur_equity - day_start_equity;
                 let total_vol: f64 = ledgers.values().map(|l| l.volume_usd).sum();
                 let total_fills: u64 = ledgers.values().map(|l| l.fill_count).sum();
                 let total_cycles: u64 = ledgers.values().map(|l| l.completed_cycles).sum();
@@ -2392,7 +2644,7 @@ async fn main() -> Result<()> {
                     &EquityLogRecord {
                         ts_ms: now,
                         mode: mode_str,
-                        equity_usd: start_capital + total_net,
+                        equity_usd: cur_equity,
                         net_pnl_usd: total_net,
                         exec_net_pnl_usd: total_exec_net,
                         daily_pnl_usd: daily_pnl,
@@ -2412,8 +2664,8 @@ async fn main() -> Result<()> {
             }
             _ = status_iv.tick() => {
                 let now = now_ms();
-                let total_net: f64 = ledgers.values().map(|l| l.net_pnl_usd()).sum();
-                let daily_pnl = total_net - day_start_net_pnl_usd;
+                let session_net: f64 = ledgers.values().map(|l| l.net_pnl_usd()).sum();
+                let daily_pnl = (equity_cash_base + session_net) - day_start_equity;
                 let snap = build_snapshot(now, &ledgers, &quota, daily_pnl, max_drawdown_usd, daily_halted, &halt_reason);
                 info!(
                     "[hl-mm {}] net=${:+.3} (exec=${:+.3} cyc=${:+.3} exBest=${:+.3}) | fills={} (q={}/thr={}/race={} aloRej={}) cyc={}(W:{:.0}% <=15s:{}) | openM15={:+.2}bp | p50={:.1}s | req/$v={:.2}",
@@ -2449,7 +2701,7 @@ async fn main() -> Result<()> {
     }
     let now = now_ms();
     let total_net: f64 = ledgers.values().map(|l| l.net_pnl_usd()).sum();
-    let snap = build_snapshot(now, &ledgers, &quota, total_net - day_start_net_pnl_usd, max_drawdown_usd, daily_halted, &halt_reason);
+    let snap = build_snapshot(now, &ledgers, &quota, (equity_cash_base + total_net) - day_start_equity, max_drawdown_usd, daily_halted, &halt_reason);
     let _ = write_json_atomic(&state_path, &snap);
     info!("[hl-mm] v2.3 clean shutdown complete");
     Ok(())

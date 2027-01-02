@@ -1,42 +1,50 @@
 #!/usr/bin/env python3
-"""Read-only Web Dashboard for `hl-mm` Ultra-Short-Term External-Leader Pure-Maker MM (127.0.0.1:9104).
+"""Read-only Web Dashboard for `hl-mm` (127.0.0.1:9104).
 
-Zero external dependencies (Python 3.11 stdlib only). Reads atomic `logs/mm/state.json`,
-`logs/mm/fills.jsonl`, and `logs/mm/equity.jsonl` with zero interference to the Rust engine.
+Supports both Goal B LIVE (`hl-mm-live.service` / `logs/mm-live/`, DEFAULT when active)
+and SHADOW (`hl-mm-rs.service` / `logs/mm/`) with 1-click switching via `?instance=live|shadow`.
+Zero external dependencies (Python 3.11 stdlib only).
 """
 from __future__ import annotations
 
 import json
 import os
 import subprocess
-import time
 import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path("/root/code/entropy/perp-arb-rs")
-MM_LOGS = ROOT / "logs" / "mm"
-STATE_PATH = MM_LOGS / "state.json"
-FILLS_PATH = MM_LOGS / "fills.jsonl"
-EQUITY_PATH = MM_LOGS / "equity.jsonl"
 HTML_PATH = ROOT / "dashboard_mm" / "index.html"
-
 LAB_PAGE = HTML_PATH.with_name("actions.html")
 LAB_DATA = Path("/var/lib/entropy-mm-watch/dashboard.json")
 
 BIND_HOST = os.environ.get("MM_WEB_HOST", "127.0.0.1")
 BIND_PORT = int(os.environ.get("MM_WEB_PORT", "9104"))
-SERVICE_UNIT = "hl-mm-rs.service"
+
+INSTANCES = {
+    "live": {
+        "unit": "hl-mm-live.service",
+        "dir": ROOT / "logs" / "mm-live",
+        "label": "LIVE 实盘 (Slot 2)",
+    },
+    "shadow": {
+        "unit": "hl-mm-rs.service",
+        "dir": ROOT / "logs" / "mm",
+        "label": "SHADOW 影子仿真",
+    },
+}
 
 
-def _read_service_status() -> dict:
+def _read_service_status(unit: str) -> dict:
     try:
         out = subprocess.check_output(
             [
                 "systemctl",
                 "show",
-                SERVICE_UNIT,
+                unit,
                 "--property=ActiveState,SubState,MainPID,MemoryCurrent,ActiveEnterTimestampMonotonic",
             ],
             text=True,
@@ -52,7 +60,7 @@ def _read_service_status() -> dict:
         mem_raw = kv.get("MemoryCurrent", "")
         mem_mb = round(int(mem_raw) / (1024 * 1024), 1) if mem_raw.isdigit() else 0.0
         return {
-            "unit": SERVICE_UNIT,
+            "unit": unit,
             "active": active,
             "state": kv.get("ActiveState", "unknown"),
             "sub_state": kv.get("SubState", ""),
@@ -60,14 +68,13 @@ def _read_service_status() -> dict:
             "memory_mb": mem_mb,
         }
     except Exception as e:
-        return {"unit": SERVICE_UNIT, "active": False, "state": "error", "error": str(e)}
+        return {"unit": unit, "active": False, "state": "error", "error": str(e)}
 
 
 def _read_jsonl_tail(path: Path, limit: int = 80) -> list[dict]:
     if limit <= 0:
         return []
     out = []
-    # Read backward in chunks so the cost of polling is independent of log age.
     try:
         with path.open("rb") as f:
             pos = f.seek(0, os.SEEK_END)
@@ -92,21 +99,80 @@ def _read_jsonl_tail(path: Path, limit: int = 80) -> list[dict]:
     return out[::-1]
 
 
-def _build_api_state(*, portal=False) -> dict:
-    service = _read_service_status()
+def _default_instance() -> str:
+    live_st = _read_service_status(INSTANCES["live"]["unit"])
+    if live_st.get("active") or (INSTANCES["live"]["dir"] / "state.json").exists():
+        return "live"
+    return "shadow"
+
+
+def _build_api_state(instance: str | None = None, *, portal: bool = False) -> dict:
+    inst_key = instance if instance in INSTANCES else _default_instance()
+    cfg = INSTANCES[inst_key]
+    log_dir: Path = cfg["dir"]
+    service = _read_service_status(cfg["unit"])
+    other_key = "shadow" if inst_key == "live" else "live"
+    other_svc = _read_service_status(INSTANCES[other_key]["unit"])
+
     state = {}
-    if STATE_PATH.exists():
+    state_path = log_dir / "state.json"
+    if state_path.exists():
         try:
-            state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+            state = json.loads(state_path.read_text(encoding="utf-8"))
         except Exception:
             state = {}
+
+    instances_meta = {
+        inst_key: {"active": service.get("active", False), "unit": cfg["unit"], "label": cfg["label"]},
+        other_key: {"active": other_svc.get("active", False), "unit": INSTANCES[other_key]["unit"], "label": INSTANCES[other_key]["label"]},
+    }
+
     if portal:
-        return {"service": service, "state": {"mode": state.get("mode")}}
-    fills = _read_jsonl_tail(FILLS_PATH, limit=80)
+        tracks = [t for t in (state.get("tracks") or []) if (t.get("symbols_loaded") or 0) > 0]
+        syms = state.get("symbols") or []
+        return {
+            "instance": inst_key,
+            "instances": instances_meta,
+            "service": service,
+            "state": {
+                "mode": state.get("mode"),
+                "uptime_sec": state.get("uptime_sec", 0),
+                "capital_usd": state.get("capital_usd", 0.0),
+                "equity_usd": state.get("equity_usd", 0.0),
+                "total_net_pnl_usd": state.get("total_net_pnl_usd", 0.0),
+                "daily_net_pnl_usd": state.get("daily_net_pnl_usd", 0.0),
+                "max_drawdown_usd": state.get("max_drawdown_usd", 0.0),
+                "total_fills": state.get("total_fills", 0),
+                "total_volume_usd": state.get("total_volume_usd", 0.0),
+                "total_fees_usd": state.get("total_fees_usd", 0.0),
+                "total_gross_notional_usd": state.get("total_gross_notional_usd", 0.0),
+                "open_markout_15s_bps": state.get("open_markout_15s_bps", 0.0),
+                "daily_halted": state.get("daily_halted", False),
+                "quota": state.get("quota") or {},
+                "tracks": tracks,
+                "symbols": [
+                    {
+                        "symbol": s.get("symbol"),
+                        "track": s.get("track"),
+                        "status": s.get("status"),
+                        "spread_bps": s.get("spread_bps", 0.0),
+                        "notional_usd": s.get("notional_usd", 0.0),
+                        "qty": s.get("qty", 0.0),
+                        "fills": s.get("fill_count", 0),
+                        "net_pnl_usd": s.get("net_pnl_usd", 0.0),
+                    }
+                    for s in syms[:10]
+                ],
+            },
+        }
+
+    fills = _read_jsonl_tail(log_dir / "fills.jsonl", limit=80)
     fills.reverse()
-    equity_curve = _read_jsonl_tail(EQUITY_PATH, limit=360)
+    equity_curve = _read_jsonl_tail(log_dir / "equity.jsonl", limit=360)
     return {
         "server_ts": time.time(),
+        "instance": inst_key,
+        "instances": instances_meta,
         "service": service,
         "state": state,
         "fills": fills,
@@ -114,29 +180,29 @@ def _build_api_state(*, portal=False) -> dict:
     }
 
 
-# Only precompute the full view while a dashboard is being watched. The portal
-# never wakes this worker or needs the fills/equity history.
 _snapshot_lock = threading.Lock()
 _rebuild_lock = threading.Lock()
-_snapshot = {}
-_last_view = float("-inf")
+_snapshots: dict[str, dict] = {}
+_last_views: dict[str, float] = {}
 
 
-def _state_payload(*, refresh=False) -> bytes:
-    global _last_view
+def _state_payload(instance: str | None = None, *, refresh: bool = False) -> bytes:
+    inst_key = instance if instance in INSTANCES else _default_instance()
     with _snapshot_lock:
         now = time.monotonic()
+        snap = _snapshots.get(inst_key)
         if not refresh:
-            _last_view = now
-            if now - _snapshot.get("ts", float("-inf")) < 4:
-                return _snapshot["payload"]
+            _last_views[inst_key] = now
+            if snap and now - snap.get("ts", float("-inf")) < 3.5:
+                return snap["payload"]
     with _rebuild_lock:
         with _snapshot_lock:
-            if _snapshot.get("ts", float("-inf")) >= now:
-                return _snapshot["payload"]
-        payload = json.dumps(_build_api_state(), ensure_ascii=False, separators=(",", ":")).encode()
+            snap = _snapshots.get(inst_key)
+            if snap and snap.get("ts", float("-inf")) >= now:
+                return snap["payload"]
+        payload = json.dumps(_build_api_state(inst_key), ensure_ascii=False, separators=(",", ":")).encode()
         with _snapshot_lock:
-            _snapshot.update(ts=time.monotonic(), payload=payload)
+            _snapshots[inst_key] = {"ts": time.monotonic(), "payload": payload}
         return payload
 
 
@@ -144,12 +210,12 @@ def _snapshot_worker():
     while True:
         time.sleep(2)
         with _snapshot_lock:
-            if time.monotonic() - _last_view > 12:
-                continue
-        try:
-            _state_payload(refresh=True)
-        except Exception as exc:
-            print(f"[hl-mm-web] snapshot failed: {type(exc).__name__}", flush=True)
+            active_keys = [k for k, t in _last_views.items() if time.monotonic() - t <= 12]
+        for k in active_keys:
+            try:
+                _state_payload(k, refresh=True)
+            except Exception as exc:
+                print(f"[hl-mm-web] snapshot({k}) failed: {type(exc).__name__}", flush=True)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -168,7 +234,13 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def do_GET(self) -> None:
-        path = self.path.split("?", 1)[0]
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        inst = (qs.get("instance") or [None])[0]
+        if inst not in INSTANCES:
+            inst = None
+
         if path in ("/", "/index.html"):
             if HTML_PATH.exists():
                 self._send(200, HTML_PATH.read_bytes(), "text/html; charset=utf-8")
@@ -185,11 +257,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, body, "application/json; charset=utf-8" if api else "text/html; charset=utf-8")
             return
         if path == "/api/state":
-            portal = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("view") == ["portal"]
+            portal = qs.get("view") == ["portal"]
             if portal:
-                payload = json.dumps(_build_api_state(portal=True), ensure_ascii=False).encode()
+                payload = json.dumps(_build_api_state(inst, portal=True), ensure_ascii=False).encode()
             else:
-                payload = _state_payload()
+                payload = _state_payload(inst)
             self._send(200, payload, "application/json; charset=utf-8")
             return
         if path == "/health":
@@ -201,7 +273,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     srv = ThreadingHTTPServer((BIND_HOST, BIND_PORT), Handler)
     srv.daemon_threads = True
-    print(f"[hl-mm-web] listening on http://{BIND_HOST}:{BIND_PORT}", flush=True)
+    print(f"[hl-mm-web] listening on http://{BIND_HOST}:{BIND_PORT} (live+shadow)", flush=True)
     threading.Thread(target=_snapshot_worker, daemon=True).start()
     srv.serve_forever()
 

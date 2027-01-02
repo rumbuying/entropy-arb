@@ -68,11 +68,15 @@ pub struct SymbolSignalState {
     pub ratio_init: bool,
     pub last_ratio_ts_ms: i64,
 
-    /// Self-anchored robust clamped EMA of Maker mid (for `xyz-spike` self-anchored track)
+    /// Self-anchored robust clamped EMA of Maker mid (for `xyz-spike` / `io-grid` self-anchored tracks)
     pub self_ema_fast: f64,
     pub self_ema_slow: f64,
     pub self_ema_init: bool,
     pub last_self_ts_ms: i64,
+    /// Persistent regime-shift tracker: if live mid stays >15bp on the same side of `self_ema_fast`
+    /// for >=20s, release the ±6bp outlier clamp so genuine price steps converge in ~20s instead of 70m!
+    pub self_diverge_since_ms: i64,
+    pub self_diverge_sign: i8,
 
     pub last_leader_px: f64,
     pub last_leader_ts_ms: i64,
@@ -109,6 +113,8 @@ impl Default for SymbolSignalState {
             self_ema_slow: 0.0,
             self_ema_init: false,
             last_self_ts_ms: 0,
+            self_diverge_since_ms: 0,
+            self_diverge_sign: 0,
             last_leader_px: 0.0,
             last_leader_ts_ms: 0,
             vol_ewma_bps: 0.0,
@@ -255,15 +261,62 @@ impl SymbolSignalState {
         self.last_leader_px = mid_px;
         self.last_leader_ts_ms = now_ms;
 
-        // Clamp outlier sweep to ±6bp from fast EMA so book sweeps don't pollute fair value
-        let lo = self.self_ema_fast * (1.0 - 6.0e-4);
-        let hi = self.self_ema_fast * (1.0 + 6.0e-4);
-        let robust_px = mid_px.max(lo).min(hi);
+        // Clamp transient sweeps (<20s) to ±6bp from fast EMA so thin-book sweeps don't pollute fair value.
+        // If live mid stays persistently >15bp on the same side for >=20s, it is a genuine market regime
+        // shift (not a 2s sweep): release the clamp and accelerate convergence so fair_px catches up!
+        let diff_bps = if self.self_ema_fast > 0.0 {
+            ((mid_px / self.self_ema_fast) - 1.0) * 1e4
+        } else {
+            0.0
+        };
+        if diff_bps.abs() <= 15.0 {
+            self.self_diverge_since_ms = 0;
+            self.self_diverge_sign = 0;
+        } else {
+            let sign: i8 = if diff_bps > 0.0 { 1 } else { -1 };
+            if sign != self.self_diverge_sign || self.self_diverge_since_ms == 0 {
+                self.self_diverge_sign = sign;
+                self.self_diverge_since_ms = now_ms;
+            }
+        }
+        let persistent_shift = self.self_diverge_since_ms > 0
+            && (now_ms - self.self_diverge_since_ms) >= 20_000;
 
-        let af = 1.0 - (-dt_s * std::f64::consts::LN_2 / cfg.basis_fast_halflife_sec.max(5.0)).exp();
-        let asw = 1.0 - (-dt_s * std::f64::consts::LN_2 / cfg.basis_slow_halflife_sec.max(20.0)).exp();
+        let robust_px = if persistent_shift {
+            mid_px
+        } else {
+            let lo = self.self_ema_fast * (1.0 - 6.0e-4);
+            let hi = self.self_ema_fast * (1.0 + 6.0e-4);
+            mid_px.max(lo).min(hi)
+        };
+
+        let eff_fast_hl = if persistent_shift {
+            cfg.basis_fast_halflife_sec.min(12.0).max(5.0)
+        } else {
+            cfg.basis_fast_halflife_sec.max(5.0)
+        };
+        let eff_slow_hl = if persistent_shift {
+            cfg.basis_slow_halflife_sec.min(30.0).max(15.0)
+        } else {
+            cfg.basis_slow_halflife_sec.max(20.0)
+        };
+        let af = 1.0 - (-dt_s * std::f64::consts::LN_2 / eff_fast_hl).exp();
+        let asw = 1.0 - (-dt_s * std::f64::consts::LN_2 / eff_slow_hl).exp();
         self.self_ema_fast = (1.0 - af) * self.self_ema_fast + af * robust_px;
         self.self_ema_slow = (1.0 - asw) * self.self_ema_slow + asw * robust_px;
+    }
+
+    /// Re-anchor self-EMA immediately to live market mid (e.g. after a hard-stop regime break)
+    /// so post-cooldown quoting never uses a stale pre-crash price level.
+    pub fn reset_self_ema(&mut self, mid_px: f64, now_ms: i64) {
+        if mid_px > 0.0 && mid_px.is_finite() {
+            self.self_ema_fast = mid_px;
+            self.self_ema_slow = mid_px;
+            self.self_ema_init = true;
+            self.last_self_ts_ms = now_ms;
+            self.self_diverge_since_ms = 0;
+            self.self_diverge_sign = 0;
+        }
     }
 
     pub fn self_fair_px(&self) -> f64 {
@@ -978,9 +1031,27 @@ pub fn compute_quote(
                 let exit_half = ((spec.maker_fee_bps + cfg.edge_bps).max(1.5)
                     * (1.0 - 0.70 * exit_urgency))
                     .max(0.5);
+                let tp_bps = (2.0 * spec.maker_fee_bps + cfg.edge_bps * (1.0 - 0.65 * exit_urgency))
+                    .max(spec.maker_fee_bps + 0.5);
                 let raw_px = match side {
-                    Side::Buy => reservation_px * (1.0 - exit_half * 1e-4),
-                    Side::Sell => reservation_px * (1.0 + exit_half * 1e-4),
+                    Side::Buy => {
+                        let fair_exit = reservation_px * (1.0 - exit_half * 1e-4);
+                        let live_floor = if pos.avg_entry_px > 0.0 {
+                            (pos.avg_entry_px * (1.0 - tp_bps * 1e-4)).min(maker_bbo.bid_px)
+                        } else {
+                            maker_bbo.bid_px
+                        };
+                        fair_exit.max(live_floor)
+                    }
+                    Side::Sell => {
+                        let fair_exit = reservation_px * (1.0 + exit_half * 1e-4);
+                        let live_cap = if pos.avg_entry_px > 0.0 {
+                            (pos.avg_entry_px * (1.0 + tp_bps * 1e-4)).max(maker_bbo.ask_px)
+                        } else {
+                            maker_bbo.ask_px
+                        };
+                        fair_exit.min(live_cap)
+                    }
                 };
                 let px_opt = match side {
                     Side::Buy => calc_bid_px(raw_px, true),
@@ -1010,9 +1081,11 @@ pub fn compute_quote(
                     break;
                 }
                 let off_bps = base_start_bps + skew_shift + idx * step_bps * (1.0 + 0.20 * idx);
+                // Anchor opening ladder to the conservative side of `(fair_px, maker_mid)` so a lagging
+                // self-EMA after a sharp price step NEVER slams passive grid bids/asks directly onto BBO!
                 let raw_px = match side {
-                    Side::Buy => fair_px * (1.0 - off_bps * 1e-4),
-                    Side::Sell => fair_px * (1.0 + off_bps * 1e-4),
+                    Side::Buy => fair_px.min(maker_mid) * (1.0 - off_bps * 1e-4),
+                    Side::Sell => fair_px.max(maker_mid) * (1.0 + off_bps * 1e-4),
                 };
                 let rounded = match side {
                     Side::Buy => {
@@ -1664,6 +1737,64 @@ mod tests {
             ask_late.price > hl_bbo.bid_px && ask_late.price < hl_bbo.ask_px,
             "after spike_tp_foq_after_sec, ask {} should step to #1 FOQ inside {}/{}",
             ask_late.price, hl_bbo.bid_px, hl_bbo.ask_px
+        );
+    }
+
+    #[test]
+    fn test_self_ema_tracks_persistent_regime_shift_and_grid_never_traps_exit() {
+        let spec = sample_spec(VenueId::EntropyIo, "PRL", 2.88);
+        let mut cfg = io_cfg();
+        cfg.grid_levels = 5;
+        cfg.grid_start_bps = 40.0;
+        cfg.grid_step_bps = 24.0;
+        cfg.clip_notional_usd = 50.0;
+        cfg.max_sym_notional_usd = 350.0;
+        cfg.basis_fast_halflife_sec = 45.0;
+        cfg.basis_slow_halflife_sec = 300.0;
+        cfg.max_dislocation_bps = 450.0;
+        cfg.min_entry_spread_bps = 0.0;
+        let risk = v2_risk();
+
+        let mut sig = SymbolSignalState::default();
+        sig.on_self_mid_tick(1.4000, 1_000, &cfg);
+
+        // 1. Even if fair_px temporarily lags +290bp above live market ($1.345),
+        //    io-grid entry bids MUST stay >=40bp below live mid (never slam into BBO)
+        //    and exit ask MUST sit near entry TP / live ask (never stranded at $1.381)!
+        let bbo_post_dump = sample_bbo(1.3430, 1.3455);
+        let d_open = compute_quote(
+            5_000, &bbo_post_dump, None, &spec, &sig, PositionView::default(),
+            0.0, false, false, &cfg, &risk,
+        );
+        let b0 = d_open.bid.expect("grid bid");
+        assert!(
+            b0.price <= 1.3442 * (1.0 - 0.0040),
+            "grid opening bid {} must stay >=40bp below live mid even when self_ema lags",
+            b0.price
+        );
+
+        let long_pos = PositionView { qty: 200.0, avg_entry_px: 1.3455, open_ts_ms: 4_000 };
+        let d_exit = compute_quote(
+            10_000, &bbo_post_dump, None, &spec, &sig, long_pos,
+            269.0, false, false, &cfg, &risk,
+        );
+        let a0 = d_exit.ask.expect("grid exit ask");
+        assert!(a0.reduce_only);
+        assert!(
+            a0.price <= 1.3480,
+            "grid exit ask {} must sit near entry TP / live ask, NOT stranded at stale fair 1.38+",
+            a0.price
+        );
+
+        // 2. Sustained 4% drop held for 90s must release ±6bp clamp and converge within 0.5% of $1.344!
+        for s in 1..=90 {
+            sig.on_self_mid_tick(1.3442, 1_000 + s * 1_000, &cfg);
+        }
+        let fair_after = sig.self_fair_px();
+        assert!(
+            (fair_after - 1.3442).abs() / 1.3442 < 0.006,
+            "persistent regime shift must converge self_fair_px near 1.3442 within 90s, got {}",
+            fair_after
         );
     }
 }

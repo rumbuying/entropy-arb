@@ -1,0 +1,154 @@
+# ==============================================================================
+# Goal B LIVE Configuration for Hyperliquid Pure-Maker MM (`hl-mm --live`)
+# Dedicated isolated HL wallet ($1,000 target) — ONLY profitable positive-markout tracks!
+# - Track 1b (`io-grid`): ENABLED (wide-spread pre-IPO passive ladder on `io:PRL`, 0.33 req/$)
+# - Track 2 (`alt-spike`): DISABLED for first 72h validation; flip `enabled = true` once io-grid
+#   passes 72h live PnL & quota checks (already pruned to 6 top winners + raised arm=18bp!).
+# - `io-maker` / `xyz-spike` / `arcus-spike` / `bulk-maker`: DISABLED.
+# ==============================================================================
+
+[general]
+shadow_capital_usd = 1000.0
+state_path = "logs/mm-live/state.json"
+fills_path = "logs/mm-live/fills.jsonl"
+equity_path = "logs/mm-live/equity.jsonl"
+status_log_interval_sec = 30
+state_flush_interval_ms = 2000
+equity_flush_interval_sec = 60
+
+[risk]
+# Strict daily drawdown breaker for $1,000 isolated slot (slot cumulative kill = -$100)
+max_daily_loss_usd = 35.0
+max_total_gross_notional_usd = 900.0
+max_book_stale_ms = 6000
+hard_stop_loss_bps = 75.0
+hard_stop_cooldown_sec = 600
+max_hold_sec = 0.0
+allow_emergency_ioc = true
+
+[quota]
+# Strict HL quota governor: throttle early at 70% to keep req/$ safely below 1.0 cap
+poll_interval_sec = 15
+soft_usage_pct = 0.70
+hard_reserve_requests = 400
+throttle_multiplier = 3.0
+
+[shadow]
+order_latency_ms = 18
+cancel_latency_ms = 18
+join_queue_fraction = 1.0
+trade_through_cap_mult = 1.0
+simulate_alo_reject = true
+allow_strict_book_cross = false
+record_tape_path = ""
+record_tape_max_mb = 0
+
+# Track 1: io-maker — DISABLED (consistently negative after 0.30bp fees in shadow)
+[track_io]
+enabled = false
+spike_catcher = false
+clip_notional_usd = 100.0
+max_sym_notional_usd = 300.0
+min_entry_spread_bps = 0.65
+min_half_spread_bps = 0.35
+edge_bps = 0.60
+vol_mult = 0.60
+step_inside_spread_bps = 2.5
+inv_skew_bps = 5.0
+exit_tighten_start_sec = 12.0
+exit_tighten_full_sec = 90.0
+exit_urgency_extra_bps = 1.0
+soft_time_stop_sec = 0.0
+max_hold_sec = 0.0
+exit_min_requote_ms = 400
+exit_deadband_bps = 0.60
+toxic_pull_bps = 0.90
+toxic_cooldown_ms = 2200
+post_fill_cooldown_ms = 3000
+max_dislocation_bps = 25.0
+min_requote_ms = 2000
+requote_deadband_bps = 1.80
+basis_fast_halflife_sec = 25.0
+basis_slow_halflife_sec = 240.0
+symbols = []
+
+# Track 1b: io-grid — PRIMARY LIVE TRACK (wide-spread pre-IPO multi-level passive ladder)
+[track_io_grid]
+enabled = true
+spike_catcher = false
+grid_levels = 5
+grid_start_bps = 40.0
+grid_step_bps = 24.0
+clip_notional_usd = 50.0
+max_sym_notional_usd = 350.0
+hard_stop_loss_bps = 250.0
+min_entry_spread_bps = 0.0
+min_half_spread_bps = 15.0
+edge_bps = 2.0
+vol_mult = 0.80
+step_inside_spread_bps = 1.0
+inv_skew_bps = 25.0
+exit_tighten_start_sec = 20.0
+exit_tighten_full_sec = 180.0
+exit_urgency_extra_bps = 1.0
+soft_time_stop_sec = 0.0
+max_hold_sec = 0.0
+exit_min_requote_ms = 1200
+exit_deadband_bps = 2.5
+toxic_pull_bps = 25.0
+toxic_cooldown_ms = 1500
+post_fill_cooldown_ms = 500
+max_dislocation_bps = 450.0
+min_requote_ms = 2000
+requote_deadband_bps = 6.0
+basis_fast_halflife_sec = 45.0
+basis_slow_halflife_sec = 300.0
+symbols = [
+    "PRL",
+]
+
+# Track 2: alt-spike — STAGE 2 (enable after 72h live io-grid verification!)
+# Already tuned for <0.85 req/$: pruned to Top-6 positive-markout alts + raised arm=18bp + min_requote=400ms
+[track_alt]
+enabled = false
+spike_catcher = true
+leader_lag_capture = true
+clip_notional_usd = 75.0
+max_sym_notional_usd = 225.0
+min_entry_spread_bps = 0.0
+min_half_spread_bps = 2.0
+spike_entry_offset_bps = 7.0
+spike_arm_bps = 18.0
+spike_arm_ttl_ms = 2500
+soft_time_stop_sec = 15.0
+max_hold_sec = 30.0
+hard_stop_loss_bps = 45.0
+spike_tp_foq_after_sec = 8.0
+exit_target_edge_bps = -2.0
+exit_urgency_extra_bps = 1.50
+exit_min_requote_ms = 400
+exit_deadband_bps = 0.80
+edge_bps = 0.50
+vol_mult = 0.80
+step_inside_spread_bps = 0.50
+inv_skew_bps = 4.0
+exit_tighten_start_sec = 3.0
+exit_tighten_full_sec = 14.0
+toxic_pull_bps = 6.5
+toxic_cooldown_ms = 2500
+post_fill_cooldown_ms = 300
+max_dislocation_bps = 120.0
+min_requote_ms = 400
+requote_deadband_bps = 2.5
+basis_fast_halflife_sec = 25.0
+basis_slow_halflife_sec = 240.0
+symbols = [
+    "STRK",
+    "NEAR",
+    "LIT",
+    "VVV",
+    "PUMP",
+    "MON",
+]
+# track_xyz / track_arcus / track_bulk omitted -> default_disabled_track()
+

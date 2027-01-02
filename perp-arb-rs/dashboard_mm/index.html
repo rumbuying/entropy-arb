@@ -46,17 +46,24 @@
   a { color:inherit; text-decoration:none; }
   header {
     display:flex; align-items:center; gap:10px; flex-wrap:wrap;
-    min-height:54px; padding:8px 22px; border-bottom:1px solid var(--border);
-    background:var(--header-bg); backdrop-filter:blur(14px); position:sticky; top:0; z-index:20;
+    min-height:56px; padding:8px 24px; border-bottom:1px solid var(--border);
+    background:var(--header-bg); backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px);
+    position:sticky; top:0; z-index:30;
   }
-  .back { font-size:12px; color:var(--dim); padding:4px 9px; border-radius:7px; border:1px solid var(--border); background:var(--panel); }
-  .back:hover { color:var(--text); border-color:var(--border-strong); }
+  .brand { display:inline-flex; align-items:center; gap:8px; margin-right:4px; }
+  .mark { width:11px; height:11px; border-radius:3px; background:linear-gradient(135deg, var(--accent), var(--blue)); }
+  header b { font-size:15px; font-weight:600; letter-spacing:-.2px; }
+  header .sub { color:var(--muted); font-size:12px; }
+  .clock { font-family:var(--mono); font-size:12px; color:var(--dim); font-variant-numeric:tabular-nums; }
   .spacer { flex:1; }
   .pill {
     display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border-radius:999px;
     font-size:11.5px; font-weight:500; font-family:var(--mono); background:var(--panel-soft); border:1px solid var(--border);
+    white-space:nowrap; transition:all .15s ease;
   }
-  .pill .dot { width:6px; height:6px; border-radius:50%; background:var(--muted); }
+  .pill:hover { border-color:var(--border-strong); color:var(--text); }
+  .pill.active { background:var(--accent-soft); border-color:var(--accent); color:var(--accent); }
+  .pill .dot { width:6px; height:6px; border-radius:50%; background:currentColor; }
   .pill.on { background:var(--green-soft); border-color:transparent; color:var(--green); }
   .pill.on .dot { background:var(--green); }
   .pill.info { background:var(--blue-soft); border-color:transparent; color:var(--blue); }
@@ -106,14 +113,23 @@
 </head>
 <body>
 <header>
-  <a class="back" href="/">← 服务目录</a>
-  <b style="font-size:14.5px;">hl-mm 超短线纯 Maker 做市</b>
-  <span id="pMode" class="pill info"><span class="dot"></span>加载中</span>
+  <a href="/" class="brand">
+    <span class="mark"></span>
+    <b>entropy</b>
+    <span class="sub">纯 Maker 做市</span>
+  </a>
+  <a href="/" class="pill">门户</a>
+  <a href="/ledger/" class="pill">总账本</a>
+  <a href="/arb/" class="pill">套利</a>
+  <a href="/grid/" class="pill">网格</a>
+  <a href="/mev/" class="pill">清算</a>
+  <a href="/mm/" class="pill active"><span class="dot"></span>做市</a>
+  <a href="/cta/" class="pill">动量</a>
+  <a href="/ledger/notifications" class="pill" title="配置 Telegram 通知开关">🔔 通知设置</a>
+  <a href="/arb/ops" class="pill" title="查看熔断原因、启停与重启各策略服务">⚙️ 运维管理</a>
   <span id="pSvc" class="pill"><span class="dot"></span>引擎 --</span>
-  <span id="pUptime" class="pill">--</span>
   <span class="spacer"></span>
-  <a class="btn" style="color:var(--blue);font-weight:650" href="actions">地址动作对比 ↗</a>
-  <a class="btn" href="/arb/ops">⚙️ 运维管理</a>
+  <span class="clock" id="clock">--:--:--</span>
   <span id="readError" role="status" class="neg"></span>
   <button class="btn" onclick="refresh()">刷新</button>
   <button class="btn" id="themeBtn" onclick="toggleTheme()">切换深色</button>
@@ -121,8 +137,19 @@
 
 <main>
   <div id="modeBanner" class="banner">
-    <span><b>多所纯 Maker / 脉冲做市</b> · HL (io / main / xyz) + Arcus 脉冲 + Bulk 0费做市（Shadow 只读录盘）。</span>
-    <span id="liveHint" class="mono muted">等待引擎状态</span>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <div class="tabs" id="instTabs">
+        <button class="tab active" id="tabLive" onclick="setInstance('live')">🟢 实盘 LIVE (Slot 2)</button>
+        <button class="tab" id="tabShadow" onclick="setInstance('shadow')">⚪ 影子 SHADOW</button>
+      </div>
+      <span id="bannerDesc"><b>目标 B 槽位 2 · 实盘纯 Maker 做市</b></span>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <span id="pMode" class="pill info"><span class="dot"></span>加载中</span>
+      <span id="pUptime" class="pill">--</span>
+      <span id="liveHint" class="mono muted">等待引擎状态</span>
+      <a class="btn" style="color:var(--blue);font-weight:600;padding:3px 9px;" href="actions">地址动作对比 ↗</a>
+    </div>
   </div>
 
   <section class="grid-5">
@@ -227,7 +254,23 @@
 
 <script>
 let curFilter = 'all';
+let curInstance = (new URLSearchParams(location.search).get('instance') === 'shadow') ? 'shadow' : 'live';
 let lastData = null;
+
+function setInstance(inst) {
+  curInstance = inst === 'shadow' ? 'shadow' : 'live';
+  document.getElementById('tabLive').classList.toggle('active', curInstance === 'live');
+  document.getElementById('tabShadow').classList.toggle('active', curInstance === 'shadow');
+  try {
+    const u = new URL(location.href);
+    u.searchParams.set('instance', curInstance);
+    history.replaceState(null, '', u.toString());
+  } catch (e) {}
+  chartKey = null;
+  refresh();
+}
+document.getElementById('tabLive').classList.toggle('active', curInstance === 'live');
+document.getElementById('tabShadow').classList.toggle('active', curInstance === 'shadow');
 
 const usdFormats = new Map();
 function formatAmount(v, d) {
@@ -260,6 +303,13 @@ function syncTheme() {
   const d = document.documentElement.classList.contains('dark');
   document.getElementById('themeBtn').textContent = d ? '切换浅色' : '切换深色';
 }
+function tickClock() {
+  const d = new Date();
+  const u = new Date(d.getTime() + (d.getTimezoneOffset() + 480) * 60000);
+  const p = n => String(n).padStart(2, '0');
+  document.getElementById('clock').textContent = `CST ${p(u.getHours())}:${p(u.getMinutes())}:${p(u.getSeconds())}`;
+}
+tickClock(); setInterval(tickClock, 1000);
 function toggleTheme() {
   const d = document.documentElement.classList.toggle('dark');
   try { localStorage.setItem('entropy-theme', d ? 'dark' : 'light'); } catch (e) {}
@@ -304,10 +354,10 @@ function renderChart(curve) {
   document.getElementById('curveMeta').textContent = `${curve.length} 点 · 区间 [${fmtSign(Math.min(...vals),2)}, ${fmtSign(Math.max(...vals),2)}]`;
 }
 
-function trackTagInfo(track) {
+function trackTagInfo(track, isLive) {
   switch (track) {
     case 'io-maker': return ['io', 'io↔xyz', 'Track 1 · io:* 纯 Maker (0.30bp)'];
-    case 'io-grid': return ['grid', 'io网格', 'Track 1b · io:* 宽价差多层网格 (Shadow)'];
+    case 'io-grid': return ['grid', 'io网格', isLive ? 'Track 1b · io:* 宽价差多层网格 (LIVE 0.30bp)' : 'Track 1b · io:* 宽价差多层网格 (Shadow)'];
     case 'alt-spike': return ['alt', 'HL接针', 'Track 2 · HL Main 外盘延迟捕获 (1.50bp)'];
     case 'xyz-spike': return ['xyz', 'xyz接针', 'Track 3 · xyz:* 脉冲接针 (0.30bp)'];
     case 'arcus-spike': return ['arcus', 'Arcus接针', 'Track 4 · Arcus 脉冲接针 (1.50bp · Shadow)'];
@@ -351,23 +401,29 @@ async function refresh() {
   stateRead = request;
   const timer = setTimeout(() => request.abort(), 12000);
   try {
-    const r = await fetch('api/state', { signal: request.signal, cache: 'no-store' });
+    const r = await fetch(`api/state?instance=${curInstance}`, { signal: request.signal, cache: 'no-store' });
     if (!r.ok) throw new Error("HTTP " + r.status);
     const d = await r.json();
     if (stateRead !== request) return;
     lastData = d;
     const svc = d.service || {};
     const st = d.state || {};
+    const isLive = st.mode === 'live';
+
+    const banner = document.getElementById('modeBanner');
+    banner.style.background = isLive ? 'var(--green-soft)' : 'var(--blue-soft)';
+    document.getElementById('bannerDesc').innerHTML = isLive
+      ? `<b>目标 B 槽位 2 · 实盘纯 Maker 做市</b> · 隔离钱包净值 <b class="mono">${fmtUsd(st.equity_usd || st.capital_usd || 0, 2)}</b>（单日止损 -$35 · 累计硬止损 -$100 · 首期仅跑 io:PRL 0.30bp）。`
+      : '<b>多所纯 Maker / 脉冲做市（SHADOW 影子对照）</b> · HL (io / main / xyz) + Arcus 脉冲 + Bulk 0费做市（只读录盘）。';
 
     const pSvc = document.getElementById('pSvc');
     pSvc.className = 'pill ' + (svc.active ? 'on' : 'bad');
     pSvc.innerHTML = `<span class="dot"></span>引擎 ${svc.active ? '运行中 ('+svc.memory_mb+'M)' : '离线'}`;
 
-    const isLive = st.mode === 'live';
     const pMode = document.getElementById('pMode');
     pMode.className = 'pill ' + (isLive ? 'on' : 'info');
     document.getElementById('liveHint').textContent = isLive
-      ? 'LIVE · 实盘'
+      ? `LIVE 实盘 · 权益 ${fmtUsd(st.equity_usd || st.capital_usd || 0, 2)}`
       : 'SHADOW · 按逐笔成交模拟，计入手续费和紧急止损';
     pMode.innerHTML = `<span class="dot"></span>${isLive ? 'LIVE 实盘' : 'SHADOW 逐笔仿真'}`;
     document.getElementById('pUptime').textContent = `运行 ${fmtDur(st.uptime_sec || 0)}`;
@@ -413,7 +469,7 @@ async function refresh() {
 
     // Track cards (active tracks only)
     document.getElementById('trackCards').innerHTML = (st.tracks || []).filter(t => t.symbols_loaded > 0).map(t => {
-      const [,, title] = trackTagInfo(t.track);
+      const [,, title] = trackTagInfo(t.track, isLive);
       return `<div class="card">
         <div class="card-title">
           <span>${title}</span>
