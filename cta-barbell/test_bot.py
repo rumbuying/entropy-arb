@@ -692,6 +692,60 @@ class TestCtaBarbell(unittest.TestCase):
             self.assertEqual(book, [])
             self.assertAlmostEqual(pos, 0.0, places=6)
 
+    def test_issue01e_rebalance_rechecks_drawdown_guard_after_preflight_cancel(self):
+        """#01e: Equity reaching or breaching hard DD threshold after pre-flight cancel must halt & block opening orders."""
+        from types import SimpleNamespace
+
+        info_map = {"X": {"mid_px": 100.0, "sz_decimals": 2}}
+
+        for equity in (1551.0, 1550.0, 1540.0):
+            with tempfile.TemporaryDirectory() as td:
+                bot, _ = self._make_live_bot(td)
+                bot.state.update(peak_initialized=True, initial_equity_usd=1800.0, peak_equity_usd=1800.0)
+                bot.fetch_meta_and_ctxs = lambda: (info_map, ["X"])
+                bot.fetch_candles_universe = lambda *a: {}
+                book = [{"coin": "X", "oid": 7, "side": "B", "sz": "1"}]
+                bot.info.open_orders.side_effect = lambda _a: list(book)
+                pos = 0.0
+                bot.get_live_account_state = lambda: (
+                    1800.0 if book else equity,
+                    {"X": pos} if abs(pos) > 1e-12 else {},
+                )
+
+                def cancel(_sym, _oid):
+                    book.clear()
+                    return {"status": "ok"}
+
+                def order(_sym, buy, sz, px, order_type, **kw):
+                    nonlocal pos
+                    if order_type["limit"]["tif"] == "Alo":
+                        return {"status": "ok", "response": {"data": {"statuses": [{"error": "Post only"}]}}}
+                    pos += sz if buy else -sz
+                    return {"status": "ok", "response": {"data": {"statuses": [{"filled": {"totalSz": str(sz), "avgPx": str(px)}}]}}}
+
+                bot.exchange.cancel.side_effect = cancel
+                bot.exchange.order.side_effect = order
+                plan = SimpleNamespace(
+                    w_net={"X": 100.0 / 1800.0},
+                    last_close={},
+                    new_longs=["X"],
+                    new_shorts=[],
+                    eligible_symbols=["X"],
+                    gross_lev=100.0 / 1800.0,
+                    net_lev=100.0 / 1800.0,
+                )
+                with patch.object(bot, "fetch_bbo", return_value=(99.0, 101.0)), \
+                     patch("bot.compute_signals_and_targets", return_value=plan):
+                    bot.run_rebalance(True, "test")
+                self.assertEqual(book, [])
+                if equity <= 1550.0:
+                    self.assertTrue(bot.state.get("halted"), f"equity={equity}: must halt")
+                    self.assertAlmostEqual(pos, 0.0, places=6, msg=f"equity={equity}: must not open")
+                    self.assertEqual(bot.exchange.order.call_count, 0)
+                else:
+                    self.assertFalse(bot.state.get("halted"), f"equity={equity}: must stay active")
+                    self.assertAlmostEqual(pos, 1.0, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

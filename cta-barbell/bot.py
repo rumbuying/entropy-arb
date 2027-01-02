@@ -1118,8 +1118,11 @@ class CtaBarbellBot:
                 else:
                     for o in rem_orders:
                         uncertain_syms.add(str(o["coin"]))
-                # Re-read live positions AFTER canceling so fills during pre-flight cancel are reflected!
-                eq, cur_pos = self.get_live_account_state()
+                # Re-check drawdown guard against post-cancel live account state so any fills
+                # or equity drop observed after pre-flight cancel IMMEDIATELY locks & flattens (#01e)!
+                eq, cur_pos, killed = self.check_drawdown_guard(info_map, datetime.now(timezone.utc))
+                if killed:
+                    return None
 
         base_eq = eq if self.cfg["slot"].get("use_live_equity_for_sizing") else float(self.cfg["slot"]["slot_equity_usd"])
 
