@@ -249,7 +249,7 @@ pub struct VolEngine {
     pub(crate) store: Arc<VolStore>,
     pub(crate) risk: GlobalRiskConfig,
     pub(crate) sim_mode: bool,
-    guard: SharedAccountGuard,
+    pub(crate) guard: SharedAccountGuard,
     toxic: ToxicGuard,
     pub(crate) markout: MarkoutTracker,
     stale_quotes: StaleQuoteTracker,
@@ -443,14 +443,14 @@ impl VolEngine {
         let stored_tasks = self.store.load_tasks()?;
         for st in stored_tasks {
             let id = st.config.id.clone();
-            let is_stopping = st.status == TaskStatus::Stopping;
+            let stop_flatten = st.stop_flatten;
             self.tasks.insert(
                 id,
                 TaskRuntime {
                     stored: st,
                     active_cycle: None,
                     mm_syms: HashMap::new(),
-                    stop_flatten: is_stopping,
+                    stop_flatten,
                     last_direction: None,
                     cooldown_until_ms: 0,
                     wear_widen_bps: 0.0,
@@ -461,6 +461,48 @@ impl VolEngine {
                     last_note: None,
                 },
             );
+        }
+
+        // Restore persisted open tracked orders & ownership maps so resting quotes survive restarts
+        // and Stopping tasks reliably cancel ONLY their own orders on shared accounts!
+        for so in self.store.load_tracked_orders().unwrap_or_default() {
+            if let Some(tr) = self.tasks.get_mut(&so.task_id) {
+                let owner = OrderOwnership {
+                    task_id: so.task_id.clone(),
+                    cycle_id: so.cycle_id.clone(),
+                    symbol: so.symbol.clone(),
+                    side: so.side,
+                    is_hedge: so.is_hedge,
+                    is_exit: so.is_exit,
+                };
+                self.owned_orders_by_id
+                    .insert((so.venue, so.order_id.clone()), owner.clone());
+                if !so.client_order_id.is_empty() {
+                    self.owned_orders_by_cloid
+                        .insert((so.venue, so.client_order_id.clone()), owner);
+                }
+                if tr.stored.config.mode == VolMode::SingleVenueMm {
+                    let tracked = TrackedOrder {
+                        venue: so.venue,
+                        symbol: so.symbol.clone(),
+                        order_id: so.order_id,
+                        client_order_id: so.client_order_id,
+                        side: so.side,
+                        price: so.price,
+                        qty: so.qty,
+                        reduce_only: so.reduce_only,
+                        is_hedge: so.is_hedge,
+                        is_exit: so.is_exit,
+                        is_chase_maker: false,
+                        placed_ts_ms: so.placed_ts_ms,
+                    };
+                    let mm = tr.mm_syms.entry(so.symbol).or_default();
+                    match so.side {
+                        Side::Buy => mm.bid_order = Some(tracked),
+                        Side::Sell => mm.ask_order = Some(tracked),
+                    }
+                }
+            }
         }
 
         // Hot-adopt open cycles from SQLite so hedged OI survives clean restarts
@@ -983,6 +1025,7 @@ impl VolEngine {
             created_ts_ms: now,
             updated_ts_ms: now,
             wear_reset_ts_ms: 0,
+            stop_flatten: false,
         };
         self.store.upsert_task(&stored)?;
         self.store.log_event(
@@ -1029,6 +1072,8 @@ impl VolEngine {
         tr.stored.updated_ts_ms = now;
         if status == TaskStatus::Running {
             tr.wear_widen_bps = 0.0;
+            tr.stop_flatten = false;
+            tr.stored.stop_flatten = false;
             // When explicitly resuming a halted task, anchor a fresh rolling-wear evaluation
             // window so old pre-halt cycles don't immediately re-trip HALTED_WEAR (historical
             // cycles still remain in today/all-time attribution and venue-ledger.json!).
@@ -1124,10 +1169,14 @@ impl VolEngine {
                     .values()
                     .any(|m| m.pos.qty.abs() > 1e-12);
             tr.stop_flatten = flatten;
-            // For M5, ALWAYS enter Stopping whenever resting orders exist (even if flatten=false!)
-            // so all resting quotes are reliably canceled before transitioning to Stopped!
+            tr.stored.stop_flatten = flatten;
+            // For M5:
+            // - ALWAYS enter Stopping whenever resting orders exist (even flatten=false!)
+            // - When flatten=true (and not dry_run), ALWAYS enter Stopping so tick_mm_flatten_all
+            //   verifies actual exchange open orders & position before transitioning to Stopped
+            //   (catches fills queued in event_rx or in-flight over WS!).
             let needs_stopping = if is_mm {
-                has_mm_orders || (flatten && has_mm_pos)
+                has_mm_orders || has_mm_pos || (flatten && !self.risk.dry_run)
             } else {
                 flatten && tr.active_cycle.is_some()
             };
@@ -3833,12 +3882,13 @@ impl VolEngine {
     /// is confirmed; returns `false` if cancel failed AND order cannot be verified absent.
     pub(crate) async fn cancel_tracked_order(&self, ord: &TrackedOrder) -> bool {
         if self.risk.dry_run {
+            let _ = self.store.delete_tracked_order(ord.venue, &ord.order_id);
             return true;
         }
         let Some(v) = self.venues.get(&ord.venue) else {
             return false;
         };
-        match v
+        let confirmed = match v
             .cancel_order(&ord.symbol, &ord.order_id, Some(&ord.client_order_id))
             .await
         {
@@ -3863,7 +3913,11 @@ impl VolEngine {
                     }
                 }
             }
+        };
+        if confirmed {
+            let _ = self.store.delete_tracked_order(ord.venue, &ord.order_id);
         }
+        confirmed
     }
 
     pub(crate) fn qty_step_for(specs: &SharedSpecs, venue: VenueId, symbol: &str) -> f64 {
@@ -5300,6 +5354,108 @@ mod tests {
                 engine.tasks.get("t-m5-fill").unwrap().stored.status,
                 TaskStatus::Stopped
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn m5_issue04_restart_restores_orders_and_intent_and_queued_fill_flattens() {
+        let make_m5_cfg = |id: &str, sym: &str| {
+            let mut cfg = base_sim_task(id, vec![sym]);
+            cfg.mode = VolMode::SingleVenueMm;
+            cfg.primary_venue = VenueId::SimA;
+            cfg.hedge_venue = VenueId::SimA;
+            cfg.count_hedge_as_target = false;
+            cfg.notional_per_cycle_usd = 300.0;
+            cfg.mm_max_pos_notional_usd = 900.0;
+            cfg.mm_min_spread_bps = 0.5;
+            cfg.mm_edge_bps = 1.0;
+            cfg.mm_min_requote_ms = 500;
+            cfg.mm_deadband_bps = 0.5;
+            cfg
+        };
+
+        // 04a: Restart while Stopping (flatten=false) restores tracked orders, preserves stop_flatten=false,
+        //      cancels ONLY this task's orders, and keeps another task's resting orders intact!
+        {
+            let (mut engine, _h, sim_a, _sim_b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+            sim_a.push_bbo("ETH", 2999.5, 3000.5, 0.0);
+            sim_a.push_bbo("SOL", 179.95, 180.05, 0.0);
+            engine.create_task_inner(make_m5_cfg("t-m5-nof", "ETH"), true).unwrap();
+            engine.create_task_inner(make_m5_cfg("t-m5-keep", "SOL"), true).unwrap();
+            engine.reconcile_all().await;
+            engine.step_once_for_test().await;
+            assert_eq!(sim_a.open_order_count(), 4);
+
+            sim_a.set_fail_cancels(true);
+            let stopped = engine
+                .stop_task_inner("t-m5-nof", false, "stop".into())
+                .await
+                .unwrap();
+            assert_eq!(stopped.status, TaskStatus::Stopping);
+            sim_a.set_fail_cancels(false);
+
+            let (mut reboot, _h2) = VolEngine::new(
+                engine.venues.clone(),
+                None,
+                engine.specs.clone(),
+                engine.bbos.clone(),
+                engine.store.clone(),
+                engine.risk.clone(),
+                true,
+                15,
+                Some(42),
+            )
+            .unwrap();
+            reboot.reconcile_all().await;
+            reboot.step_once_for_test().await;
+
+            let t = &reboot.tasks["t-m5-nof"];
+            assert!(!t.stop_flatten, "restart must preserve original flatten=false intent!");
+            assert_eq!(t.stored.status, TaskStatus::Stopped);
+            let eth_orders = sim_a.fetch_open_orders(Some("ETH")).await.unwrap();
+            let sol_orders = sim_a.fetch_open_orders(Some("SOL")).await.unwrap();
+            assert_eq!(eth_orders.len(), 0, "stopped task's ETH quotes must be canceled after restart");
+            assert_eq!(sol_orders.len(), 2, "other running task's SOL quotes must be preserved");
+        }
+
+        // 04b: Queued fill not yet consumed when stop(flatten=true) is called -> must NOT stop with live position!
+        {
+            let (mut engine, _h, sim_a, _sim_b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+            sim_a.push_bbo("ETH", 2999.5, 3000.5, 0.0);
+            engine.create_task_inner(make_m5_cfg("t-m5-qf", "ETH"), true).unwrap();
+            engine.reconcile_all().await;
+            engine.step_once_for_test().await;
+            assert_eq!(sim_a.open_order_count(), 2);
+
+            let px = engine.tasks["t-m5-qf"].mm_syms["ETH"]
+                .bid_order
+                .as_ref()
+                .unwrap()
+                .price;
+            sim_a.push_bbo("ETH", px - 0.05, px + 0.10, 0.0);
+            assert_eq!(sim_a.open_order_count(), 1);
+
+            let _ = engine
+                .stop_task_inner("t-m5-qf", true, "stop".into())
+                .await
+                .unwrap();
+            for _ in 0..3 {
+                engine.step_once_for_test().await;
+            }
+            let t = &engine.tasks["t-m5-qf"];
+            let qty = sim_a
+                .fetch_account_snapshot()
+                .await
+                .unwrap()
+                .positions
+                .iter()
+                .find(|p| p.symbol == "ETH")
+                .map(|p| p.qty)
+                .unwrap_or(0.0);
+            assert_eq!(t.stored.status, TaskStatus::Stopped);
+            assert!(qty.abs() < 1e-6, "exchange ETH pos must be flat, got {qty}");
+            assert!(t.mm_syms["ETH"].pos.qty.abs() < 1e-6);
+            assert_eq!(sim_a.open_order_count(), 0);
         }
     }
 }

@@ -161,6 +161,14 @@ impl SharedAccountGuard {
         self.vol_leases = leases;
     }
 
+    /// Return last known foreign position qty on `(venue, symbol)` (0.0 if none).
+    pub fn foreign_pos_qty(&self, venue: VenueId, symbol: &str) -> f64 {
+        self.foreign_occupancy
+            .get(&(venue, canonical_symbol(symbol)))
+            .map(|f| f.foreign_pos_qty)
+            .unwrap_or(0.0)
+    }
+
     /// Check whether `(primary, hedge, symbol)` is safe for `task_id` to start a new cycle.
     pub fn check_pair_conflict(
         &self,

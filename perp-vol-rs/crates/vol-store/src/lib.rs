@@ -4,7 +4,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use vol_core::{
-    now_ms, CyclePhase, CycleRecord, FillEvent, TaskStatus, VenueId, VenueLedgerSnapshot,
+    now_ms, CyclePhase, CycleRecord, FillEvent, Side, TaskStatus, VenueId, VenueLedgerSnapshot,
     VolTaskConfig,
 };
 
@@ -19,6 +19,26 @@ pub struct StoredTask {
     /// Anchor timestamp for rolling-wear circuit breaker (reset when resuming from HALTED_WEAR/HALTED_RISK).
     #[serde(default)]
     pub wear_reset_ts_ms: i64,
+    /// Persisted stop intent (`flatten=true` vs `flatten=false`) so restarts preserve exact stop semantics.
+    #[serde(default)]
+    pub stop_flatten: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredTrackedOrder {
+    pub task_id: String,
+    pub cycle_id: String,
+    pub venue: VenueId,
+    pub symbol: String,
+    pub order_id: String,
+    pub client_order_id: String,
+    pub side: Side,
+    pub price: f64,
+    pub qty: f64,
+    pub reduce_only: bool,
+    pub is_hedge: bool,
+    pub is_exit: bool,
+    pub placed_ts_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,8 +105,18 @@ impl VolStore {
                 cycle_seq INTEGER NOT NULL DEFAULT 0,
                 created_ts_ms INTEGER NOT NULL,
                 updated_ts_ms INTEGER NOT NULL,
-                wear_reset_ts_ms INTEGER NOT NULL DEFAULT 0
+                wear_reset_ts_ms INTEGER NOT NULL DEFAULT 0,
+                stop_flatten INTEGER NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS tracked_orders (
+                venue TEXT NOT NULL,
+                order_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                record_json TEXT NOT NULL,
+                PRIMARY KEY (venue, order_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_tracked_orders_task ON tracked_orders(task_id);
 
             CREATE TABLE IF NOT EXISTS cycles (
                 cycle_id TEXT PRIMARY KEY,
@@ -147,6 +177,10 @@ impl VolStore {
             "ALTER TABLE tasks ADD COLUMN wear_reset_ts_ms INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN stop_flatten INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(Self {
             conn: Mutex::new(conn),
             ledger_path,
@@ -195,15 +229,16 @@ impl VolStore {
         let conn = self.conn.lock();
         conn.execute(
             r#"
-            INSERT INTO tasks (id, status, status_reason, config_json, cycle_seq, created_ts_ms, updated_ts_ms, wear_reset_ts_ms)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            INSERT INTO tasks (id, status, status_reason, config_json, cycle_seq, created_ts_ms, updated_ts_ms, wear_reset_ts_ms, stop_flatten)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
             ON CONFLICT(id) DO UPDATE SET
                 status = excluded.status,
                 status_reason = excluded.status_reason,
                 config_json = excluded.config_json,
                 cycle_seq = excluded.cycle_seq,
                 updated_ts_ms = excluded.updated_ts_ms,
-                wear_reset_ts_ms = excluded.wear_reset_ts_ms
+                wear_reset_ts_ms = excluded.wear_reset_ts_ms,
+                stop_flatten = excluded.stop_flatten
             "#,
             params![
                 task.config.id,
@@ -213,7 +248,8 @@ impl VolStore {
                 task.cycle_seq as i64,
                 task.created_ts_ms,
                 task.updated_ts_ms,
-                task.wear_reset_ts_ms
+                task.wear_reset_ts_ms,
+                if task.stop_flatten { 1i64 } else { 0i64 }
             ],
         )?;
         Ok(())
@@ -222,7 +258,7 @@ impl VolStore {
     pub fn load_tasks(&self) -> Result<Vec<StoredTask>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT status, status_reason, config_json, cycle_seq, created_ts_ms, updated_ts_ms, wear_reset_ts_ms FROM tasks ORDER BY created_ts_ms ASC",
+            "SELECT status, status_reason, config_json, cycle_seq, created_ts_ms, updated_ts_ms, wear_reset_ts_ms, stop_flatten FROM tasks ORDER BY created_ts_ms ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             let status_s: String = row.get(0)?;
@@ -232,6 +268,7 @@ impl VolStore {
             let created_ts_ms: i64 = row.get(4)?;
             let updated_ts_ms: i64 = row.get(5)?;
             let wear_reset_ts_ms: i64 = row.get(6)?;
+            let stop_flatten_i: i64 = row.get(7)?;
             Ok((
                 status_s,
                 status_reason,
@@ -240,6 +277,7 @@ impl VolStore {
                 created_ts_ms,
                 updated_ts_ms,
                 wear_reset_ts_ms,
+                stop_flatten_i,
             ))
         })?;
         let mut out = Vec::new();
@@ -252,6 +290,7 @@ impl VolStore {
                 created_ts_ms,
                 updated_ts_ms,
                 wear_reset_ts_ms,
+                stop_flatten_i,
             ) = r?;
             if let Ok(config) = serde_json::from_str::<VolTaskConfig>(&cfg_json) {
                 out.push(StoredTask {
@@ -262,7 +301,46 @@ impl VolStore {
                     created_ts_ms,
                     updated_ts_ms,
                     wear_reset_ts_ms,
+                    stop_flatten: stop_flatten_i != 0,
                 });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_tracked_order(&self, ord: &StoredTrackedOrder) -> Result<()> {
+        let rec_json = serde_json::to_string(ord)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            r#"
+            INSERT INTO tracked_orders (venue, order_id, task_id, record_json)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(venue, order_id) DO UPDATE SET
+                task_id = excluded.task_id,
+                record_json = excluded.record_json
+            "#,
+            params![ord.venue.as_str(), ord.order_id, ord.task_id, rec_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_tracked_order(&self, venue: VenueId, order_id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM tracked_orders WHERE venue = ?1 AND order_id = ?2",
+            params![venue.as_str(), order_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_tracked_orders(&self) -> Result<Vec<StoredTrackedOrder>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT record_json FROM tracked_orders")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Ok(rec) = serde_json::from_str::<StoredTrackedOrder>(&r?) {
+                out.push(rec);
             }
         }
         Ok(out)
@@ -270,6 +348,7 @@ impl VolStore {
 
     pub fn delete_task(&self, task_id: &str) -> Result<()> {
         let conn = self.conn.lock();
+        conn.execute("DELETE FROM tracked_orders WHERE task_id = ?1", params![task_id])?;
         conn.execute("DELETE FROM tasks WHERE id = ?1", params![task_id])?;
         Ok(())
     }
@@ -687,6 +766,7 @@ mod tests {
                 created_ts_ms: 1000,
                 updated_ts_ms: 1000,
                 wear_reset_ts_ms: 0,
+                stop_flatten: false,
             })
             .unwrap();
         let tasks = store.load_tasks().unwrap();

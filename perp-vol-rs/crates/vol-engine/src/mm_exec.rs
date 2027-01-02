@@ -2,10 +2,11 @@ use crate::engine::{make_vol_cloid, OrderOwnership, TrackedOrder, VolEngine};
 use chrono::{Timelike, Utc};
 use tracing::{info, warn};
 use vol_core::{
-    compute_ioc_price, compute_mm_quote, now_ms, pacer_allows_new_cycle, CyclePhase, CycleRecord,
-    FillEvent, MmPosition, MmQuoteTarget, MmSymbolSignal, OrderPolicy, Side, TaskStatus, VenueId,
-    VolMode, VolTaskConfig,
+    canonical_symbol, compute_ioc_price, compute_mm_quote, now_ms, pacer_allows_new_cycle,
+    CyclePhase, CycleRecord, FillEvent, MmPosition, MmQuoteTarget, MmSymbolSignal, OrderPolicy,
+    Side, TaskStatus, VenueId, VolMode, VolTaskConfig,
 };
+use vol_store::StoredTrackedOrder;
 use vol_venues::PlaceLimitReq;
 
 /// Per-symbol runtime state for Mode M5 (`VolMode::SingleVenueMm`).
@@ -19,6 +20,7 @@ pub(crate) struct MmSymbolRuntime {
     pub last_bid_req_ms: i64,
     pub last_ask_req_ms: i64,
     pub last_flatten_ms: i64,
+    pub unaccounted_stop_seen: bool,
     pub last_note: String,
 }
 
@@ -132,8 +134,33 @@ impl VolEngine {
             )
         };
 
-        // Stopped/Idle with nothing open -> skip
-        if matches!(status, TaskStatus::Idle | TaskStatus::Stopped) {
+        // Idle -> skip; Stopped -> normally skip, EXCEPT if a delayed fill/order appeared after
+        // stop (e.g. flatten=true with open inventory, or lingering resting order) -> re-arm Stopping!
+        if status == TaskStatus::Idle {
+            return;
+        }
+        if status == TaskStatus::Stopped {
+            let needs_rearm = self
+                .tasks
+                .get(task_id)
+                .map(|tr| {
+                    tr.mm_syms.iter().any(|(sym, mm)| {
+                        let dust = Self::qty_step_for(&self.specs, cfg.primary_venue, sym);
+                        mm.bid_order.is_some()
+                            || mm.ask_order.is_some()
+                            || (tr.stop_flatten && mm.has_open_pos(dust))
+                    })
+                })
+                .unwrap_or(false);
+            if !needs_rearm {
+                return;
+            }
+            if let Some(tr) = self.tasks.get_mut(task_id) {
+                tr.stored.status = TaskStatus::Stopping;
+                tr.stored.updated_ts_ms = now;
+                let _ = self.store.upsert_task(&tr.stored);
+            }
+            self.tick_mm_flatten_all(task_id, &cfg, now).await;
             return;
         }
 
@@ -567,6 +594,21 @@ impl VolEngine {
         );
 
         if policy != OrderPolicy::Ioc {
+            let _ = self.store.upsert_tracked_order(&StoredTrackedOrder {
+                task_id: task_id.to_string(),
+                cycle_id: format!("mm:{task_id}:{symbol}"),
+                venue: cfg.primary_venue,
+                symbol: symbol.to_string(),
+                order_id: oid.clone(),
+                client_order_id: norm_cloid.clone(),
+                side,
+                price,
+                qty,
+                reduce_only,
+                is_hedge: false,
+                is_exit: reduce_only,
+                placed_ts_ms: now,
+            });
             if let Some(tr) = self.tasks.get_mut(task_id) {
                 let mm = tr.mm_syms.entry(symbol.to_string()).or_default();
                 let tracked = TrackedOrder {
@@ -630,7 +672,8 @@ impl VolEngine {
             let mm = tr.mm_syms.entry(fill.symbol.clone()).or_default();
 
             // Clear matched resting order slot if order_id/cloid matches
-            let clear_if_match = |slot: &mut Option<TrackedOrder>| {
+            let mut cleared_oid: Option<String> = None;
+            let clear_if_match = |slot: &mut Option<TrackedOrder>, out_oid: &mut Option<String>| {
                 let matched = slot.as_ref().map(|o| {
                     o.order_id == fill.order_id
                         || fill
@@ -642,6 +685,7 @@ impl VolEngine {
                 if matched == Some(true) {
                     if let Some(ref mut o) = slot {
                         if fill.qty + dust >= o.qty {
+                            *out_oid = Some(o.order_id.clone());
                             *slot = None;
                         } else {
                             o.qty = (o.qty - fill.qty).max(0.0);
@@ -650,8 +694,11 @@ impl VolEngine {
                 }
             };
             match fill.side {
-                Side::Buy => clear_if_match(&mut mm.bid_order),
-                Side::Sell => clear_if_match(&mut mm.ask_order),
+                Side::Buy => clear_if_match(&mut mm.bid_order, &mut cleared_oid),
+                Side::Sell => clear_if_match(&mut mm.ask_order, &mut cleared_oid),
+            }
+            if let Some(oid) = cleared_oid {
+                let _ = self.store.delete_tracked_order(fill.venue, &oid);
             }
 
             // Determine whether this fill is opening/adding vs reducing
@@ -661,6 +708,20 @@ impl VolEngine {
                 mm.signal.record_fill_cooldown(fill.side, now, 2_000);
             }
             let (_closed, _rpnl) = mm.pos.apply_fill(fill.side, fill.price, fill.qty, fill.ts_ms);
+            mm.unaccounted_stop_seen = false;
+
+            // If a delayed fill arrives AFTER the task transitioned to Stopped under flatten=true,
+            // immediately re-enter Stopping so the next tick flattens the residual exposure!
+            if tr.stored.status == TaskStatus::Stopped && tr.stop_flatten && mm.has_open_pos(dust)
+            {
+                warn!(
+                    "[vol-mm] [{}] delayed fill arrived after stop (flatten=true) on {} (pos={:+.6}) -> re-entering Stopping",
+                    task_id, fill.symbol, mm.pos.qty
+                );
+                tr.stored.status = TaskStatus::Stopping;
+                tr.stored.updated_ts_ms = now;
+                let _ = self.store.upsert_task(&tr.stored);
+            }
 
             // Create / update / settle CycleRecord so SQLite, wear_bps, CPM & venue-ledger stay 100% exact!
             let mut settled_cyc: Option<CycleRecord> = None;
@@ -862,9 +923,13 @@ impl VolEngine {
                         if !lingering.is_empty() {
                             exchange_orders_clear = false;
                             for o in lingering {
-                                let _ = v_arc
+                                if v_arc
                                     .cancel_order(&o.symbol, &o.order_id, o.client_order_id.as_deref())
-                                    .await;
+                                    .await
+                                    .is_ok()
+                                {
+                                    let _ = self.store.delete_tracked_order(cfg.primary_venue, &o.order_id);
+                                }
                             }
                             // Re-verify once after sweep
                             if let Ok(after) = v_arc.fetch_open_orders(None).await {
@@ -899,6 +964,100 @@ impl VolEngine {
             }
         }
 
+        // 2b. When flattening, verify ACTUAL exchange position (minus foreign & other-task positions)
+        //     before allowing Stopping -> Stopped so queued or delayed fills never slip through!
+        let mut exchange_pos_clear = true;
+        if should_flatten && !self.risk.dry_run {
+            if let Some(v_arc) = self.venues.get(&cfg.primary_venue).cloned() {
+                match v_arc.fetch_account_snapshot().await {
+                    Ok(snap) => {
+                        let mut check_syms: std::collections::HashSet<String> =
+                            cfg.canonical_symbols().into_iter().collect();
+                        if let Some(tr) = self.tasks.get(task_id) {
+                            for s in tr.mm_syms.keys() {
+                                check_syms.insert(canonical_symbol(s));
+                            }
+                        }
+                        // Other vol tasks' tracked open positions on this venue
+                        let mut other_vol_pos: std::collections::HashMap<String, f64> =
+                            std::collections::HashMap::new();
+                        for (other_id, otr) in &self.tasks {
+                            if other_id == task_id {
+                                continue;
+                            }
+                            if let Some(ref ac) = otr.active_cycle {
+                                if ac.cycle.primary_venue == cfg.primary_venue {
+                                    *other_vol_pos
+                                        .entry(canonical_symbol(&ac.cycle.symbol))
+                                        .or_insert(0.0) += ac.cycle.primary_open_qty();
+                                }
+                                if ac.cycle.hedge_venue == cfg.primary_venue {
+                                    *other_vol_pos
+                                        .entry(canonical_symbol(&ac.cycle.symbol))
+                                        .or_insert(0.0) += ac.cycle.hedge_open_qty();
+                                }
+                            }
+                            if otr.stored.config.primary_venue == cfg.primary_venue {
+                                for (s, m) in &otr.mm_syms {
+                                    *other_vol_pos.entry(canonical_symbol(s)).or_insert(0.0) +=
+                                        m.pos.qty;
+                                }
+                            }
+                        }
+                        for sym in check_syms {
+                            let dust = Self::qty_step_for(&self.specs, cfg.primary_venue, &sym);
+                            let ex_qty = snap
+                                .positions
+                                .iter()
+                                .find(|p| canonical_symbol(&p.symbol) == sym)
+                                .map(|p| p.qty)
+                                .unwrap_or(0.0);
+                            let foreign_q = self.guard.foreign_pos_qty(cfg.primary_venue, &sym);
+                            let other_q = other_vol_pos.get(&sym).copied().unwrap_or(0.0);
+                            let owned_live_qty = ex_qty - other_q - foreign_q;
+                            if owned_live_qty.abs() >= dust {
+                                exchange_pos_clear = false;
+                                // If local `mm.pos.qty` doesn't reflect this exchange fill yet:
+                                // wait 1 tick for queued WS Fill events; if still unaccounted on
+                                // a subsequent tick, send protective reduce-only IOC directly!
+                                let already_queued_flat =
+                                    to_flatten.iter().any(|(s, _, _)| canonical_symbol(s) == sym);
+                                if !already_queued_flat {
+                                    if let Some(tr) = self.tasks.get_mut(task_id) {
+                                        let mm = tr.mm_syms.entry(sym.clone()).or_default();
+                                        if mm.unaccounted_stop_seen
+                                            && (now - mm.last_flatten_ms >= 2_500 || self.sim_mode)
+                                        {
+                                            let close_side = if owned_live_qty > 0.0 {
+                                                Side::Sell
+                                            } else {
+                                                Side::Buy
+                                            };
+                                            mm.last_flatten_ms = now;
+                                            to_flatten.push((
+                                                sym.clone(),
+                                                close_side,
+                                                owned_live_qty.abs(),
+                                            ));
+                                        } else {
+                                            mm.unaccounted_stop_seen = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            "[vol-mm] [{}] account snapshot verify during stop failed: {}",
+                            task_id, e
+                        );
+                        exchange_pos_clear = false;
+                    }
+                }
+            }
+        }
+
         // 3. Flatten inventory ONLY when stop_flatten / HaltedRisk is requested!
         for (sym, side, qty) in &to_flatten {
             let spec = self.specs.read().get(&(cfg.primary_venue, sym.clone())).cloned();
@@ -920,8 +1079,10 @@ impl VolEngine {
         }
 
         // 4. Transition Stopping -> Stopped ONLY after ALL orders are confirmed cleared
-        //    (and when should_flatten, all positions are confirmed flat)!
+        //    (and when should_flatten, BOTH local & exchange positions are confirmed flat)!
         let ready_to_stop = exchange_orders_clear
+            && exchange_pos_clear
+            && to_flatten.is_empty()
             && self
                 .tasks
                 .get(task_id)

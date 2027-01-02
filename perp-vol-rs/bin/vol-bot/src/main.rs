@@ -294,6 +294,7 @@ async fn main() -> Result<()> {
                 created_ts_ms: now,
                 updated_ts_ms: now,
                 wear_reset_ts_ms: 0,
+                stop_flatten: false,
             });
         }
     }
