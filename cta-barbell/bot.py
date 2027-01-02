@@ -303,14 +303,29 @@ class CtaBarbellBot:
     def get_live_account_state(self) -> tuple[float, dict[str, float]]:
         query_addr = self.vault_addr or self.account_addr
         st = self.info.user_state(query_addr)
-        eq = float(st["marginSummary"]["accountValue"])
+        if not isinstance(st, dict):
+            raise RuntimeError(f"Invalid user_state payload type: {type(st).__name__}")
+        margin = st.get("marginSummary")
+        if not isinstance(margin, dict) or margin.get("accountValue") is None:
+            raise RuntimeError("Incomplete user_state payload: missing marginSummary.accountValue")
+        if "assetPositions" not in st or not isinstance(st["assetPositions"], list):
+            raise RuntimeError("Incomplete user_state payload: missing or non-list assetPositions")
+        eq = float(margin["accountValue"])
+        if not math.isfinite(eq):
+            raise RuntimeError(f"Non-finite accountValue in user_state: {eq!r}")
         pos_map: dict[str, float] = {}
         pos_meta: dict[str, dict[str, float]] = {}
-        for ap in st.get("assetPositions", []):
-            p = ap.get("position", {})
-            coin = str(p.get("coin", ""))
-            szi = float(p.get("szi") or 0.0)
-            if coin and abs(szi) > 1e-12:
+        for ap in st["assetPositions"]:
+            if not isinstance(ap, dict) or not isinstance(ap.get("position"), dict):
+                raise RuntimeError(f"Malformed assetPositions entry in user_state: {ap!r}")
+            p = ap["position"]
+            coin = str(p.get("coin") or "")
+            if not coin or p.get("szi") is None:
+                raise RuntimeError(f"Incomplete position entry in user_state: {p!r}")
+            szi = float(p["szi"])
+            if not math.isfinite(szi):
+                raise RuntimeError(f"Non-finite szi for {coin}: {szi!r}")
+            if abs(szi) > 1e-12:
                 pos_map[coin] = szi
                 pos_meta[coin] = {
                     "entry_px": float(p.get("entryPx") or 0.0),
@@ -493,6 +508,21 @@ class CtaBarbellBot:
             self.state["flatten_alerted"] = False
             self._save_state()
 
+        if self.state.get("halted") and not self.state.get("pending_flatten"):
+            ok_oo_chk, oo_chk, oo_chk_err = self._query_open_orders_safe()
+            if pos_map or (not ok_oo_chk) or oo_chk:
+                self.state["pending_flatten"] = True
+                self.state["flatten_last_error"] = (
+                    oo_chk_err
+                    if not ok_oo_chk
+                    else f"residual_while_halted: pos={pos_map} open_orders={len(oo_chk)}"
+                )
+                log.error(
+                    "Halted bot detected residual exposure/open orders (%s) — re-arming pending_flatten!",
+                    self.state["flatten_last_error"],
+                )
+                self._save_state()
+
         if self.state.get("pending_flatten"):
             retry_secs = max(0.0, float(self.cfg["execution"].get("flatten_retry_secs", 15.0)))
             now_ts = now_utc.timestamp()
@@ -547,6 +577,7 @@ class CtaBarbellBot:
         info_map: dict[str, dict[str, Any]],
         reduce_only: bool = False,
         return_report: bool = False,
+        start_pos_override: dict[str, float] | None = None,
     ) -> Any:
         assert self.exchange is not None
         ex_cfg = self.cfg["execution"]
@@ -556,7 +587,35 @@ class CtaBarbellBot:
         # Reduce-only flattening MUST clear residuals even below normal min_trade_usd!
         min_trade = 0.0 if reduce_only else float(ex_cfg["min_trade_usd"])
 
-        _, start_pos = self.get_live_account_state()
+        watched_syms = set(deltas.keys())
+        active_oids: dict[str, int] = {}
+        uncertain_syms: set[str] = set()
+        exec_log: list[dict[str, Any]] = []
+        errors: list[str] = []
+
+        # Pre-flight: check & clear any pre-existing resting orders on target symbols BEFORE
+        # placing the first order so stale orders from a prior round/restart can NEVER cause duplicates!
+        preflight_cleared_orders = False
+        if watched_syms:
+            ok_oo, existing_oo, oo_err = self._query_open_orders_safe()
+            if not ok_oo:
+                errors.append(oo_err)
+                uncertain_syms.update(watched_syms)
+            else:
+                for o in existing_oo:
+                    coin = str(o.get("coin", ""))
+                    if coin in watched_syms:
+                        active_oids[coin] = int(o["oid"])
+                        preflight_cleared_orders = True
+                if preflight_cleared_orders:
+                    c_errs = self._cancel_and_confirm_clear(watched_syms, active_oids, uncertain_syms)
+                    errors.extend(c_errs)
+
+        if start_pos_override is not None and not preflight_cleared_orders and not uncertain_syms:
+            start_pos = dict(start_pos_override)
+        else:
+            _, start_pos = self.get_live_account_state()
+
         target_pos: dict[str, float] = {}
         for sym, d_qty in deltas.items():
             cur_q = float(start_pos.get(sym, 0.0))
@@ -572,17 +631,15 @@ class CtaBarbellBot:
                 target_pos[sym] = cur_q + d_qty
 
         watched_syms = set(target_pos.keys())
-        active_oids: dict[str, int] = {}
-        uncertain_syms: set[str] = set()
-        exec_log: list[dict[str, Any]] = []
-        errors: list[str] = []
+        used_phase1 = False
 
         # Phase 1: Passive ALO Maker chase at BBO touch (target-net-position reconciled!)
         if chase_secs > 0 and target_pos:
+            used_phase1 = True
             deadline = time.time() + chase_secs
             first_iter = True
             while time.time() < deadline:
-                if active_oids or uncertain_syms:
+                if not first_iter and (active_oids or uncertain_syms):
                     c_errs = self._cancel_and_confirm_clear(watched_syms, active_oids, uncertain_syms)
                     errors.extend(c_errs)
 
@@ -663,20 +720,18 @@ class CtaBarbellBot:
                 c_errs = self._cancel_and_confirm_clear(watched_syms, active_oids, uncertain_syms)
                 errors.extend(c_errs)
 
-        # In reduce_only mode, also cancel ALL resting orders on target symbols before sweeping IOC
-        if reduce_only and watched_syms:
-            c_errs = self._cancel_and_confirm_clear(watched_syms, active_oids, uncertain_syms)
-            errors.extend(c_errs)
-
         # Phase 2: IOC sweep strictly against fresh post-cancel live positions
         if target_pos:
-            try:
-                _, live_pos = self.get_live_account_state()
-            except Exception as e:
-                err_msg = f"get_live_account_state failed before IOC sweep: {e}"
-                log.error(err_msg)
-                errors.append(err_msg)
-                return {"exec_log": exec_log, "errors": errors, "uncertain_syms": sorted(uncertain_syms)} if return_report else exec_log
+            if not used_phase1 and not active_oids and not uncertain_syms:
+                live_pos = start_pos
+            else:
+                try:
+                    _, live_pos = self.get_live_account_state()
+                except Exception as e:
+                    err_msg = f"get_live_account_state failed before IOC sweep: {e}"
+                    log.error(err_msg)
+                    errors.append(err_msg)
+                    return {"exec_log": exec_log, "errors": errors, "uncertain_syms": sorted(uncertain_syms)} if return_report else exec_log
 
             for sym, tgt_qty in target_pos.items():
                 if sym in uncertain_syms:
@@ -824,9 +879,11 @@ class CtaBarbellBot:
         if self.live:
             # First cancel any stray account-wide open orders (even on symbols not in cur_pos)
             ok_oo, open_orders, oo_err = self._query_open_orders_safe()
+            canceled_any = False
             if not ok_oo:
                 errors.append(oo_err)
             elif open_orders and self.exchange is not None:
+                canceled_any = True
                 for o in open_orders:
                     try:
                         self.exchange.cancel(str(o["coin"]), int(o["oid"]))
@@ -834,13 +891,25 @@ class CtaBarbellBot:
                         errors.append(f"cancel_all({o.get('coin')},{o.get('oid')}) failed: {e}")
 
             if deltas:
-                rep = self._execute_delta_live(deltas, info_map, reduce_only=True, return_report=True)
-                exec_log.extend(rep.get("exec_log") or [])
-                errors.extend(rep.get("errors") or [])
+                try:
+                    rep = self._execute_delta_live(
+                        deltas,
+                        info_map,
+                        reduce_only=True,
+                        return_report=True,
+                        start_pos_override=None if (canceled_any or not ok_oo) else cur_pos,
+                    )
+                    exec_log.extend(rep.get("exec_log") or [])
+                    errors.extend(rep.get("errors") or [])
+                except Exception as e:
+                    errors.append(f"flatten _execute_delta_live failed: {e}")
 
-            # Re-verify actual post-flatten positions & open orders on the exchange
+            # Re-verify actual post-flatten positions & open orders on the exchange.
+            # NEVER clear pending_flatten unless account_verified is True AND assetPositions was valid!
+            account_verified = False
             try:
                 eq_after, residual_pos = self.get_live_account_state()
+                account_verified = True
             except Exception as e:
                 errors.append(f"post-flatten user_state failed: {e}")
                 eq_after = float(self.state.get("last_equity_usd") or 0.0)
@@ -849,9 +918,15 @@ class CtaBarbellBot:
             ok_oo2, remaining_oo, oo_err2 = self._query_open_orders_safe()
             if not ok_oo2:
                 errors.append(oo_err2)
-            all_flat = (len(residual_pos) == 0) and ok_oo2 and (len(remaining_oo) == 0)
+            all_flat = (
+                account_verified
+                and (len(residual_pos) == 0)
+                and ok_oo2
+                and (len(remaining_oo) == 0)
+            )
             return {
                 "all_flat": all_flat,
+                "account_verified": account_verified,
                 "residual_pos": residual_pos,
                 "open_orders": remaining_oo if ok_oo2 else [],
                 "errors": errors,
@@ -1076,6 +1151,21 @@ class CtaBarbellBot:
         )
 
         # If restarting while a drawdown flatten was still pending, immediately resume flattening!
+        if self.state.get("halted") and not self.state.get("pending_flatten"):
+            ok_oo_chk, oo_chk, oo_chk_err = self._query_open_orders_safe()
+            if pos_map or (not ok_oo_chk) or oo_chk:
+                self.state["pending_flatten"] = True
+                self.state["flatten_last_error"] = (
+                    oo_chk_err
+                    if not ok_oo_chk
+                    else f"residual_while_halted: pos={pos_map} open_orders={len(oo_chk)}"
+                )
+                log.error(
+                    "Halted bot detected residual exposure/open orders (%s) — re-arming pending_flatten!",
+                    self.state["flatten_last_error"],
+                )
+                self._save_state()
+
         if self.state.get("pending_flatten"):
             try:
                 now_utc = datetime.now(timezone.utc)

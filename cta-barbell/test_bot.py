@@ -291,12 +291,14 @@ class TestCtaBarbell(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             bot, _ = self._make_live_bot(td, {"execution": {"alo_chase_secs": 15, "alo_reprice_secs": 5}})
             orders_sent = []
+            open_book: list[dict] = []
             bot.get_live_account_state = lambda: (1800.0, {})
             bot.exchange.cancel.side_effect = TimeoutError("cancel timeout")
-            bot.info.open_orders.return_value = [{"coin": "X", "oid": 303}]
+            bot.info.open_orders.side_effect = lambda _a: list(open_book)
 
             def fake_order(sym, is_buy, sz, px, order_type, reduce_only=False):
                 orders_sent.append((sym, is_buy, sz, order_type["limit"]["tif"]))
+                open_book.append({"coin": sym, "oid": 303})
                 return {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 303}}]}}}
 
             bot.exchange.order.side_effect = fake_order
@@ -432,6 +434,90 @@ class TestCtaBarbell(unittest.TestCase):
                 }))
                 detail_stale = cta_dash._build_state(portal=False)
                 self.assertTrue(detail_stale["snapshot_stale"])
+
+    def test_issue01ab_cancel_fill_unknown_account_and_missing_positions(self):
+        """#01a/#01b: Failed post-flatten account verification or missing `assetPositions` must NEVER clear pending_flatten."""
+        info_map = {"X": {"mid_px": 100.0, "sz_decimals": 2}}
+        t0 = datetime(2027, 1, 2, 10, 0, tzinfo=timezone.utc)
+        t1 = datetime(2027, 1, 2, 10, 5, tzinfo=timezone.utc)
+
+        def acct(q):
+            return {
+                "marginSummary": {"accountValue": "1540"},
+                "assetPositions": [{"position": {"coin": "X", "szi": str(q), "entryPx": "100"}}] if q else [],
+            }
+
+        # 01a: Cancel race fills order while post-cancel user_state times out -> MUST keep pending_flatten=True & flatten next check!
+        with tempfile.TemporaryDirectory() as td:
+            bot, _ = self._make_live_bot(td)
+            bot.state.update(peak_initialized=True, initial_equity_usd=1800.0, peak_equity_usd=1800.0)
+            order = {"coin": "X", "oid": 7}
+            oo_seq = iter([[order], [order]])
+            bot.info.open_orders.side_effect = lambda _a: next(oo_seq, [])
+            bot.exchange.cancel.side_effect = TimeoutError("order filled while cancelling")
+            bot.info.user_state.side_effect = [
+                acct(0),
+                TimeoutError("post cancel account unavailable"),
+                acct(1),
+                acct(0),
+            ]
+            bot.exchange.order.return_value = {
+                "status": "ok",
+                "response": {"data": {"statuses": [{"filled": {"totalSz": "1.0", "avgPx": "100.0"}}]}},
+            }
+            with patch.object(bot, "fetch_bbo", return_value=(99.0, 101.0)):
+                bot.check_drawdown_guard(info_map, t0)
+                self.assertTrue(bot.state["pending_flatten"])
+                _, p2, _ = bot.check_drawdown_guard(info_map, t1)
+                self.assertEqual(bot.exchange.order.call_count, 1)
+                self.assertFalse(bot.state["pending_flatten"])
+                self.assertEqual(p2, {})
+
+        # 01b: Missing `assetPositions` after IOC rejection -> raises & keeps pending_flatten=True!
+        with tempfile.TemporaryDirectory() as td:
+            bot, _ = self._make_live_bot(td)
+            bot.state.update(peak_initialized=True, initial_equity_usd=1800.0, peak_equity_usd=1800.0)
+            bot.info.open_orders.return_value = []
+            bot.exchange.order.return_value = {
+                "status": "ok",
+                "response": {"data": {"statuses": [{"error": "rejected"}]}},
+            }
+            bot.info.user_state.side_effect = [
+                acct(1),
+                {"marginSummary": {"accountValue": "1540"}},
+                acct(1),
+                acct(1),
+            ]
+            with patch.object(bot, "fetch_bbo", return_value=(99.0, 101.0)):
+                bot.check_drawdown_guard(info_map, t0)
+                self.assertTrue(bot.state["pending_flatten"])
+                bot.check_drawdown_guard(info_map, t1)
+                self.assertTrue(bot.state["pending_flatten"])
+                self.assertEqual(bot.exchange.order.call_count, 2)
+
+    def test_issue02_existing_live_order_blocks_duplicate_first_order(self):
+        """#02: Pre-existing uncancellable open order on target symbol must block placing any duplicate first order."""
+        info_map = {"X": {"mid_px": 100.0, "sz_decimals": 2}}
+        with tempfile.TemporaryDirectory() as td:
+            bot, _ = self._make_live_bot(td)
+            bot.get_live_account_state = lambda: (1800.0, {})
+            oo = [{"coin": "X", "oid": 5, "side": "B", "sz": "1"}]
+            bot.info.open_orders.side_effect = lambda _a: list(oo)
+            bot.exchange.cancel.side_effect = TimeoutError("old order still open")
+            calls = []
+
+            def fake_order(*args, **kw):
+                calls.append(args)
+                return {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 6}}]}}}
+
+            bot.exchange.order.side_effect = fake_order
+            t = [1000.0]
+            with patch.object(bot, "fetch_bbo", return_value=(99.0, 101.0)), \
+                 patch("bot.time.time", side_effect=lambda: t[0]), \
+                 patch("bot.time.sleep", side_effect=lambda s: t.__setitem__(0, t[0] + 200)):
+                rep = bot._execute_delta_live({"X": 1.0}, info_map, return_report=True)
+            self.assertEqual(calls, [], f"Must NOT place order while prior oid=5 is open: {calls}")
+            self.assertIn("X", rep["uncertain_syms"])
 
 
 if __name__ == "__main__":
