@@ -8,7 +8,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
-use vol_core::{preview_estimate, PreviewRequest, VolTaskConfig};
+use vol_core::{preview_estimate, PreviewRequest, VenueId, VolTaskConfig};
 use vol_engine::{EngineCmd, EngineHandle};
 
 const INDEX_HTML: &str = include_str!("ui.html");
@@ -23,6 +23,7 @@ pub fn router(handle: EngineHandle) -> Router {
         .route("/api/tasks/:id/start", post(start_task))
         .route("/api/tasks/:id/pause", post(pause_task))
         .route("/api/tasks/:id/stop", post(stop_task))
+        .route("/api/tasks/:id/resolve-pending-order", post(resolve_pending_order))
         .route("/api/tasks/:id/update", post(update_task))
         .route("/api/tasks/:id", delete(delete_task))
         .route("/api/reconcile", post(force_reconcile))
@@ -162,6 +163,48 @@ async fn stop_task(
         Ok(Ok(view)) => (StatusCode::OK, Json(json!({"ok": true, "task": view}))),
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "reply_dropped"}))),
+    }
+}
+
+#[derive(Deserialize)]
+struct ResolvePendingOrderBody {
+    venue: VenueId,
+    order_id: String,
+    filled_qty: f64,
+    #[serde(default)]
+    avg_px: f64,
+}
+
+async fn resolve_pending_order(
+    State(h): State<EngineHandle>,
+    Path(id): Path<String>,
+    Json(body): Json<ResolvePendingOrderBody>,
+) -> impl IntoResponse {
+    let (tx, rx) = oneshot::channel();
+    if h.cmd_tx
+        .send(EngineCmd::ResolvePendingOrder {
+            task_id: id,
+            venue: body.venue,
+            order_id: body.order_id,
+            filled_qty: body.filled_qty,
+            avg_px: body.avg_px,
+            reply: tx,
+        })
+        .await
+        .is_err()
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "engine_down"})),
+        );
+    }
+    match rx.await {
+        Ok(Ok(view)) => (StatusCode::OK, Json(json!({"ok": true, "task": view}))),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "reply_dropped"})),
+        ),
     }
 }
 

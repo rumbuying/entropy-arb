@@ -278,6 +278,114 @@ impl PopDexVenue {
         let cu = canonical_symbol(canon_sym);
         self.sym_meta.read().get(&cu).cloned()
     }
+
+    pub(crate) fn parse_order_terminal_check(order_body: &Value, order_id: &str) -> Result<f64> {
+        if order_body.get("code").and_then(|c| c.as_str()) != Some("200") {
+            return Err(anyhow!("PopDEX order lookup non-200 for {order_id}: {order_body}"));
+        }
+        let Some(d) = order_body.get("data").filter(|v| v.is_object()) else {
+            return Err(anyhow!("PopDEX order lookup missing data object for {order_id}"));
+        };
+        let status = d.get("status").and_then(|s| s.as_str()).unwrap_or("");
+        if !matches!(
+            status,
+            "FullyFilled" | "Cancelled" | "PartiallyFilledCancelled" | "Rejected"
+        ) {
+            return Err(anyhow!(
+                "PopDEX order {order_id} not terminal yet (status={status})"
+            ));
+        }
+        Ok(j_f64(d.get("filledQty")).abs())
+    }
+
+    pub(crate) fn parse_order_fills_rows(
+        fills_body: &Value,
+        default_canon_sym: &str,
+        order_id: &str,
+        expected_filled: f64,
+        v2c: &HashMap<String, String>,
+    ) -> Result<Vec<FillEvent>> {
+        if fills_body.get("code").and_then(|c| c.as_str()) != Some("200") {
+            return Err(anyhow!(
+                "PopDEX trade/fills non-200 for {order_id}: {fills_body}"
+            ));
+        }
+        let rows = fills_body
+            .get("data")
+            .and_then(|d| d.as_array())
+            .ok_or_else(|| anyhow!("PopDEX trade/fills missing data array for {order_id}"))?;
+        let mut out = Vec::with_capacity(rows.len());
+        let mut sum_qty = 0.0;
+        for row in rows {
+            let row_oid = row.get("orderId").and_then(|x| x.as_str()).unwrap_or("");
+            if !row_oid.is_empty() && row_oid != order_id {
+                continue;
+            }
+            let exec_id = row
+                .get("execId")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let qty = j_f64(row.get("execQty")).abs();
+            let price = j_f64(row.get("execPrice"));
+            if exec_id.is_empty() || qty <= 0.0 || price <= 0.0 {
+                continue;
+            }
+            let vs = row
+                .get("symbol")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_uppercase();
+            let canon = if vs.is_empty() {
+                canonical_symbol(default_canon_sym)
+            } else {
+                v2c.get(&vs)
+                    .cloned()
+                    .unwrap_or_else(|| canonical_symbol(&vs))
+            };
+            let side = match row.get("side").and_then(|s| s.as_str()) {
+                Some("Buy") | Some("buy") => Side::Buy,
+                _ => Side::Sell,
+            };
+            let fee_usd = row
+                .get("feeDetail")
+                .and_then(|f| f.as_array())
+                .map(|arr| arr.iter().map(|i| j_f64(i.get("fee"))).sum::<f64>())
+                .unwrap_or(0.0);
+            let is_maker = row
+                .get("tradeScope")
+                .and_then(|s| s.as_str())
+                .map(|s| s.eq_ignore_ascii_case("Maker"))
+                .unwrap_or(false);
+            let cloid = row
+                .get("clientOid")
+                .and_then(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let ts_ms = j_f64(row.get("updatedAt").or_else(|| row.get("createdAt"))) as i64;
+            sum_qty += qty;
+            out.push(FillEvent {
+                venue: VenueId::PopDex,
+                symbol: canon,
+                trade_id: exec_id,
+                order_id: order_id.to_string(),
+                client_order_id: cloid,
+                side,
+                price,
+                qty,
+                fee_usd,
+                is_maker,
+                ts_ms: if ts_ms > 0 { ts_ms } else { now_ms() },
+            });
+        }
+        if expected_filled > 1e-12 && sum_qty + 1e-6 < expected_filled {
+            return Err(anyhow!(
+                "PopDEX trade/fills incomplete for {order_id}: sum_qty={sum_qty} < expected={expected_filled}"
+            ));
+        }
+        Ok(out)
+    }
 }
 
 #[async_trait]
@@ -888,6 +996,66 @@ impl VolVenue for PopDexVenue {
         Ok(())
     }
 
+    fn supports_order_fill_lookup(&self) -> bool {
+        true
+    }
+
+    async fn fetch_order_fills(
+        &self,
+        canonical_sym: &str,
+        order_id: &str,
+        _client_order_id: Option<&str>,
+    ) -> Result<Option<Vec<FillEvent>>> {
+        let signer = self
+            .signer
+            .as_ref()
+            .ok_or_else(|| anyhow!("PopDEX credentials not configured"))?;
+        let wallet = signer.main_address_hex();
+        let order_url = format!("{}/api/v1/account/{wallet}/order", self.rest_url);
+        let order_resp = self
+            .http
+            .get(&order_url)
+            .query(&[("orderId", order_id)])
+            .send()
+            .await?;
+        if !order_resp.status().is_success() {
+            return Err(anyhow!(
+                "PopDEX order lookup HTTP {} for {}",
+                order_resp.status(),
+                order_id
+            ));
+        }
+        let order_body: Value = order_resp.json().await?;
+        let expected_filled = Self::parse_order_terminal_check(&order_body, order_id)?;
+        if expected_filled <= 1e-12 {
+            return Ok(Some(Vec::new()));
+        }
+        let fills_url = format!("{}/api/v1/account/{wallet}/trade/fills", self.rest_url);
+        let fills_resp = self
+            .http
+            .get(&fills_url)
+            .query(&[("orderId", order_id), ("category", "Futures")])
+            .send()
+            .await?;
+        if !fills_resp.status().is_success() {
+            return Err(anyhow!(
+                "PopDEX trade/fills HTTP {} for {}",
+                fills_resp.status(),
+                order_id
+            ));
+        }
+        let fills_body: Value = fills_resp.json().await?;
+        let v2c = self.venue_to_canon.read().clone();
+        let fills = Self::parse_order_fills_rows(
+            &fills_body,
+            canonical_sym,
+            order_id,
+            expected_filled,
+            &v2c,
+        )?;
+        Ok(Some(fills))
+    }
+
     async fn start_streams(
         self: Arc<Self>,
         canonical_symbols: Vec<String>,
@@ -1211,6 +1379,7 @@ impl PopDexVenue {
                         .get(&vs)
                         .cloned()
                         .unwrap_or_else(|| canonical_symbol(&vs));
+                    let filled_qty = row.get("filledQty").map(|v| j_f64(Some(v)).abs());
                     let _ = tx
                         .send(VenueEvent::OrderClosed {
                             venue: VenueId::PopDex,
@@ -1226,11 +1395,93 @@ impl PopDexVenue {
                                 .map(|s| s.trim().to_string())
                                 .filter(|s| !s.is_empty()),
                             status: status.to_string(),
+                            filled_qty,
                         })
                         .await;
                 }
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod order_fill_tests {
+    use super::*;
+
+    #[test]
+    fn popdex_order_terminal_and_fills_parser_validates_status_and_completeness() {
+        let mut v2c = HashMap::new();
+        v2c.insert("ETHUSDT".into(), "ETH".into());
+
+        let canceled = json!({
+            "code": "200",
+            "data": {"orderId": "101", "status": "Cancelled", "filledQty": "0"}
+        });
+        assert_eq!(
+            PopDexVenue::parse_order_terminal_check(&canceled, "101").unwrap(),
+            0.0
+        );
+
+        let open = json!({
+            "code": "200",
+            "data": {"orderId": "102", "status": "NewAccept", "filledQty": "0"}
+        });
+        assert!(PopDexVenue::parse_order_terminal_check(&open, "102").is_err());
+
+        let filled_order = json!({
+            "code": "200",
+            "data": {"orderId": "103", "status": "FullyFilled", "filledQty": "0.1"}
+        });
+        let exp = PopDexVenue::parse_order_terminal_check(&filled_order, "103").unwrap();
+        assert!((exp - 0.1).abs() < 1e-9);
+
+        let fills_body = json!({
+            "code": "200",
+            "data": [
+                {
+                    "execId": "ex-1",
+                    "orderId": "103",
+                    "symbol": "ETHUSDT",
+                    "side": "Buy",
+                    "execQty": "0.04",
+                    "execPrice": "3000.0",
+                    "tradeScope": "Maker",
+                    "feeDetail": [{"fee": "0.01"}],
+                    "updatedAt": 1700000000100i64
+                },
+                {
+                    "execId": "ex-2",
+                    "orderId": "103",
+                    "symbol": "ETHUSDT",
+                    "side": "Buy",
+                    "execQty": "0.06",
+                    "execPrice": "3001.0",
+                    "tradeScope": "Maker",
+                    "feeDetail": [{"fee": "0.02"}],
+                    "updatedAt": 1700000000200i64
+                }
+            ]
+        });
+        let fills =
+            PopDexVenue::parse_order_fills_rows(&fills_body, "ETH", "103", exp, &v2c).unwrap();
+        assert_eq!(fills.len(), 2);
+        assert_eq!(fills[0].trade_id, "ex-1");
+        assert_eq!(fills[1].symbol, "ETH");
+        assert!((fills[0].qty + fills[1].qty - 0.1).abs() < 1e-9);
+
+        // Incomplete fills list must fail rather than silently dropping fills
+        let partial = json!({
+            "code": "200",
+            "data": [{
+                "execId": "ex-1",
+                "orderId": "103",
+                "symbol": "ETHUSDT",
+                "side": "Buy",
+                "execQty": "0.04",
+                "execPrice": "3000.0"
+            }]
+        });
+        assert!(PopDexVenue::parse_order_fills_rows(&partial, "ETH", "103", exp, &v2c).is_err());
     }
 }

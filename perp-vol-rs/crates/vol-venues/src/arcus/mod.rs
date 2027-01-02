@@ -773,6 +773,46 @@ impl VolVenue for ArcusVenue {
         Ok(())
     }
 
+    fn supports_order_fill_lookup(&self) -> bool {
+        true
+    }
+
+    async fn fetch_order_terminal_summary(
+        &self,
+        canonical_sym: &str,
+        order_id: &str,
+        _client_order_id: Option<&str>,
+    ) -> Result<Option<crate::traits::OrderTerminalSummary>> {
+        let signer = self
+            .signer
+            .as_ref()
+            .ok_or_else(|| anyhow!("arcus signer not configured"))?;
+        self.pacer.acquire().await;
+        let resp = self
+            .http
+            .get(format!("{ARCUS_REST_URL}/v1/order/{order_id}"))
+            .query(&[
+                ("address", signer.address.as_str()),
+                ("accountIndex", &signer.account_index.to_string()),
+            ])
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "arcus /v1/order/{order_id} HTTP {}",
+                resp.status()
+            ));
+        }
+        let body: Value = resp.json().await?;
+        let spec_opt = self
+            .specs
+            .read()
+            .get(&(VenueId::Arcus, canonical_symbol(canonical_sym)))
+            .cloned();
+        let summary = Self::parse_order_terminal_summary(&body, spec_opt.as_ref())?;
+        Ok(Some(summary))
+    }
+
     async fn start_streams(
         self: Arc<Self>,
         canonical_symbols: Vec<String>,
@@ -1101,6 +1141,15 @@ impl ArcusVenue {
                             })
                             .unwrap_or_default();
                         if !oid.is_empty() && !sym.is_empty() {
+                            let filled_qty = item
+                                .get("filledSize")
+                                .or_else(|| item.get("filled"))
+                                .map(|v| j_f64(Some(v)).abs())
+                                .or_else(|| {
+                                    let orig = item.get("originalSize").map(|v| j_f64(Some(v)).abs())?;
+                                    let rem = item.get("remainingSize").map(|v| j_f64(Some(v)).abs())?;
+                                    Some((orig - rem).max(0.0))
+                                });
                             let _ = tx
                                 .send(VenueEvent::OrderClosed {
                                     venue: VenueId::Arcus,
@@ -1111,6 +1160,7 @@ impl ArcusVenue {
                                         .and_then(|v| v.as_str())
                                         .map(|s| s.to_string()),
                                     status: status.to_string(),
+                                    filled_qty,
                                 })
                                 .await;
                         }
@@ -1119,6 +1169,78 @@ impl ArcusVenue {
             }
             _ => {}
         }
+    }
+
+    pub(crate) fn parse_order_terminal_summary(
+        body: &Value,
+        spec: Option<&InstrumentSpec>,
+    ) -> Result<crate::traits::OrderTerminalSummary> {
+        let order = body.get("order").unwrap_or(body);
+        if !order.is_object() {
+            return Err(anyhow!("arcus /v1/order payload is not an object"));
+        }
+        let st_s = order
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let terminal = matches!(
+            st_s.as_str(),
+            "FILLED" | "CANCELED" | "CANCELLED" | "EXPIRED" | "REJECTED"
+        );
+        let cum_filled_qty = if let Some(v) = order.get("filledSize").or_else(|| order.get("filled"))
+        {
+            j_f64(Some(v)).abs()
+        } else if order.get("originalSize").is_some() && order.get("remainingSize").is_some() {
+            let orig = j_f64(order.get("originalSize")).abs();
+            let rem = j_f64(order.get("remainingSize")).abs();
+            (orig - rem).max(0.0)
+        } else {
+            return Err(anyhow!(
+                "arcus /v1/order missing filledSize and originalSize/remainingSize"
+            ));
+        };
+        let avg_px = j_f64(
+            order
+                .get("avgFillPrice")
+                .or_else(|| order.get("averagePrice"))
+                .or_else(|| order.get("price")),
+        );
+        let tif = order
+            .get("timeInForce")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let otype = order
+            .get("orderType")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let is_maker =
+            !tif.eq_ignore_ascii_case("IOC") && !otype.eq_ignore_ascii_case("MARKET");
+        let fee_usd = if let Some(v) = order.get("fee") {
+            j_f64(Some(v))
+        } else if let Some(sp) = spec {
+            let bps = if is_maker {
+                sp.maker_fee_bps
+            } else {
+                sp.taker_fee_bps
+            };
+            cum_filled_qty * avg_px * (bps / 10_000.0)
+        } else {
+            0.0
+        };
+        let ts_ms = order
+            .get("updatedAt")
+            .or_else(|| order.get("timestamp"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or_else(now_ms);
+        Ok(crate::traits::OrderTerminalSummary {
+            terminal,
+            cum_filled_qty,
+            avg_px,
+            fee_usd,
+            is_maker,
+            ts_ms,
+        })
     }
 }
 
@@ -1206,5 +1328,47 @@ mod tests {
         assert_eq!(body["orderId"], "ord-999");
         assert_eq!(body["timestamp"], 1_700_000_000_000_000_005i64);
         assert_eq!(hdrs[1].1, "1700000000000000005");
+    }
+
+    #[test]
+    fn arcus_terminal_order_summary_parser_handles_canceled_filled_and_open() {
+        let sp = test_spec();
+        let canceled = json!({
+            "order": {
+                "status": "CANCELED",
+                "originalSize": "0.1",
+                "remainingSize": "0.1",
+                "price": "3000.0",
+                "timeInForce": "ALO"
+            }
+        });
+        let s0 = ArcusVenue::parse_order_terminal_summary(&canceled, Some(&sp)).unwrap();
+        assert!(s0.terminal);
+        assert!(s0.cum_filled_qty.abs() < 1e-9);
+
+        let filled = json!({
+            "order": {
+                "status": "FILLED",
+                "originalSize": "0.1",
+                "remainingSize": "0.0",
+                "avgFillPrice": "2999.5",
+                "timeInForce": "ALO"
+            }
+        });
+        let s1 = ArcusVenue::parse_order_terminal_summary(&filled, Some(&sp)).unwrap();
+        assert!(s1.terminal);
+        assert!((s1.cum_filled_qty - 0.1).abs() < 1e-9);
+        assert!((s1.avg_px - 2999.5).abs() < 1e-9);
+        assert!(s1.is_maker);
+
+        let open = json!({
+            "order": {
+                "status": "OPEN",
+                "originalSize": "0.1",
+                "remainingSize": "0.1"
+            }
+        });
+        let s2 = ArcusVenue::parse_order_terminal_summary(&open, Some(&sp)).unwrap();
+        assert!(!s2.terminal);
     }
 }

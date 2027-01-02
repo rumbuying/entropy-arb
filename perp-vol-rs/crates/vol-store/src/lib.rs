@@ -42,6 +42,9 @@ pub struct StoredTrackedOrder {
     /// True once the order is closed/IOC and awaiting authoritative per-order fill confirmation.
     #[serde(default)]
     pub pending_confirm: bool,
+    /// Cumulative filled quantity already booked locally for this order (for terminal-summary delta).
+    #[serde(default)]
+    pub recorded_filled_qty: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

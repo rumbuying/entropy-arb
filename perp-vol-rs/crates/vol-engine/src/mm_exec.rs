@@ -353,8 +353,8 @@ impl VolEngine {
                 continue;
             }
 
-            // 1. Emergency hard-stop flatten
-            if let Some((close_side, qty, ioc_px)) = dec.emergency_flatten {
+            // 1. Emergency hard-stop flatten (deducting any already-in-flight / pending-confirm close qty!)
+            if let Some((close_side, _qty, ioc_px)) = dec.emergency_flatten {
                 if now - last_flat_ms >= 2_500 || self.sim_mode {
                     if let Some(ord) = cur_bid {
                         if self.cancel_tracked_order(&ord).await {
@@ -368,32 +368,61 @@ impl VolEngine {
                             self.reconcile_closed_mm_order(task_id, &ord).await;
                         }
                     }
-                    if let Some(tr) = self.tasks.get_mut(task_id) {
-                        if let Some(mm) = tr.mm_syms.get_mut(&sym) {
+                    let rem_qty = self
+                        .tasks
+                        .get_mut(task_id)
+                        .and_then(|tr| tr.mm_syms.get_mut(&sym))
+                        .map(|mm| {
                             mm.last_flatten_ms = now;
                             mm.signal.record_hard_stop(now, 300);
-                        }
+                            let pending_close: f64 = mm
+                                .pending_confirm_orders
+                                .iter()
+                                .filter(|o| o.side == close_side && (o.reduce_only || o.is_exit))
+                                .map(|o| o.qty)
+                                .sum();
+                            let resting_close: f64 = match close_side {
+                                Side::Buy => mm
+                                    .bid_order
+                                    .as_ref()
+                                    .filter(|o| o.reduce_only || o.is_exit)
+                                    .map(|o| o.qty)
+                                    .unwrap_or(0.0),
+                                Side::Sell => mm
+                                    .ask_order
+                                    .as_ref()
+                                    .filter(|o| o.reduce_only || o.is_exit)
+                                    .map(|o| o.qty)
+                                    .unwrap_or(0.0),
+                            };
+                            (mm.pos.qty.abs() - pending_close - resting_close).max(0.0)
+                        })
+                        .unwrap_or(0.0);
+                    let dust = Self::qty_step_for(&self.specs, venue, &sym);
+                    if rem_qty >= dust {
+                        warn!(
+                            "[vol-mm] [{}] HARD STOP flatten {} {:?} qty={:.6} @ {:.5}",
+                            task_id, sym, close_side, rem_qty, ioc_px
+                        );
+                        self.store.log_event(
+                            "WARN",
+                            Some(task_id),
+                            &format!(
+                                "M5 hard-stop IOC flatten {sym} {close_side:?} qty={rem_qty:.5}"
+                            ),
+                        );
+                        self.place_mm_order(
+                            task_id,
+                            &cfg,
+                            &sym,
+                            close_side,
+                            ioc_px,
+                            rem_qty,
+                            OrderPolicy::Ioc,
+                            true,
+                        )
+                        .await;
                     }
-                    warn!(
-                        "[vol-mm] [{}] HARD STOP flatten {} {:?} qty={:.6} @ {:.5}",
-                        task_id, sym, close_side, qty, ioc_px
-                    );
-                    self.store.log_event(
-                        "WARN",
-                        Some(task_id),
-                        &format!("M5 hard-stop IOC flatten {sym} {close_side:?} qty={qty:.5}"),
-                    );
-                    self.place_mm_order(
-                        task_id,
-                        &cfg,
-                        &sym,
-                        close_side,
-                        ioc_px,
-                        qty,
-                        OrderPolicy::Ioc,
-                        true,
-                    )
-                    .await;
                 }
                 continue;
             }
@@ -551,7 +580,12 @@ impl VolEngine {
         }
     }
 
-    fn persist_mm_tracked_order(&self, task_id: &str, ord: &TrackedOrder, pending_confirm: bool) {
+    pub(crate) fn persist_mm_tracked_order(
+        &self,
+        task_id: &str,
+        ord: &TrackedOrder,
+        pending_confirm: bool,
+    ) {
         let _ = self.store.upsert_tracked_order(&StoredTrackedOrder {
             task_id: task_id.to_string(),
             cycle_id: format!("mm:{task_id}:{}", ord.symbol),
@@ -567,6 +601,7 @@ impl VolEngine {
             is_exit: ord.is_exit,
             placed_ts_ms: ord.placed_ts_ms,
             pending_confirm,
+            recorded_filled_qty: ord.recorded_filled_qty,
         });
     }
 
@@ -586,30 +621,61 @@ impl VolEngine {
             &cloid_slice
         };
         self.register_owned_order(ord.venue, Some(&ord.order_id), cloids, owner);
+        let mut to_persist = ord.clone();
         if let Some(tr) = self.tasks.get_mut(task_id) {
             let mm = tr.mm_syms.entry(ord.symbol.clone()).or_default();
-            if !mm
+            if let Some(existing) = mm
                 .pending_confirm_orders
                 .iter()
-                .any(|existing| existing.order_id == ord.order_id)
+                .find(|existing| existing.order_id == ord.order_id)
             {
+                to_persist = existing.clone();
+            } else {
                 mm.pending_confirm_orders.push(ord.clone());
             }
         }
-        self.persist_mm_tracked_order(task_id, ord, true);
+        self.persist_mm_tracked_order(task_id, &to_persist, true);
     }
 
-    fn clear_mm_pending_confirm(&mut self, task_id: &str, symbol: &str, venue: VenueId, order_id: &str) {
+    pub(crate) fn clear_mm_pending_confirm(
+        &mut self,
+        task_id: &str,
+        symbol: &str,
+        venue: VenueId,
+        order_id: &str,
+    ) {
         if let Some(tr) = self.tasks.get_mut(task_id) {
             if let Some(mm) = tr.mm_syms.get_mut(symbol) {
                 mm.pending_confirm_orders
                     .retain(|existing| existing.order_id != order_id);
             }
         }
+        self.pending_confirm_alerted
+            .remove(&(venue, order_id.to_string()));
         let _ = self.store.delete_tracked_order(venue, order_id);
     }
 
-    /// Authoritatively reconcile a closed/IOC M5 order via per-order fill lookup.
+    fn record_pending_confirm_alert(&mut self, task_id: &str, ord: &TrackedOrder, reason: &str) {
+        self.set_task_note(
+            task_id,
+            format!("pending_fill_confirm({}:{})", ord.symbol, ord.order_id),
+        );
+        let key = (ord.venue, ord.order_id.clone());
+        if self.pending_confirm_alerted.insert(key) {
+            let msg = format!(
+                "M5 order {} ({} {} {:?} qty={:.6}) awaiting fill confirmation: {} — use POST /api/tasks/{}/resolve-pending-order after verifying on exchange",
+                ord.order_id, ord.venue, ord.symbol, ord.side, ord.qty, reason, task_id
+            );
+            warn!("[vol-mm] [{}] {}", task_id, msg);
+            self.store.log_event("ERROR", Some(task_id), &msg);
+            self.notify_telegram(
+                "vol.pending_confirm",
+                format!("⚠️ [M5 订单待人工核对] 任务 {task_id}\n{msg}"),
+            );
+        }
+    }
+
+    /// Authoritatively reconcile a closed/IOC M5 order via per-order fill lookup or terminal order summary.
     /// Replays any unconsumed fills idempotently and removes ownership ONLY once confirmed.
     /// Returns `true` if confirmed (0 or more fills reconciled), `false` if kept pending.
     pub(crate) async fn reconcile_closed_mm_order(
@@ -623,6 +689,7 @@ impl VolEngine {
         }
         self.retain_mm_pending_confirm(task_id, ord);
         let Some(v) = self.venues.get(&ord.venue).cloned() else {
+            self.record_pending_confirm_alert(task_id, ord, "venue_missing");
             return false;
         };
         let cloid_opt = (!ord.client_order_id.is_empty()).then_some(ord.client_order_id.as_str());
@@ -632,27 +699,86 @@ impl VolEngine {
                     self.handle_mm_fill(task_id, fill).await;
                 }
                 self.clear_mm_pending_confirm(task_id, &ord.symbol, ord.venue, &ord.order_id);
+                return true;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.record_pending_confirm_alert(
+                    task_id,
+                    ord,
+                    &format!("fetch_order_fills failed: {e}"),
+                );
+                return false;
+            }
+        }
+
+        // Fallback: venues exposing `/order/{id}` cumulative terminal summary without individual fill IDs
+        match v
+            .fetch_order_terminal_summary(&ord.symbol, &ord.order_id, cloid_opt)
+            .await
+        {
+            Ok(Some(summary)) => {
+                if !summary.terminal {
+                    return false;
+                }
+                let recorded = self
+                    .tasks
+                    .get(task_id)
+                    .and_then(|tr| tr.mm_syms.get(&ord.symbol))
+                    .and_then(|mm| {
+                        mm.pending_confirm_orders
+                            .iter()
+                            .find(|o| o.order_id == ord.order_id)
+                            .map(|o| o.recorded_filled_qty)
+                    })
+                    .unwrap_or(ord.recorded_filled_qty);
+                let dust = Self::qty_step_for(&self.specs, ord.venue, &ord.symbol);
+                let missing_qty = (summary.cum_filled_qty - recorded).max(0.0);
+                if missing_qty >= dust {
+                    let px = if summary.avg_px > 0.0 {
+                        summary.avg_px
+                    } else {
+                        ord.price
+                    };
+                    let fee_frac = if summary.cum_filled_qty > 1e-12 {
+                        (missing_qty / summary.cum_filled_qty).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let fill = FillEvent {
+                        venue: ord.venue,
+                        symbol: ord.symbol.clone(),
+                        trade_id: format!(
+                            "term:{}:{}:{:.8}",
+                            ord.venue, ord.order_id, summary.cum_filled_qty
+                        ),
+                        order_id: ord.order_id.clone(),
+                        client_order_id: cloid_opt.map(|s| s.to_string()),
+                        side: ord.side,
+                        price: px,
+                        qty: missing_qty,
+                        fee_usd: summary.fee_usd * fee_frac,
+                        is_maker: summary.is_maker,
+                        ts_ms: summary.ts_ms,
+                    };
+                    self.handle_mm_fill(task_id, fill).await;
+                }
+                self.clear_mm_pending_confirm(task_id, &ord.symbol, ord.venue, &ord.order_id);
                 true
             }
             Ok(None) => {
-                warn!(
-                    "[vol-mm] [{}] venue {} has no per-order fill query for {} ({}) — keeping order pending confirmation",
-                    task_id, ord.venue, ord.symbol, ord.order_id
-                );
-                self.set_task_note(
+                self.record_pending_confirm_alert(
                     task_id,
-                    format!("pending_fill_confirm({}:{})", ord.symbol, ord.order_id),
+                    ord,
+                    &format!("venue {} does not support per-order fill/terminal lookup", ord.venue),
                 );
                 false
             }
             Err(e) => {
-                warn!(
-                    "[vol-mm] [{}] fetch_order_fills failed for {} {} ({}): {} — keeping order pending confirmation",
-                    task_id, ord.venue, ord.symbol, ord.order_id, e
-                );
-                self.set_task_note(
+                self.record_pending_confirm_alert(
                     task_id,
-                    format!("pending_fill_confirm({}:{})", ord.symbol, ord.order_id),
+                    ord,
+                    &format!("fetch_order_terminal_summary failed: {e}"),
                 );
                 false
             }
@@ -861,6 +987,7 @@ impl VolEngine {
             is_exit: reduce_only,
             is_chase_maker: false,
             placed_ts_ms: now,
+            recorded_filled_qty: 0.0,
         };
         if policy != OrderPolicy::Ioc {
             self.persist_mm_tracked_order(task_id, &tracked, false);
@@ -918,35 +1045,61 @@ impl VolEngine {
 
             // Clear matched resting order slot if order_id/cloid matches
             let mut cleared_oid: Option<String> = None;
-            let clear_if_match = |slot: &mut Option<TrackedOrder>, out_oid: &mut Option<String>| {
+            let mut updated_resting: Option<TrackedOrder> = None;
+            let clear_if_match = |slot: &mut Option<TrackedOrder>,
+                                  out_oid: &mut Option<String>,
+                                  out_upd: &mut Option<TrackedOrder>| {
                 let matched = slot.as_ref().map(|o| {
                     o.order_id == fill.order_id
                         || fill
                             .client_order_id
                             .as_deref()
-                            .map(|c| c == o.client_order_id)
+                            .map(|c| !c.is_empty() && c == o.client_order_id)
                             .unwrap_or(false)
                 });
                 if matched == Some(true) {
                     if let Some(ref mut o) = slot {
+                        o.recorded_filled_qty += fill.qty;
                         if fill.qty + dust >= o.qty {
                             *out_oid = Some(o.order_id.clone());
                             *slot = None;
                         } else {
                             o.qty = (o.qty - fill.qty).max(0.0);
+                            *out_upd = Some(o.clone());
                         }
                     }
                 }
             };
             match fill.side {
-                Side::Buy => clear_if_match(&mut mm.bid_order, &mut cleared_oid),
-                Side::Sell => clear_if_match(&mut mm.ask_order, &mut cleared_oid),
+                Side::Buy => clear_if_match(&mut mm.bid_order, &mut cleared_oid, &mut updated_resting),
+                Side::Sell => clear_if_match(&mut mm.ask_order, &mut cleared_oid, &mut updated_resting),
             }
             if let Some(oid) = cleared_oid {
+                self.pending_confirm_alerted.remove(&(fill.venue, oid.clone()));
                 let _ = self.store.delete_tracked_order(fill.venue, &oid);
+            }
+            if let Some(ref upd) = updated_resting {
+                let _ = self.store.upsert_tracked_order(&StoredTrackedOrder {
+                    task_id: task_id.to_string(),
+                    cycle_id: format!("mm:{task_id}:{}", upd.symbol),
+                    venue: upd.venue,
+                    symbol: upd.symbol.clone(),
+                    order_id: upd.order_id.clone(),
+                    client_order_id: upd.client_order_id.clone(),
+                    side: upd.side,
+                    price: upd.price,
+                    qty: upd.qty,
+                    reduce_only: upd.reduce_only,
+                    is_hedge: upd.is_hedge,
+                    is_exit: upd.is_exit,
+                    placed_ts_ms: upd.placed_ts_ms,
+                    pending_confirm: false,
+                    recorded_filled_qty: upd.recorded_filled_qty,
+                });
             }
             // Also clear/decrement any matching order in `pending_confirm_orders`
             let mut cleared_pending: Vec<String> = Vec::new();
+            let mut updated_pending: Vec<TrackedOrder> = Vec::new();
             mm.pending_confirm_orders.retain_mut(|o| {
                 let matched = o.order_id == fill.order_id
                     || fill
@@ -955,17 +1108,39 @@ impl VolEngine {
                         .map(|c| !c.is_empty() && c == o.client_order_id)
                         .unwrap_or(false);
                 if matched {
+                    o.recorded_filled_qty += fill.qty;
                     if fill.qty + dust >= o.qty {
                         cleared_pending.push(o.order_id.clone());
                         return false;
                     } else {
                         o.qty = (o.qty - fill.qty).max(0.0);
+                        updated_pending.push(o.clone());
                     }
                 }
                 true
             });
             for oid in cleared_pending {
+                self.pending_confirm_alerted.remove(&(fill.venue, oid.clone()));
                 let _ = self.store.delete_tracked_order(fill.venue, &oid);
+            }
+            for upd in updated_pending {
+                let _ = self.store.upsert_tracked_order(&StoredTrackedOrder {
+                    task_id: task_id.to_string(),
+                    cycle_id: format!("mm:{task_id}:{}", upd.symbol),
+                    venue: upd.venue,
+                    symbol: upd.symbol.clone(),
+                    order_id: upd.order_id.clone(),
+                    client_order_id: upd.client_order_id.clone(),
+                    side: upd.side,
+                    price: upd.price,
+                    qty: upd.qty,
+                    reduce_only: upd.reduce_only,
+                    is_hedge: upd.is_hedge,
+                    is_exit: upd.is_exit,
+                    placed_ts_ms: upd.placed_ts_ms,
+                    pending_confirm: true,
+                    recorded_filled_qty: upd.recorded_filled_qty,
+                });
             }
 
             // Determine whether this fill is opening/adding vs reducing
@@ -1210,6 +1385,7 @@ impl VolEngine {
                                         is_exit: o.reduce_only,
                                         is_chase_maker: false,
                                         placed_ts_ms: o.ts_ms,
+                                        recorded_filled_qty: 0.0,
                                     };
                                     self.reconcile_closed_mm_order(task_id, &tracked).await;
                                 }
@@ -1248,7 +1424,9 @@ impl VolEngine {
         }
 
         // 3. Collect ONLY confirmed task-owned positions (`mm.pos.qty` from reconciled fills /
-        //    open CycleRecords) to flatten when `stop_flatten / HaltedRisk` is requested.
+        //    open CycleRecords) to flatten when `stop_flatten / HaltedRisk` is requested,
+        //    STRICTLY subtracting any unconfirmed/in-flight exit quantity on the same symbol &
+        //    close side so delayed fill confirmation NEVER triggers duplicate flatten orders (#04e)!
         //    Never infer ownership by subtracting cached `foreign_pos_qty` from live net position!
         let mut to_flatten: Vec<(String, Side, f64)> = Vec::new();
         if should_flatten {
@@ -1261,8 +1439,32 @@ impl VolEngine {
                         } else {
                             Side::Buy
                         };
-                        mm.last_flatten_ms = now;
-                        to_flatten.push((sym.clone(), close_side, mm.pos.qty.abs()));
+                        let pending_close_qty: f64 = mm
+                            .pending_confirm_orders
+                            .iter()
+                            .filter(|o| o.side == close_side && (o.reduce_only || o.is_exit))
+                            .map(|o| o.qty)
+                            .sum();
+                        let resting_close_qty: f64 = match close_side {
+                            Side::Buy => mm
+                                .bid_order
+                                .as_ref()
+                                .filter(|o| o.reduce_only || o.is_exit)
+                                .map(|o| o.qty)
+                                .unwrap_or(0.0),
+                            Side::Sell => mm
+                                .ask_order
+                                .as_ref()
+                                .filter(|o| o.reduce_only || o.is_exit)
+                                .map(|o| o.qty)
+                                .unwrap_or(0.0),
+                        };
+                        let rem_qty =
+                            (mm.pos.qty.abs() - pending_close_qty - resting_close_qty).max(0.0);
+                        if rem_qty >= dust {
+                            mm.last_flatten_ms = now;
+                            to_flatten.push((sym.clone(), close_side, rem_qty));
+                        }
                     }
                 }
             }

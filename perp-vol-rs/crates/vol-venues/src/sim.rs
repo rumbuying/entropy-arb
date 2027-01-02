@@ -516,21 +516,26 @@ impl VolVenue for SimVenue {
             if st.fail_cancels {
                 return Err(anyhow::anyhow!("sim_cancel_error"));
             }
-            let removed = st.open_orders.remove(order_id).is_some();
+            let removed = st.open_orders.remove(order_id);
             (removed, st.event_tx.clone())
         };
-        if removed {
+        if let Some(ord) = removed {
             if let Some(tx) = tx {
                 let _ = tx.try_send(VenueEvent::OrderClosed {
                     venue: self.venue_id,
-                    symbol: String::new(),
-                    order_id: order_id.to_string(),
-                    client_order_id: None,
+                    symbol: ord.symbol,
+                    order_id: ord.order_id,
+                    client_order_id: ord.client_order_id,
                     status: "canceled".into(),
+                    filled_qty: Some(ord.filled_qty),
                 });
             }
         }
         Ok(())
+    }
+
+    fn supports_order_fill_lookup(&self) -> bool {
+        !self.state.lock().unsupported_order_fills
     }
 
     async fn fetch_order_fills(

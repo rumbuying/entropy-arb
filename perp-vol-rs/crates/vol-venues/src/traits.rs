@@ -38,12 +38,24 @@ pub enum VenueEvent {
         order_id: String,
         client_order_id: Option<String>,
         status: String,
+        /// Authoritative cumulative filled qty reported by the venue on terminal close (when provided).
+        filled_qty: Option<f64>,
     },
     StreamUp(VenueId),
     StreamDown {
         venue: VenueId,
         reason: String,
     },
+}
+
+#[derive(Debug, Clone)]
+pub struct OrderTerminalSummary {
+    pub terminal: bool,
+    pub cum_filled_qty: f64,
+    pub avg_px: f64,
+    pub fee_usd: f64,
+    pub is_maker: bool,
+    pub ts_ms: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -171,6 +183,12 @@ pub trait VolVenue: Send + Sync {
         client_order_id: Option<&str>,
     ) -> Result<()>;
 
+    /// Whether this venue adapter supports authoritative REST per-order fill or terminal-state
+    /// lookup (required for live Mode M5 crash/cancel safety).
+    fn supports_order_fill_lookup(&self) -> bool {
+        false
+    }
+
     /// Query authoritative fills for a specific order (for post-cancel / restart reconciliation).
     /// - `Ok(Some(fills))`: authoritative fill list for this order (empty = confirmed 0 fills).
     /// - `Ok(None)`: venue does not implement per-order fill queries.
@@ -181,6 +199,17 @@ pub trait VolVenue: Send + Sync {
         _order_id: &str,
         _client_order_id: Option<&str>,
     ) -> Result<Option<Vec<FillEvent>>> {
+        Ok(None)
+    }
+
+    /// Query authoritative terminal order summary (cumulative filled qty & avg price) for venues
+    /// exposing `/order/{id}` without individual trade-fill endpoints.
+    async fn fetch_order_terminal_summary(
+        &self,
+        _canonical_symbol: &str,
+        _order_id: &str,
+        _client_order_id: Option<&str>,
+    ) -> Result<Option<OrderTerminalSummary>> {
         Ok(None)
     }
 

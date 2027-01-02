@@ -1085,6 +1085,7 @@ impl LighterVenue {
                                     order_id: oid,
                                     client_order_id: cloid,
                                     status: status.to_string(),
+                                    filled_qty: Some(cum_filled),
                                 })
                                 .await;
                         }

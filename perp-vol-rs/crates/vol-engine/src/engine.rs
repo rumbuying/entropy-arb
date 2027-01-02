@@ -50,6 +50,8 @@ pub struct TrackedOrder {
     pub is_exit: bool,
     pub is_chase_maker: bool,
     pub placed_ts_ms: i64,
+    #[serde(default)]
+    pub recorded_filled_qty: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -161,6 +163,8 @@ pub struct TaskView {
     pub wear_widen_bps: f64,
     pub cooldown_remaining_secs: i64,
     pub last_note: Option<String>,
+    #[serde(default)]
+    pub pending_confirm_orders: Vec<TrackedOrder>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,6 +236,15 @@ pub enum EngineCmd {
     ForceReconcile {
         reply: oneshot::Sender<Result<()>>,
     },
+    /// Operator manual reconciliation for an unconfirmable M5 order after verifying on the exchange.
+    ResolvePendingOrder {
+        task_id: String,
+        venue: VenueId,
+        order_id: String,
+        filled_qty: f64,
+        avg_px: f64,
+        reply: oneshot::Sender<Result<TaskView>>,
+    },
 }
 
 #[derive(Clone)]
@@ -262,6 +275,8 @@ pub struct VolEngine {
     pub(crate) owned_orders_by_cloid: HashMap<(VenueId, String), OrderOwnership>,
     /// 15s ring buffer of WS fills that arrived before HTTP place_limit ACK (e.g. fast Bulk/Lighter fills)
     unmatched_recent_fills: VecDeque<(i64, FillEvent)>,
+    /// Deduplication set for unconfirmable-order alerts so we alert once per `(venue, order_id)`
+    pub(crate) pending_confirm_alerted: HashSet<(VenueId, String)>,
     rng: JitterRng,
     snapshot: Arc<RwLock<EngineStatusSnapshot>>,
     reconcile_interval_secs: u64,
@@ -387,6 +402,7 @@ impl VolEngine {
             owned_orders_by_id: HashMap::new(),
             owned_orders_by_cloid: HashMap::new(),
             unmatched_recent_fills: VecDeque::new(),
+            pending_confirm_alerted: HashSet::new(),
             rng: JitterRng::from_seed(seed.unwrap_or_else(|| now_ms() as u64 ^ 0x517C_C1B7_2722_0A95)),
             snapshot: snapshot.clone(),
             reconcile_interval_secs: reconcile_interval_secs.max(5),
@@ -413,7 +429,25 @@ impl VolEngine {
         self.event_tx.clone()
     }
 
-    fn notify_telegram(&self, rule_key: &str, text: String) {
+    pub(crate) fn check_m5_venue_support(&self, cfg: &VolTaskConfig) -> Result<()> {
+        if cfg.mode != VolMode::SingleVenueMm || self.risk.dry_run || self.sim_mode {
+            return Ok(());
+        }
+        let supported = self
+            .venues
+            .get(&cfg.primary_venue)
+            .map(|v| v.supports_order_fill_lookup())
+            .unwrap_or(false);
+        if !supported {
+            return Err(anyhow!(
+                "Mode M5 live execution requires authoritative per-order fill/terminal lookup, which venue '{}' does not support (supported: PopDex, Arcus); refusing to run live M5 to prevent unrecoverable cancel/restart state",
+                cfg.primary_venue
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn notify_telegram(&self, rule_key: &str, text: String) {
         if self.sim_mode {
             return;
         }
@@ -441,7 +475,18 @@ impl VolEngine {
 
     fn restore_from_store(&mut self) -> Result<()> {
         let stored_tasks = self.store.load_tasks()?;
-        for st in stored_tasks {
+        for mut st in stored_tasks {
+            if st.status == TaskStatus::Running {
+                if let Err(err) = self.check_m5_venue_support(&st.config) {
+                    let msg = err.to_string();
+                    error!("[vol-engine] [{}] startup gate blocked live M5: {}", st.config.id, msg);
+                    st.status = TaskStatus::Paused;
+                    st.status_reason = Some(msg.clone());
+                    st.updated_ts_ms = now_ms();
+                    let _ = self.store.upsert_task(&st);
+                    self.store.log_event("ERROR", Some(&st.config.id), &msg);
+                }
+            }
             let id = st.config.id.clone();
             let stop_flatten = st.stop_flatten;
             self.tasks.insert(
@@ -495,6 +540,7 @@ impl VolEngine {
                         is_exit: so.is_exit,
                         is_chase_maker: false,
                         placed_ts_ms: so.placed_ts_ms,
+                        recorded_filled_qty: so.recorded_filled_qty,
                     };
                     let mm = tr.mm_syms.entry(so.symbol).or_default();
                     if so.pending_confirm {
@@ -1029,12 +1075,28 @@ impl VolEngine {
                 self.reconcile_all().await;
                 let _ = reply.send(Ok(()));
             }
+            EngineCmd::ResolvePendingOrder {
+                task_id,
+                venue,
+                order_id,
+                filled_qty,
+                avg_px,
+                reply,
+            } => {
+                let res = self
+                    .resolve_pending_order_inner(&task_id, venue, &order_id, filled_qty, avg_px)
+                    .await;
+                let _ = reply.send(res);
+            }
         }
     }
 
     fn create_task_inner(&mut self, mut config: VolTaskConfig, auto_start: bool) -> Result<TaskView> {
         config.symbols = config.canonical_symbols();
         config.validate()?;
+        if auto_start {
+            self.check_m5_venue_support(&config)?;
+        }
         if self.tasks.contains_key(&config.id) {
             return Err(anyhow!("task id '{}' already exists", config.id));
         }
@@ -1087,6 +1149,16 @@ impl VolEngine {
         status: TaskStatus,
         reason: Option<String>,
     ) -> Result<TaskView> {
+        if status == TaskStatus::Running {
+            let cfg = self
+                .tasks
+                .get(id)
+                .ok_or_else(|| anyhow!("task '{id}' not found"))?
+                .stored
+                .config
+                .clone();
+            self.check_m5_venue_support(&cfg)?;
+        }
         let now = now_ms();
         let tr = self
             .tasks
@@ -1289,6 +1361,75 @@ impl VolEngine {
         Ok(Self::make_task_view(tr, now))
     }
 
+    pub(crate) async fn resolve_pending_order_inner(
+        &mut self,
+        task_id: &str,
+        venue: VenueId,
+        order_id: &str,
+        filled_qty: f64,
+        avg_px: f64,
+    ) -> Result<TaskView> {
+        if !filled_qty.is_finite() || filled_qty < 0.0 {
+            return Err(anyhow!("filled_qty must be a finite non-negative number"));
+        }
+        if filled_qty > 1e-12 && (!avg_px.is_finite() || avg_px <= 0.0) {
+            return Err(anyhow!("avg_px must be > 0 when filled_qty > 0"));
+        }
+        let found: TrackedOrder = {
+            let tr = self
+                .tasks
+                .get(task_id)
+                .ok_or_else(|| anyhow!("task '{task_id}' not found"))?;
+            tr.mm_syms
+                .values()
+                .find_map(|mm| {
+                    mm.pending_confirm_orders
+                        .iter()
+                        .find(|o| o.venue == venue && o.order_id == order_id)
+                        .cloned()
+                })
+                .ok_or_else(|| {
+                    anyhow!(
+                        "pending_confirm order '{}' on {} not found for task '{}'",
+                        order_id,
+                        venue,
+                        task_id
+                    )
+                })?
+        };
+        let dust = Self::qty_step_for(&self.specs, venue, &found.symbol);
+        let missing_qty = (filled_qty - found.recorded_filled_qty).max(0.0);
+        if missing_qty >= dust {
+            let fill = FillEvent {
+                venue,
+                symbol: found.symbol.clone(),
+                trade_id: format!("manual:{venue}:{order_id}:{filled_qty:.8}"),
+                order_id: order_id.to_string(),
+                client_order_id: (!found.client_order_id.is_empty())
+                    .then_some(found.client_order_id.clone()),
+                side: found.side,
+                price: avg_px,
+                qty: missing_qty,
+                fee_usd: 0.0,
+                is_maker: !found.is_exit,
+                ts_ms: now_ms(),
+            };
+            self.handle_mm_fill(task_id, fill).await;
+        }
+        self.clear_mm_pending_confirm(task_id, &found.symbol, venue, order_id);
+        self.store.log_event(
+            "WARN",
+            Some(task_id),
+            &format!(
+                "Manual resolve pending order {} ({} {}): verified filled_qty={:.6} @ {:.4}",
+                order_id, venue, found.symbol, filled_qty, avg_px
+            ),
+        );
+        self.publish_snapshot();
+        let tr = self.tasks.get(task_id).unwrap();
+        Ok(Self::make_task_view(tr, now_ms()))
+    }
+
     fn delete_task_inner(&mut self, id: &str) -> Result<()> {
         if let Some(tr) = self.tasks.get(id) {
             let has_mm_open = tr.mm_syms.values().any(|m| {
@@ -1376,8 +1517,11 @@ impl VolEngine {
                 order_id,
                 client_order_id,
                 status,
+                filled_qty,
                 ..
             } => {
+                let is_filled_status = status.eq_ignore_ascii_case("filled")
+                    || status.eq_ignore_ascii_case("FullyFilled");
                 for tr in self.tasks.values_mut() {
                     if let Some(ref mut ac) = tr.active_cycle {
                         let matches = ac.active_order.as_ref().map(|o| {
@@ -1389,7 +1533,7 @@ impl VolEngine {
                                         .unwrap_or(false))
                         }).unwrap_or(false);
                         if matches {
-                            if !status.eq_ignore_ascii_case("filled") {
+                            if !is_filled_status {
                                 ac.active_order = None;
                                 if ac.cycle.phase == CyclePhase::QuotingEntry {
                                     ac.entry_order_closed_ms = Some(now_ms());
@@ -1397,14 +1541,14 @@ impl VolEngine {
                             }
                         }
                     }
-                    if !status.eq_ignore_ascii_case("filled") {
-                        // Collect closed M5 orders so we reconcile any partial fills before dropping ownership
-                    }
                 }
-                if !status.eq_ignore_ascii_case("filled") {
-                    let mut closed_mm_orders: Vec<(String, TrackedOrder)> = Vec::new();
+                if !is_filled_status {
+                    let mut confirmed_clear: Vec<(String, String, VenueId, String)> = Vec::new();
+                    let mut need_reconcile: Vec<(String, TrackedOrder)> = Vec::new();
                     for (tid, tr) in &mut self.tasks {
-                        for mm in tr.mm_syms.values_mut() {
+                        for (sym, mm) in &mut tr.mm_syms {
+                            let dust = Self::qty_step_for(&self.specs, venue, sym);
+                            // Check resting bid/ask slots
                             for slot in [&mut mm.bid_order, &mut mm.ask_order] {
                                 let matched = slot
                                     .as_ref()
@@ -1419,13 +1563,49 @@ impl VolEngine {
                                     .unwrap_or(false);
                                 if matched {
                                     if let Some(ord) = slot.take() {
-                                        closed_mm_orders.push((tid.clone(), ord));
+                                        if let Some(fq) = filled_qty {
+                                            if (fq - ord.recorded_filled_qty).abs() <= dust {
+                                                confirmed_clear.push((
+                                                    tid.clone(),
+                                                    sym.clone(),
+                                                    ord.venue,
+                                                    ord.order_id,
+                                                ));
+                                                continue;
+                                            }
+                                        }
+                                        need_reconcile.push((tid.clone(), ord));
                                     }
                                 }
                             }
+                            // Also check orders already in `pending_confirm_orders` (#04g):
+                            // an authoritative WS terminal OrderClosed with `filled_qty == recorded_filled_qty`
+                            // (e.g. 0-fill cancel!) confirms zero missing fills and unblocks repricing/stop!
+                            let mut idx_to_clear: Vec<String> = Vec::new();
+                            for ord in &mm.pending_confirm_orders {
+                                let matched = ord.venue == venue
+                                    && (ord.order_id == order_id
+                                        || client_order_id
+                                            .as_deref()
+                                            .map(|c| !c.is_empty() && c == ord.client_order_id)
+                                            .unwrap_or(false));
+                                if matched {
+                                    if let Some(fq) = filled_qty {
+                                        if (fq - ord.recorded_filled_qty).abs() <= dust {
+                                            idx_to_clear.push(ord.order_id.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            for oid in idx_to_clear {
+                                confirmed_clear.push((tid.clone(), sym.clone(), venue, oid));
+                            }
                         }
                     }
-                    for (tid, ord) in closed_mm_orders {
+                    for (tid, sym, v, oid) in confirmed_clear {
+                        self.clear_mm_pending_confirm(&tid, &sym, v, &oid);
+                    }
+                    for (tid, ord) in need_reconcile {
                         self.reconcile_closed_mm_order(&tid, &ord).await;
                     }
                 }
@@ -2586,6 +2766,7 @@ impl VolEngine {
                     is_exit: false,
                     is_chase_maker: false,
                     placed_ts_ms: now,
+                    recorded_filled_qty: 0.0,
                 }),
                 now,
             );
@@ -3081,6 +3262,7 @@ impl VolEngine {
                     is_exit,
                     is_chase_maker: true,
                     placed_ts_ms: now,
+                    recorded_filled_qty: 0.0,
                 });
             }
         }
@@ -3641,6 +3823,7 @@ impl VolEngine {
                         is_exit: true,
                         is_chase_maker: false,
                         placed_ts_ms: now,
+                        recorded_filled_qty: 0.0,
                     });
                 }
             }
@@ -4105,6 +4288,10 @@ impl VolEngine {
                     .values()
                     .find_map(|m| m.bid_order.clone().or_else(|| m.ask_order.clone()))
             });
+        let mut pending_confirm_orders = Vec::new();
+        for mm in tr.mm_syms.values() {
+            pending_confirm_orders.extend(mm.pending_confirm_orders.iter().cloned());
+        }
         TaskView {
             config: tr.stored.config.clone(),
             status: tr.stored.status,
@@ -4118,6 +4305,7 @@ impl VolEngine {
             wear_widen_bps: tr.wear_widen_bps,
             cooldown_remaining_secs: cd_rem,
             last_note: tr.last_note.clone(),
+            pending_confirm_orders,
         }
     }
 
@@ -5701,6 +5889,209 @@ mod tests {
                 .unwrap_or_default();
             assert!(qty.abs() < 1e-6, "recovered reboot must flatten ETH to 0, got {qty}");
             assert_eq!(reboot.tasks["m5-unconf"].stored.status, TaskStatus::Stopped);
+        }
+    }
+
+    #[tokio::test]
+    async fn m5_issue04efg_delayed_ioc_zero_fill_cancel_live_gate_and_manual_resolve() {
+        let make_cfg = |id: &str| {
+            let mut cfg = base_sim_task(id, vec!["ETH"]);
+            cfg.mode = VolMode::SingleVenueMm;
+            cfg.primary_venue = VenueId::SimA;
+            cfg.hedge_venue = VenueId::SimA;
+            cfg.count_hedge_as_target = false;
+            cfg.mm_max_pos_notional_usd = 900.0;
+            cfg.mm_min_spread_bps = 0.5;
+            cfg.mm_edge_bps = 1.0;
+            cfg.mm_min_requote_ms = 500;
+            cfg.mm_deadband_bps = 0.5;
+            cfg
+        };
+
+        // 04e: Delayed WS fill confirmation across IOC retry interval MUST NOT send a second flatten
+        //      that eats into external 0.3 ETH shared-account position (both with & without fill lookup)!
+        for unsupported in [false, true] {
+            let (mut e, _h, sim, _b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+            sim.set_unsupported_order_fills(unsupported);
+            sim.push_bbo("ETH", 2999.5, 3000.5, 0.0);
+            let cfg = make_cfg("m5-04e");
+            e.create_task_inner(cfg.clone(), true).unwrap();
+            e.reconcile_all().await;
+            e.step_once_for_test().await;
+            let px = e.tasks["m5-04e"].mm_syms["ETH"].bid_order.as_ref().unwrap().price;
+            sim.push_bbo("ETH", px - 0.05, px + 0.10, 0.0);
+            e.step_once_for_test().await;
+            assert!((e.tasks["m5-04e"].mm_syms["ETH"].pos.qty - 0.1).abs() < 1e-6);
+
+            sim.inject_foreign_position("ETH", 0.3);
+            e.sim_mode = false;
+            let _delayed = e.event_rx.take();
+            e.stop_task_inner("m5-04e", true, "stop".into()).await.unwrap();
+            let first = sim
+                .fetch_account_snapshot()
+                .await
+                .unwrap()
+                .positions
+                .iter()
+                .find(|p| p.symbol == "ETH")
+                .map(|p| p.qty)
+                .unwrap_or_default();
+            assert!((first - 0.3).abs() < 1e-6);
+            e.tick_mm_flatten_all("m5-04e", &cfg, now_ms() + 3_000).await;
+            let second = sim
+                .fetch_account_snapshot()
+                .await
+                .unwrap()
+                .positions
+                .iter()
+                .find(|p| p.symbol == "ETH")
+                .map(|p| p.qty)
+                .unwrap_or_default();
+            assert!(
+                (second - 0.3).abs() < 1e-6,
+                "04e unsupported={unsupported}: retry must NOT double-flatten external ETH, got {second}"
+            );
+        }
+
+        // 04g (part 1): Zero-fill cancel during normal stop(flatten=false) resolves cleanly via OrderClosed
+        //               even when REST per-order fill lookup is unsupported!
+        for unsupported in [false, true] {
+            let (mut e, _h, sim, _b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+            sim.set_unsupported_order_fills(unsupported);
+            sim.push_bbo("ETH", 2999.5, 3000.5, 0.0);
+            e.create_task_inner(make_cfg("m5-04g-stop"), true).unwrap();
+            e.reconcile_all().await;
+            e.step_once_for_test().await;
+            assert_eq!(sim.open_order_count(), 2);
+            e.sim_mode = false;
+            e.stop_task_inner("m5-04g-stop", false, "stop".into())
+                .await
+                .unwrap();
+            for _ in 0..3 {
+                e.reconcile_all().await;
+                e.step_once_for_test().await;
+            }
+            assert_eq!(sim.open_order_count(), 0);
+            assert_eq!(
+                e.tasks["m5-04g-stop"].stored.status,
+                TaskStatus::Stopped,
+                "04g unsupported={unsupported}: normal stop must complete"
+            );
+            assert!(e.tasks["m5-04g-stop"].mm_syms["ETH"]
+                .pending_confirm_orders
+                .is_empty());
+        }
+
+        // 04g (part 2): Zero-fill cancel during repricing resolves via OrderClosed and replaces both quotes!
+        for unsupported in [false, true] {
+            let (mut e, _h, sim, _b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+            sim.set_unsupported_order_fills(unsupported);
+            sim.set_block_maker_fills(true);
+            sim.push_bbo("ETH", 2999.5, 3000.5, 0.0);
+            e.create_task_inner(make_cfg("m5-04g-reprice"), true).unwrap();
+            e.reconcile_all().await;
+            e.step_once_for_test().await;
+            assert_eq!(sim.open_order_count(), 2);
+            e.sim_mode = false;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            sim.push_bbo("ETH", 3000.5, 3001.5, 0.0);
+            e.step_once_for_test().await;
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                e.reconcile_all().await;
+                e.step_once_for_test().await;
+            }
+            assert_eq!(
+                sim.open_order_count(),
+                2,
+                "04g unsupported={unsupported}: repricing must re-quote 2 orders"
+            );
+        }
+
+        // 04f: Live capability gate refuses starting M5 on unsupported venue; AND manual resolve API
+        //      allows operator to settle an unconfirmable restart order without guessing from net pos!
+        {
+            let (mut e, _h, sim, _b, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
+            sim.set_unsupported_order_fills(true);
+            e.sim_mode = false;
+            assert!(
+                e.create_task_inner(make_cfg("m5-live-gate"), true).is_err(),
+                "live M5 must refuse to start on venue without authoritative order fill lookup"
+            );
+            // Creating paused is allowed for config inspection, but starting must be refused
+            e.create_task_inner(make_cfg("m5-live-gate"), false).unwrap();
+            assert!(e
+                .set_task_status("m5-live-gate", TaskStatus::Running, None)
+                .is_err());
+
+            // Manual resolve completes an unconfirmable restart fill and flattens cleanly
+            sim.set_unsupported_order_fills(false);
+            e.sim_mode = true;
+            sim.push_bbo("ETH", 2999.5, 3000.5, 0.0);
+            e.create_task_inner(make_cfg("m5-manual"), true).unwrap();
+            e.reconcile_all().await;
+            e.step_once_for_test().await;
+            let bid = e.tasks["m5-manual"].mm_syms["ETH"]
+                .bid_order
+                .clone()
+                .unwrap();
+            sim.push_bbo("ETH", bid.price - 0.05, bid.price + 0.10, 0.0);
+            sim.set_unsupported_order_fills(true);
+            e.stop_task_inner("m5-manual", true, "stop".into())
+                .await
+                .unwrap();
+
+            let (mut reboot, _h2) = VolEngine::new(
+                e.venues.clone(),
+                None,
+                e.specs.clone(),
+                e.bbos.clone(),
+                e.store.clone(),
+                e.risk.clone(),
+                false,
+                15,
+                Some(42),
+            )
+            .unwrap();
+            drop(e);
+            let (_tx, rx) = watch::channel(false);
+            let v = sim.clone();
+            let ev_tx = reboot.event_sender();
+            tokio::spawn(async move { v.start_streams(vec!["ETH".into()], ev_tx, rx).await });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            reboot.reconcile_all().await;
+            reboot.step_once_for_test().await;
+            assert_eq!(reboot.tasks["m5-manual"].stored.status, TaskStatus::Stopping);
+            let view = VolEngine::make_task_view(&reboot.tasks["m5-manual"], now_ms());
+            assert_eq!(view.pending_confirm_orders.len(), 2);
+
+            // Operator resolves verified fills (bid filled 0.1 ETH, ask canceled with 0.0) ->
+            // engine books 0.1 ETH long, flattens to 0.0 via IOC, and transitions cleanly to Stopped!
+            for pend in &view.pending_confirm_orders {
+                let (fq, px) = if pend.order_id == bid.order_id {
+                    (0.1, bid.price)
+                } else {
+                    (0.0, 0.0)
+                };
+                reboot
+                    .resolve_pending_order_inner("m5-manual", pend.venue, &pend.order_id, fq, px)
+                    .await
+                    .unwrap();
+            }
+            for _ in 0..3 {
+                reboot.step_once_for_test().await;
+            }
+            let qty = sim
+                .fetch_account_snapshot()
+                .await
+                .unwrap()
+                .positions
+                .iter()
+                .find(|p| p.symbol == "ETH")
+                .map(|p| p.qty)
+                .unwrap_or_default();
+            assert!(qty.abs() < 1e-6, "manual resolve must flatten 0.1 ETH -> 0, got {qty}");
+            assert_eq!(reboot.tasks["m5-manual"].stored.status, TaskStatus::Stopped);
         }
     }
 }
