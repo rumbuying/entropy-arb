@@ -343,6 +343,7 @@ def format_daily_digest(report: dict) -> str:
     t = report.get("total") or {}
     sv = report.get("services") or {}
     arb = sv.get("arb") or {}
+    mm = sv.get("mm") or {}
     vol = sv.get("vol") or {}
     grid = sv.get("grid") or {}
     mev = sv.get("mev") or {}
@@ -363,11 +364,16 @@ def format_daily_digest(report: dict) -> str:
         lines.append(f"当日净出入金: ${dep:+,.2f} (已从收益剔除)")
     lines.append(f"真实净收益: ${pnl:+,.2f} (ROI {roi:+.2f}%)")
     lines.append("")
-    lines.append("四大服务明细:")
+    lines.append("各引擎服务明细:")
     arb_fees = float(arb.get("fees_usd") or 0.0)
     lines.append(
         f"• 套利: ${float(arb.get('pnl_usd') or 0.0):+.2f} "
         f"(已平 ${float(arb.get('closed_pnl_usd') or 0.0):+.2f} · 浮盈 ${float(arb.get('open_mtm_residual_usd') or 0.0):+.2f} · 手续费 -${arb_fees:.2f})"
+    )
+    mm_fees = float(mm.get("fees_usd") or 0.0)
+    lines.append(
+        f"• 做市: ${float(mm.get('pnl_usd') or 0.0):+.2f} "
+        f"(已实现净利 ${float(mm.get('realized_net_usd') or 0.0):+.2f} · {int(mm.get('trades_count') or 0)}笔 · 量 ${float(mm.get('volume_usd') or 0.0):,.0f} · 费 -${mm_fees:.2f})"
     )
     lines.append(
         f"• 刷量: ${float(vol.get('pnl_usd') or 0.0):+.2f} "
@@ -394,6 +400,7 @@ def format_daily_digest(report: dict) -> str:
 
     short_v = {
         "hl-arb": "HL-套利",
+        "hl-mm": "HL-做市",
         "hl-grid": "HL-网格",
         "lighter-main": "Lighter-Main",
         "lighter-rh": "Lighter-RH",

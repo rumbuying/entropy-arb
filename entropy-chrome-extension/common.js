@@ -17,11 +17,12 @@ var EntropyCommon = globalThis.EntropyCommon || (() => {
 
   const TABS = [
     { label: '门户', path: '/' },
+    { label: '总账本', path: '/ledger/' },
     { label: '套利', path: '/arb/' },
     { label: '网格', path: '/grid/' },
-    { label: '刷量', path: '/vol/' },
     { label: '清算', path: '/mev/' },
-    { label: '总账本', path: '/ledger/' },
+    { label: '做市', path: '/mm/' },
+    { label: '动量', path: '/cta/' },
     { label: '通知', path: '/ledger/notifications' },
   ];
 

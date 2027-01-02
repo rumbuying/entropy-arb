@@ -38,3 +38,24 @@ with zipfile.ZipFile(OUT, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
 print(f"{OUT} ({OUT.stat().st_size} bytes, {len(files)} files)")
 for p in files:
     print("  " + p.relative_to(HERE).as_posix())
+
+web_dl = Path("/var/www/entropy-home-portal/downloads")
+if web_dl.is_dir():
+    import shutil
+    dst = web_dl / OUT.name
+    shutil.copy2(OUT, dst)
+    dst.chmod(0o644)
+    latest_dst = web_dl / "entropy-console-extension-latest.zip"
+    shutil.copy2(OUT, latest_dst)
+    latest_dst.chmod(0o644)
+    meta_p = web_dl / "latest.json"
+    meta = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.exists() else {}
+    meta["extension"] = {
+        "version": version,
+        "file": OUT.name,
+        "url": f"/downloads/{OUT.name}",
+        "size_bytes": OUT.stat().st_size,
+    }
+    meta_p.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    meta_p.chmod(0o644)
+    print(f"Published to {dst} & latest.json")

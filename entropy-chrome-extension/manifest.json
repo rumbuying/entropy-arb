@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "Entropy 控制台",
   "short_name": "Entropy",
-  "version": "1.0.3",
-  "description": "浮窗 / 侧边栏 / 弹窗三种方式随时查看套利、网格、刷量、清算、总账本与通知设置。",
+  "version": "1.0.4",
+  "description": "浮窗 / 侧边栏 / 弹窗三种方式随时查看总账本、套利、网格、清算、做市、动量与通知设置。",
   "minimum_chrome_version": "116",
   "icons": {
     "16": "icons/icon-16.png",

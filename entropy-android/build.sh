@@ -72,3 +72,25 @@ echo "==> apksigner"
 
 "$BT/apksigner" verify --verbose "$OUT"
 echo "==> APK: $OUT ($(du -h "$OUT" | cut -f1))"
+
+# Auto-publish to authenticated web downloads directory if present
+WEB_DL="/var/www/entropy-home-portal/downloads"
+if [ -d "$WEB_DL" ]; then
+  install -m 644 "$OUT" "$WEB_DL/$(basename "$OUT")"
+  install -m 644 "$OUT" "$WEB_DL/entropy-console-latest.apk"
+  python3 - "$WEB_DL" "$VERSION" "$(basename "$OUT")" "$OUT" <<'PY'
+import json, sys
+from pathlib import Path
+dl_dir, ver, fname, fpath = Path(sys.argv[1]), sys.argv[2], sys.argv[3], Path(sys.argv[4])
+meta_p = dl_dir / "latest.json"
+meta = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.exists() else {}
+meta["apk"] = {
+    "version": ver,
+    "file": fname,
+    "url": f"/downloads/{fname}",
+    "size_bytes": fpath.stat().st_size,
+}
+meta_p.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+PY
+  echo "==> Published to $WEB_DL/$(basename "$OUT") & latest.json"
+fi

@@ -629,6 +629,53 @@ class TestTelegramQueryBot(unittest.TestCase):
         self.assertGreater(len(chunks), 3)
         self.assertTrue(all(len(c) <= 1000 for c in chunks))
 
+    def test_drained_paused_venue_and_live_mm_reconciliation(self) -> None:
+        """Draining lighter-rh < $50 must NOT drop Arb samples, and hl-mm-live must reconcile cleanly."""
+        from ledger_store import CST_TZ
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arb_dir = root / "arb_logs"
+            mm_dir = arb_dir / "mm-live"
+            arb_dir.mkdir(parents=True)
+            mm_dir.mkdir(parents=True)
+
+            # Day 1 (2027-01-01) & Day 2 (2027-01-02): lighter-rh drained to $8.12!
+            t1 = int(datetime(2027, 1, 1, 23, 50, tzinfo=CST_TZ).timestamp() * 1e6)
+            t2 = int(datetime(2027, 1, 2, 10, 0, tzinfo=CST_TZ).timestamp() * 1e6)
+            eq_rows = [
+                {"ts_us": t1, "total_equity_usd": 3008.12, "venues": {"entropy-io": 1900.0, "lighter-main": 1100.0, "lighter-rh": 8.12}},
+                {"ts_us": t2, "total_equity_usd": 3013.62, "venues": {"entropy-io": 1905.5, "lighter-main": 1100.0, "lighter-rh": 8.12}},
+            ]
+            (arb_dir / "equity.jsonl").write_text("\n".join(json.dumps(r) for r in eq_rows) + "\n")
+
+            # Live MM equity & fills across Day 1 -> Day 2
+            mm_t1 = int(datetime(2027, 1, 1, 23, 30, tzinfo=CST_TZ).timestamp() * 1000)
+            mm_t2 = int(datetime(2027, 1, 2, 9, 0, tzinfo=CST_TZ).timestamp() * 1000)
+            mm_eq_rows = [
+                {"ts_ms": mm_t1, "mode": "live", "equity_usd": 998.90},
+                {"ts_ms": mm_t2, "mode": "live", "equity_usd": 1004.40},
+            ]
+            (mm_dir / "equity.jsonl").write_text("\n".join(json.dumps(r) for r in mm_eq_rows) + "\n")
+            mm_fills = [
+                {"ts_ms": mm_t2 - 60000, "mode": "live", "track": "io-grid", "symbol": "PRL", "side": "SELL", "price": 1.4, "qty": 100.0, "notional_usd": 140.0, "fee_usd": 0.40, "is_taker": False, "rpnl_usd": 6.00},
+            ]
+            (mm_dir / "fills.jsonl").write_text("\n".join(json.dumps(r) for r in mm_fills) + "\n")
+
+            store = LedgerStore(
+                db_path=root / "ledger.sqlite3",
+                arb_logs_dir=arb_dir,
+                vol_db_path=root / "no_vol.sqlite3",
+                grid_db_path=root / "no_grid.sqlite3",
+                enable_kline_fetch=False,
+            )
+            store.rebuild_daily_ledger()
+            rep = store.get_daily_report("2027-01-02")
+            self.assertAlmostEqual(rep["services"]["arb"]["pnl_usd"], 5.50, places=2)
+            self.assertAlmostEqual(rep["services"]["mm"]["pnl_usd"], 5.50, places=2)
+            self.assertEqual(rep["services"]["mm"]["trades_count"], 1)
+            self.assertAlmostEqual(rep["services"]["mm"]["fees_usd"], 0.40, places=2)
+            store.conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -72,9 +72,12 @@ import javax.crypto.spec.GCMParameterSpec;
  *   /                      总控门户
  *   /arb/                  套利控制台
  *   /grid/                 网格控制台
- *   /vol/                  刷量控制台
- *   /mev/                  HyperEVM 闪电清算控制台
  *   /ledger/               量化总账本
+ *   /arb/                  套利控制台
+ *   /grid/                 网格控制台
+ *   /mev/                  多链闪电清算控制台
+ *   /mm/                   纯 Maker 做市控制台
+ *   /cta/                  动量杠铃控制台
  *   /ledger/notifications  Telegram 通知设置
  *
  * No third-party libraries: pure Android SDK so the APK can be built with
@@ -94,11 +97,12 @@ public class MainActivity extends Activity {
 
     private static final String[][] TABS = {
             {"门户", "/"},
+            {"总账本", "/ledger/"},
             {"套利", "/arb/"},
             {"网格", "/grid/"},
-            {"刷量", "/vol/"},
             {"清算", "/mev/"},
-            {"总账本", "/ledger/"},
+            {"做市", "/mm/"},
+            {"动量", "/cta/"},
             {"通知", "/ledger/notifications"},
     };
 

@@ -230,6 +230,8 @@
   .tag.grid { background: var(--purple-soft); border-color: transparent; color: var(--purple); }
   .tag.vol { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
   .tag.mev { background: var(--yellow-soft); border-color: transparent; color: var(--yellow); }
+  .tag.mm { background: var(--green-soft); border-color: transparent; color: var(--green); }
+  .tag.cta { background: var(--blue-soft); border-color: transparent; color: var(--blue); }
 
   footer {
     margin-top: 8px; color: var(--muted); font-size: 11.5px;
@@ -246,13 +248,14 @@
   </span>
   <a href="/arb/" id="pArb" class="pill"><span class="dot"></span>套利 --</a>
   <a href="/grid/" id="pGrid" class="pill"><span class="dot"></span>网格 --</a>
-  <a href="/vol/" id="pVol" class="pill"><span class="dot"></span>刷量 --</a>
   <a href="/mev/" id="pMev" class="pill"><span class="dot"></span>清算 --</a>
   <a href="/mm/" id="pMm" class="pill"><span class="dot"></span>做市 --</a>
+  <a href="/cta/" id="pCta" class="pill"><span class="dot"></span>动量 --</a>
   <a href="/ledger/" id="pLedger" class="pill info"><span class="dot"></span>总账本 --</a>
   <a href="/ledger/?date=yesterday#daily" class="pill" title="查看昨日复盘看板">昨日复盘</a>
   <a href="/ledger/notifications" class="pill" title="配置 Telegram 推送通知开关">🔔 通知设置</a>
   <a href="/arb/ops" class="pill" title="查看熔断原因、启停与重启各策略服务">⚙️ 运维管理</a>
+  <a href="/downloads/entropy-console-v1.0.4.apk" id="dlApkLink" class="pill info" download title="下载最新 Android 客户端 APK 直接安装更新">📱 下载 APK</a>
   <span id="pSession" class="pill info"><span class="dot"></span>美股 --</span>
   <span class="spacer"></span>
   <span class="clock" id="clock">--:--:--</span>
@@ -292,11 +295,11 @@
 
     <div class="card">
       <div class="card-title">
-        <span>刷量今日有效量 & 磨损</span>
-        <span id="kpiVolOi" class="card-meta">OI $0</span>
+        <span>做市实盘今日 PnL & 交易量</span>
+        <a href="/mm/" id="kpiMmMode" class="card-meta" style="color:var(--accent);">LIVE 槽位2 →</a>
       </div>
-      <div id="kpiVolToday" class="big">$0</div>
-      <div id="kpiVolSub" class="subline"><span>磨损 <b>0.00 bp</b></span><span>净损益 <b>$0.00</b></span></div>
+      <div id="kpiMmPnl" class="big">$--</div>
+      <div id="kpiMmSub" class="subline"><span>成交 <b>--</b></span><span>手续费 <b>$--</b></span></div>
     </div>
 
     <div class="card">
@@ -329,7 +332,43 @@
       <div id="arbList" class="eng-list"><span class="muted">加载 Carry 持仓中...</span></div>
     </div>
 
-    <!-- Engine 2: Grid -->
+    <!-- Engine 2: Pure-Maker MM (Goal B Slot 2 Live) -->
+    <div class="card eng-card">
+      <div class="eng-head">
+        <div class="eng-title">
+          <span>纯 Maker 做市 (hl-mm)</span>
+          <span id="mmBadge" class="pill">--</span>
+        </div>
+        <a class="eng-go" href="/mm/">进入控制台 →</a>
+      </div>
+      <div class="eng-kpis">
+        <div class="mini-box"><div class="k">隔离净值 / 净盈亏</div><div id="mmEqPnl" class="v">$--</div></div>
+        <div class="mini-box"><div class="k">成交笔数 / 交易量</div><div id="mmFills" class="v">--</div></div>
+        <div class="mini-box"><div class="k">15s Markout / 库存</div><div id="mmMkInv" class="v">--</div></div>
+        <div class="mini-box"><div class="k">HL 配额 / 内存</div><div id="mmQuota" class="v">--</div></div>
+      </div>
+      <div id="mmList" class="eng-list"><span class="muted">加载做市轨道中...</span></div>
+    </div>
+
+    <!-- Engine 3: Dual-Engine Momentum Barbell (Goal B Slot 3 CTA) -->
+    <div class="card eng-card">
+      <div class="eng-head">
+        <div class="eng-title">
+          <span>动量杠铃 (CTA Slot 3)</span>
+          <span id="ctaBadge" class="pill">--</span>
+        </div>
+        <a class="eng-go" href="/cta/">进入控制台 →</a>
+      </div>
+      <div class="eng-kpis">
+        <div class="mini-box"><div class="k">槽位净值 / 峰值回撤</div><div id="ctaEqDd" class="v">$--</div></div>
+        <div class="mini-box"><div class="k">总名义 / 净敞口</div><div id="ctaExp" class="v">--</div></div>
+        <div class="mini-box"><div class="k">活跃净仓位 / 硬止损</div><div id="ctaPos" class="v">--</div></div>
+        <div class="mini-box"><div class="k">手续费 / 资金费</div><div id="ctaCost" class="v">--</div></div>
+      </div>
+      <div id="ctaList" class="eng-list"><span class="muted">加载双引擎动量篮子中...</span></div>
+    </div>
+
+    <!-- Engine 4: Grid -->
     <div class="card eng-card">
       <div class="eng-head">
         <div class="eng-title">
@@ -347,25 +386,7 @@
       <div id="gridList" class="eng-list"><span class="muted">加载活跃网格中...</span></div>
     </div>
 
-    <!-- Engine 3: Volume Farming -->
-    <div class="card eng-card">
-      <div class="eng-head">
-        <div class="eng-title">
-          <span>Rust 刷量</span>
-          <span id="volBadge" class="pill">--</span>
-        </div>
-        <a class="eng-go" href="/vol/">进入控制台 →</a>
-      </div>
-      <div class="eng-kpis">
-        <div class="mini-box"><div class="k">Bulk / Arcus 今日量</div><div id="volSplit" class="v">$0 / $0</div></div>
-        <div class="mini-box"><div class="k">持续目标 OI / CPM</div><div id="volOiCpm" class="v">$0 · $0/1M</div></div>
-        <div class="mini-box"><div class="k">USDG/USDC 基差</div><div id="volFx" class="v">0.00 bp</div></div>
-        <div class="mini-box"><div class="k">Maker追单 / 冲突保护</div><div id="volGuard" class="v">--</div></div>
-      </div>
-      <div id="volList" class="eng-list"><span class="muted">加载三轨任务中...</span></div>
-    </div>
-
-    <!-- Engine 4: Multi-Chain Atomic Flash-Liquidator (HyperEVM + Base) -->
+    <!-- Engine 5: Multi-Chain Atomic Flash-Liquidator (HyperEVM + Base) -->
     <div class="card eng-card">
       <div class="eng-head">
         <div class="eng-title">
@@ -384,7 +405,7 @@
     </div>
   </section>
 
-  <!-- Cross-Venue Capital Matrix + Symbol Allocation & Best Spreads -->
+  <!-- Cross-Venue Capital Matrix + Live MM & Carry Quick Radar -->
   <section class="grid-2">
     <div class="card">
       <div class="card-title">
@@ -411,18 +432,18 @@
 
     <div class="card">
       <div class="card-title">
-        <span>实时低磨损刷量雷达（最优可刷标的 Top 8）</span>
-        <a href="/vol/" class="card-meta" style="color:var(--accent);">去刷量台管理 →</a>
+        <span>套利核心机会雷达（HL / Lighter / Bulk Top 8）</span>
+        <a href="/arb/" class="card-meta" style="color:var(--accent);">去套利台管理 →</a>
       </div>
       <div class="scroll">
         <table>
           <thead>
             <tr>
               <th>币种 / 通道</th>
-              <th class="num">主所点差</th>
-              <th class="num">对冲点差</th>
-              <th class="num">去汇基差</th>
-              <th class="num">评分</th>
+              <th class="num">实时 APR</th>
+              <th class="num">24h APR</th>
+              <th class="num">入场基差</th>
+              <th class="num">状态</th>
             </tr>
           </thead>
           <tbody id="radarBody"></tbody>
@@ -432,7 +453,7 @@
   </section>
 
   <footer>
-    <span>四套 Rust 引擎（套利 / 网格 / 刷量 / HyperEVM+Base 多链清算）共享同一 HTTPS Basic Auth 登录凭据，进程、钱包与配置完全物理隔离；共享 API 账号由 `perp-vol-rs` 冲突守卫自动防撞。</span>
+    <span>Entropy Goal B 多策略引擎（核心 Carry 套利 / 纯 Maker 做市 / 动量杠铃 CTA / Rust 网格 / HyperEVM+Base 多链清算）共享同一 HTTPS Basic Auth 登录凭据，进程、钱包与配置物理隔离 · <a href="/downloads/entropy-console-v1.0.4.apk" id="footApkLink" download style="color:var(--accent);">📱 下载手机 APK (v1.0.4)</a> · <a href="/downloads/entropy-console-extension-v1.0.4.zip" id="footExtLink" download style="color:var(--accent);">🧩 下载 Chrome 插件 (v1.0.4)</a></span>
     <span id="footHealth" class="mono">--</span>
   </footer>
 </main>
@@ -475,7 +496,7 @@ const feeds = {
   arb: '/arb/api/state?view=portal', gridSt: '/grid/api/status',
   gridLs: '/grid/api/grids', vol: '/vol/api/status',
   mev: '/mev/api/state?view=portal', mm: '/mm/api/state?view=portal',
-  ledger: '/ledger/api/summary',
+  cta: '/cta/api/state?view=portal', ledger: '/ledger/api/summary',
 };
 let refreshing = false;
 async function refreshAll() {
@@ -505,7 +526,7 @@ async function refreshAll() {
       ? '部分数据未更新 · ' + now : '实时同步 ' + now;
     document.getElementById('footHealth').textContent =
       Object.keys(feeds).map(k => k.toUpperCase() + (data[k] ? ':OK' : ':ERR')).join(' · ') + ' · ' + now;
-    if (!data.arb || !data.vol || !data.gridSt || !data.mev) {
+    if (!data.arb || !data.gridSt || !data.mev) {
       document.getElementById('kpiTotalEq').textContent = '—';
       document.getElementById('kpiEqSub').textContent = '资金数据不完整，暂不合计';
       document.getElementById('capitalBody').innerHTML = '<tr><td colspan="7">等待完整资金数据</td></tr>';
@@ -516,7 +537,7 @@ async function refreshAll() {
   }
 }
 
-function renderCapital(arb, arbDailyVenues, volVenues, gridVenues, mev, ledger) {
+function renderCapital(arb, arbDailyVenues, volVenues, gridVenues, mev, mm, ledger) {
   const pools = [
     {
       name: 'PopDEX (USDT)',
@@ -593,6 +614,18 @@ function renderCapital(arb, arbDailyVenues, volVenues, gridVenues, mev, ledger) 
       pos: Object.keys((gridVenues.hyperliquid && gridVenues.hyperliquid.account && gridVenues.hyperliquid.account.positions) || {}).length,
     },
   ];
+  const mmSt = (mm && mm.state) || {};
+  if (mmSt.mode === 'live' && (mmSt.equity_usd || mmSt.capital_usd)) {
+    pools.push({
+      name: 'Hyperliquid (MM-Live 槽位2)',
+      tags: ['mm'],
+      ws: !!(mm && mm.service && mm.service.active),
+      eq: mmSt.equity_usd || mmSt.capital_usd || 0,
+      delta: mmSt.daily_net_pnl_usd ?? null,
+      freeRatio: null,
+      pos: (mmSt.symbols || []).filter(s => Math.abs(s.qty || 0) > 1e-12).length,
+    });
+  }
   const ovMev = (mev && mev.chains_overview) || {};
   if (ovMev.hyperevm) {
     const c = ovMev.hyperevm;
@@ -636,7 +669,7 @@ function renderCapital(arb, arbDailyVenues, volVenues, gridVenues, mev, ledger) 
   document.getElementById('capitalBody').innerHTML = pools.map(p => `
     <tr>
       <td><b>${p.name}</b></td>
-      <td>${p.tags.map(t => `<span class="tag ${t}">${t==='arb'?'套利':(t==='grid'?'网格':(t==='mev'?'清算':'刷量'))}</span>`).join('')}</td>
+      <td>${p.tags.map(t => `<span class="tag ${t}">${t==='arb'?'套利':(t==='grid'?'网格':(t==='mev'?'清算':(t==='mm'?'做市':(t==='cta'?'动量':'刷量'))))}</span>`).join('')}</td>
       <td><span class="pill ${p.ws?'on':'bad'}"><span class="dot"></span>${p.ws?'UP':'DOWN'}</span></td>
       <td class="num"><b>${fmtUsd(p.eq, 2)}</b></td>
       <td class="num ${p.delta===null?'muted':(p.delta>=0?'pos':'neg')}">${p.delta===null?'--':fmtSignUsd(p.delta, 2)}</td>
@@ -646,10 +679,11 @@ function renderCapital(arb, arbDailyVenues, volVenues, gridVenues, mev, ledger) 
   `).join('');
 }
 
-function renderDashboard({arb, gridSt, gridLs, vol, mev, mm, ledger}, updated) {
+function renderDashboard({arb, gridSt, gridLs, vol, mev, mm, cta, ledger}, updated) {
   // Header status pills
   const setPill = (id, label, ok, extra) => {
     const el = document.getElementById(id);
+    if (!el) return;
     el.className = 'pill ' + (ok ? 'on' : 'bad');
     el.innerHTML = `<span class="dot"></span>${label} ${ok ? (extra || '运行中') : '离线'}`;
   };
@@ -669,6 +703,9 @@ function renderDashboard({arb, gridSt, gridLs, vol, mev, mm, ledger}, updated) {
   const mmActive = !!(mm && mm.service && mm.service.active);
   const mmMode = (mm && mm.state && mm.state.mode === 'live') ? 'LIVE' : 'SHADOW';
   if (updated === 'mm') setPill('pMm', '做市', mmActive, mmMode);
+  const ctaActive = !!(cta && cta.service && cta.service.active);
+  const ctaMode = (cta && cta.mode === 'live') ? 'LIVE' : 'DRY';
+  if (updated === 'cta') setPill('pCta', '动量', ctaActive, ctaMode);
   if (ledger && ledger.month && ledger.month.portfolio) {
     const mp = ledger.month.portfolio.pnl_usd || 0;
     const pl = document.getElementById('pLedger');
@@ -690,8 +727,62 @@ function renderDashboard({arb, gridSt, gridLs, vol, mev, mm, ledger}, updated) {
   const gridVenues = {};
   ((gridSt && gridSt.venues) || []).forEach(v => { gridVenues[v.venue] = v; });
 
-  if (arb && vol && gridSt && mev && updated !== 'mm' && updated !== 'gridLs') {
-    renderCapital(arb, arbDailyVenues, volVenues, gridVenues, mev, ledger);
+  if (arb && gridSt && mev && updated !== 'gridLs') {
+    renderCapital(arb, arbDailyVenues, volVenues, gridVenues, mev, mm, ledger);
+  }
+
+  // Render MM Live/Shadow card & Top KPI
+  if (updated === 'mm' && mm) {
+    const svc = mm.service || {};
+    const st = mm.state || {};
+    const isLive = st.mode === 'live';
+    const mb = document.getElementById('mmBadge');
+    mb.className = 'pill ' + (!svc.active ? 'bad' : (isLive ? 'on' : 'info'));
+    mb.innerHTML = `<span class="dot"></span>${!svc.active ? '离线' : (isLive ? 'LIVE 实盘' : 'SHADOW')}`;
+    const pnl = st.total_net_pnl_usd || 0;
+    const dailyPnl = st.daily_net_pnl_usd ?? pnl;
+    const kpiMmEl = document.getElementById('kpiMmPnl');
+    if (kpiMmEl) {
+      kpiMmEl.textContent = fmtSignUsd(dailyPnl, 2);
+      kpiMmEl.className = 'big ' + (dailyPnl >= 0 ? 'pos' : 'neg');
+      const mMode = document.getElementById('kpiMmMode');
+      if (mMode) mMode.textContent = isLive ? `LIVE ${fmtUsd(st.equity_usd || st.capital_usd || 0, 0)} →` : 'SHADOW →';
+      const mSub = document.getElementById('kpiMmSub');
+      if (mSub) mSub.innerHTML = `<span>量 <b>${fmtUsd(st.total_volume_usd || 0, 0)}</b> · ${st.total_fills || 0}笔</span><span>累计 <b class="${pnl>=0?'pos':'neg'}">${fmtSignUsd(pnl, 2)}</b></span>`;
+    }
+    document.getElementById('mmEqPnl').innerHTML = `${fmtUsd(st.equity_usd || st.capital_usd || 0, 2)} <span class="${pnl>=0?'pos':'neg'}">${fmtSignUsd(pnl, 2)}</span>`;
+    document.getElementById('mmFills').textContent = `${st.total_fills || 0} 笔 · ${fmtUsd(st.total_volume_usd || 0, 0)}`;
+    const mk15 = st.open_markout_15s_bps || 0;
+    document.getElementById('mmMkInv').innerHTML = `<span class="${mk15>=0?'pos':'neg'}">${mk15>=0?'+':''}${mk15.toFixed(2)}bp</span> <span class="muted">/ ${fmtUsd(st.total_gross_notional_usd || 0, 0)}</span>`;
+    const q = st.quota || {};
+    document.getElementById('mmQuota').textContent = `${q.hl_used || 0}/${q.hl_cap || 10000} · ${(svc.memory_mb || 0).toFixed(1)}M`;
+    const syms = st.symbols || [];
+    document.getElementById('mmList').innerHTML = syms.slice(0, 6).map(s => `
+      <div class="eng-item">
+        <span class="left"><span class="pill on" style="padding:1px 6px;font-size:10px;">${s.track || 'io-grid'}</span><b class="mono">${s.symbol}</b><span class="muted mono" style="font-size:11px;">${s.status || ''} · ${(s.spread_bps||0).toFixed(1)}bp</span></span>
+        <span class="mono ${(s.net_pnl_usd||0)>=0?'pos':'neg'}">${fmtSignUsd(s.net_pnl_usd||0, 3)}</span>
+      </div>
+    `).join('') || '<span class="muted">挂单初始化中...</span>';
+  }
+
+  // Render CTA Barbell card
+  if (updated === 'cta' && cta) {
+    const svc = cta.service || {};
+    const isLive = cta.mode === 'live';
+    const cb = document.getElementById('ctaBadge');
+    cb.className = 'pill ' + (!svc.active ? 'bad' : (cta.halted ? 'bad' : (isLive ? 'on' : 'info')));
+    cb.innerHTML = `<span class="dot"></span>${!svc.active ? '离线' : (cta.halted ? '已熔断' : (isLive ? 'LIVE 实盘' : 'DRY-RUN 影子'))}`;
+    const dd = cta.drawdown_usd || 0;
+    document.getElementById('ctaEqDd').innerHTML = `${fmtUsd(cta.equity_usd || 1800, 2)} <span class="${dd>100?'neg':'muted'}">(-$${dd.toFixed(1)})</span>`;
+    document.getElementById('ctaExp').innerHTML = `${fmtUsd(cta.gross_notional_usd || 0, 0)} <span class="muted">/ ${fmtSignUsd(cta.net_notional_usd || 0, 0)}</span>`;
+    document.getElementById('ctaPos').textContent = `${cta.active_positions || 0} 仓 · 红线 -$${(cta.hard_dd_kill_usd || 250).toFixed(0)}`;
+    document.getElementById('ctaCost').textContent = `-$${(cta.cum_fees_usd || 0).toFixed(2)} / ${fmtSignUsd(cta.cum_funding_usd || 0, 2)}`;
+    const ls = (cta.cs_longs || []).join(', ') || '--';
+    const ss = (cta.cs_shorts || []).join(', ') || '--';
+    document.getElementById('ctaList').innerHTML = `
+      <div class="eng-item"><span class="left"><span class="pill on" style="padding:1px 6px;font-size:10px;">CS 多</span><b class="mono">${ls}</b></span><span class="muted mono" style="font-size:11px;">进5留8</span></div>
+      <div class="eng-item"><span class="left"><span class="pill bad" style="padding:1px 6px;font-size:10px;">CS 空</span><b class="mono">${ss}</b></span><span class="muted mono" style="font-size:11px;">美元中性</span></div>
+    `;
   }
 
   // Render Arb card & KPI
@@ -722,6 +813,21 @@ function renderDashboard({arb, gridSt, gridLs, vol, mev, mm, ledger}, updated) {
         <span class="mono ${(p.last_live_apr_pct||0)>=0?'pos':'neg'}">${(p.last_live_apr_pct||0).toFixed(1)}% APR</span>
       </div>
     `).join('') || '<span class="muted">当前无 Carry 持仓</span>';
+
+    // Top 8 Carry opportunities radar (replaces retired Vol radar)
+    const cands = (carry.top_candidates || []).slice(0, 8);
+    const rBody = document.getElementById('radarBody');
+    if (rBody) {
+      rBody.innerHTML = cands.map(c => `
+        <tr>
+          <td><b>${c.symbol}</b> <span class="muted mono" style="font-size:11px;">空${c.short_venue}/多${c.long_venue}</span></td>
+          <td class="num ${(c.live_apr_pct||0)>=0?'pos':'neg'}">${(c.live_apr_pct||0).toFixed(1)}%</td>
+          <td class="num">${(c.hist_24h_apr_pct||c.hist_apr_pct||0).toFixed(1)}%</td>
+          <td class="num">${((c.entry_basis_bps||0)>=0?'+':'')}${(c.entry_basis_bps||0).toFixed(1)}bp</td>
+          <td class="num"><span class="pill ${c.eligible?'on':'muted'}">${c.eligible?'可开':(c.reason||'观察')}</span></td>
+        </tr>
+      `).join('') || '<tr><td colspan="5" class="muted">等待套利候选扫描...</td></tr>';
+    }
   }
 
   // Render Grid card & KPI
@@ -758,46 +864,7 @@ function renderDashboard({arb, gridSt, gridLs, vol, mev, mm, ledger}, updated) {
     }).join('') || '<span class="muted">暂无网格</span>';
   }
 
-  // Render Vol card, KPI & Live Spread Radar
-  if (updated === 'vol' && vol) {
-    const ts = vol.today_summary || {};
-    const totOi = (vol.active_bulk_oi_usd || 0) + (vol.active_arcus_oi_usd || 0);
-    const vTasks = vol.tasks || [];
-    const runCnt = vTasks.filter(t => t.status === 'RUNNING').length;
-    document.getElementById('kpiVolToday').textContent = fmtUsd(ts.target_volume_usd || 0, 0);
-    document.getElementById('kpiVolOi').textContent = `OI ${fmtUsd(totOi, 0)}`;
-    document.getElementById('kpiVolSub').innerHTML = `<span>磨损 <b>${(ts.wear_bps||0).toFixed(2)} bp</b></span><span>净损益 <b>${fmtSignUsd(ts.net_pnl_usd||0, 3)}</b></span>`;
-
-    const vb = document.getElementById('volBadge');
-    vb.className = 'pill ' + (runCnt > 0 ? 'on' : 'info');
-    vb.innerHTML = `<span class="dot"></span>${runCnt > 0 ? runCnt + ' 轨运行中' : '就绪待启'}`;
-    document.getElementById('volSplit').textContent = (ts.popdex_volume_usd > 0)
-      ? `${fmtUsd(ts.bulk_volume_usd||0,0)} / ${fmtUsd(ts.arcus_volume_usd||0,0)} / PD ${fmtUsd(ts.popdex_volume_usd||0,0)}`
-      : `${fmtUsd(ts.bulk_volume_usd||0,0)} / ${fmtUsd(ts.arcus_volume_usd||0,0)}`;
-    document.getElementById('volOiCpm').textContent = `${fmtUsd(totOi,0)} · $${Math.round(ts.cpm_usd_per_m||0)}/1M`;
-    document.getElementById('volFx').textContent = `${(vol.usdg_fx_bps>=0?'+':'')}${(vol.usdg_fx_bps||0).toFixed(2)} bp`;
-    document.getElementById('volGuard').textContent = `${(ts.chase_maker_rate_pct||0).toFixed(0)}% · 避让 ${(vol.conflicts||[]).length} 项`;
-
-    document.getElementById('volList').innerHTML = vTasks.map(t => {
-      const cls = t.status === 'RUNNING' ? 'on' : (t.status.startsWith('HALT') ? 'bad' : 'warn');
-      return `<div class="eng-item">
-        <span class="left"><span class="pill ${cls}" style="padding:1px 6px;font-size:10px;">${t.status}</span><b>${t.config.primary_venue}↔${t.config.hedge_venue}</b><span class="muted mono" style="font-size:11px;">${t.config.asset_class==='us_equity'?'RWA 0bp':'Crypto'}</span></span>
-        <span class="mono">${fmtUsd(t.today_target_vol_usd,0)} · ${t.rolling_wear_bps.toFixed(1)}bp</span>
-      </div>`;
-    }).join('');
-
-    // Top 8 eligible spreads radar
-    const topScores = (vol.symbol_scores || []).filter(s => s.eligible).slice(0, 8);
-    document.getElementById('radarBody').innerHTML = topScores.map(s => `
-      <tr>
-        <td><b>${s.symbol}</b> <span class="muted mono" style="font-size:11px;">${s.primary_venue}→${s.hedge_venue}</span></td>
-        <td class="num">${s.primary_spread_bps.toFixed(2)}bp</td>
-        <td class="num">${s.hedge_spread_bps.toFixed(2)}bp</td>
-        <td class="num">${(s.basis_bps>=0?'+':'')}${s.basis_bps.toFixed(2)}bp</td>
-        <td class="num"><span class="pill on">${s.score.toFixed(1)}</span></td>
-      </tr>
-    `).join('') || '<tr><td colspan="5" class="muted">等待盘口数据...</td></tr>';
-  }
+  // Retired Vol card removed from portal (still fetched silently for shared venue balance fallbacks)
 
   // Render Multi-Chain MEV Liquidation card (HyperEVM + Base)
   if (updated === 'mev' && mev) {
@@ -880,6 +947,23 @@ function renderDashboard({arb, gridSt, gridLs, vol, mev, mm, ledger}, updated) {
 
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshAll(); });
+// Auto-hydrate latest APK & Chrome extension download links from /downloads/latest.json
+fetch('/downloads/latest.json', { cache: 'no-store' })
+  .then(r => r.ok ? r.json() : null)
+  .then(m => {
+    if (!m) return;
+    if (m.apk && m.apk.url) {
+      const a1 = document.getElementById('dlApkLink');
+      const a2 = document.getElementById('footApkLink');
+      if (a1) { a1.href = m.apk.url; a1.textContent = `📱 APK v${m.apk.version}`; }
+      if (a2) { a2.href = m.apk.url; a2.textContent = `📱 下载手机 APK (v${m.apk.version})`; }
+    }
+    if (m.extension && m.extension.url) {
+      const e1 = document.getElementById('footExtLink');
+      if (e1) { e1.href = m.extension.url; e1.textContent = `🧩 下载 Chrome 插件 (v${m.extension.version})`; }
+    }
+  })
+  .catch(() => {});
 refreshAll();
 setInterval(refreshAll, 5000);
 </script>

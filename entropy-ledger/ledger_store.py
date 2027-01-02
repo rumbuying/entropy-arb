@@ -33,31 +33,35 @@ CST_TZ = ZoneInfo("Asia/Shanghai")
 
 ENTROPY_ROOT = Path("/root/code/entropy")
 ARB_LOGS_DIR = ENTROPY_ROOT / "perp-arb-rs" / "logs"
+MM_LOGS_DIR = ENTROPY_ROOT / "perp-arb-rs" / "logs" / "mm-live"
 VOL_DB_PATH = ENTROPY_ROOT / "perp-vol-rs" / "data" / "perp-vol.sqlite3"
 VOL_LEDGER_JSON = ENTROPY_ROOT / "perp-vol-rs" / "data" / "venue-ledger.json"
 GRID_DB_PATH = ENTROPY_ROOT / "perp-grid-rs" / "data" / "perp-grid.sqlite3"
 
 ARB_API_URL = "http://127.0.0.1:9101/api/state"
+MM_API_URL = "http://127.0.0.1:9104/api/state?instance=live"
 VOL_API_URL = "http://127.0.0.1:8795/api/status"
 GRID_STATUS_URL = "http://127.0.0.1:8789/api/status"
 GRID_LIST_URL = "http://127.0.0.1:8789/api/grids"
 MEV_STATE_URL = "http://127.0.0.1:9103/api/state"
 
-CATEGORIES = ("portfolio", "arb", "vol", "grid", "mev")
+CATEGORIES = ("portfolio", "arb", "mm", "vol", "grid", "mev")
 CATEGORY_LABELS = {
     "portfolio": "整体账户",
     "arb": "套利 (Arb)",
+    "mm": "做市 (MM)",
     "vol": "刷量 (Vol)",
     "grid": "网格 (Grid)",
     "mev": "清算 (MEV)",
 }
 
-# Deduplicated real capital pools (8 perp exchange pools + 2 on-chain MEV liquidation pools)
+# Deduplicated real capital pools (perp exchange pools + MM isolated slot + on-chain MEV liquidation pools)
 VENUE_LABELS = {
     "arcus": "Arcus (套利+刷量)",
     "bulk": "Bulk-Grid (网格独立)",
     "bulk-arb": "Bulk-Arb (套利+刷量)",
     "hl-arb": "Hyperliquid (套利统一)",
+    "hl-mm": "Hyperliquid (做市槽位2)",
     "lighter-main": "Lighter-Main (套利+刷量)",
     "lighter-rh": "Lighter-RH (套利+刷量)",
     "hl-grid": "Hyperliquid (网格独立)",
@@ -150,9 +154,11 @@ class LedgerStore:
         vol_db_path: Path = VOL_DB_PATH,
         grid_db_path: Path = GRID_DB_PATH,
         enable_kline_fetch: bool = True,
+        mm_logs_dir: Path | None = None,
     ):
         self.db_path = Path(db_path)
         self.arb_logs_dir = Path(arb_logs_dir)
+        self.mm_logs_dir = Path(mm_logs_dir) if mm_logs_dir is not None else (self.arb_logs_dir / "mm-live")
         self.vol_db_path = Path(vol_db_path)
         self.grid_db_path = Path(grid_db_path)
         self.enable_kline_fetch = enable_kline_fetch
@@ -245,6 +251,13 @@ class LedgerStore:
                 "ALTER TABLE snapshots ADD COLUMN mev_cum_trades INTEGER",
                 "ALTER TABLE snapshots ADD COLUMN mev_wallet_usd REAL",
                 "ALTER TABLE snapshots ADD COLUMN mev_detail_json TEXT NOT NULL DEFAULT '{}'",
+                "ALTER TABLE snapshots ADD COLUMN mm_equity_usd REAL",
+                "ALTER TABLE snapshots ADD COLUMN mm_net_pnl_usd REAL",
+                "ALTER TABLE snapshots ADD COLUMN mm_realized_usd REAL",
+                "ALTER TABLE snapshots ADD COLUMN mm_unrealized_usd REAL",
+                "ALTER TABLE snapshots ADD COLUMN mm_fees_usd REAL",
+                "ALTER TABLE snapshots ADD COLUMN mm_volume_usd REAL",
+                "ALTER TABLE snapshots ADD COLUMN mm_fills INTEGER",
             ):
                 try:
                     self.conn.execute(alter_sql)
@@ -405,6 +418,7 @@ class LedgerStore:
             "backpack": "arb",
             "ondo": "arb",
             "hl-arb": "arb",
+            "hl-mm": "mm",
             "hl-grid": "grid",
             "bulk": "grid",
             "mev-hyperevm": "mev",
@@ -441,14 +455,15 @@ class LedgerStore:
     # ==================== Live Sampling ====================
 
     def sample_live(self) -> dict[str, Any] | None:
-        """Poll all 3 live local engines (read-only) and persist a deduplicated 60s snapshot."""
+        """Poll live local engines (read-only) and persist a deduplicated 60s snapshot."""
         arb = _http_json(ARB_API_URL, timeout=2.5)
+        mm = _http_json(MM_API_URL, timeout=2.5)
         vol = _http_json(VOL_API_URL, timeout=2.5)
         grid_st = _http_json(GRID_STATUS_URL, timeout=2.5)
         grid_ls = _http_json(GRID_LIST_URL, timeout=2.5)
         mev_he = _http_json(f"{MEV_STATE_URL}?chain=hyperevm", timeout=2.5)
         mev_bs = _http_json(f"{MEV_STATE_URL}?chain=base", timeout=2.5)
-        if not any([arb, vol, grid_st, mev_he, mev_bs]):
+        if not any([arb, mm, vol, grid_st, mev_he, mev_bs]):
             return None
 
         ts = now_ms()
@@ -516,6 +531,28 @@ class LedgerStore:
                     val = float((arb_v.get(src_k) or {}).get("current") or 0.0)
                     if val > 0:
                         venues[dst_k] = val
+
+        # 3b. From hl-mm-live (isolated Hyperliquid Slot 2 Pure-Maker MM wallet)
+        mm_equity_usd: float | None = None
+        mm_net_pnl_usd: float | None = None
+        mm_realized_usd: float | None = None
+        mm_unrealized_usd: float | None = None
+        mm_fees_usd: float | None = None
+        mm_volume_usd: float | None = None
+        mm_fills: int | None = None
+        if isinstance(mm, dict):
+            mm_st = mm.get("state") or {}
+            if mm_st.get("mode") == "live":
+                mm_eq = float(mm_st.get("equity_usd") or mm_st.get("capital_usd") or 0.0)
+                if mm_eq > 0.0:
+                    venues["hl-mm"] = mm_eq
+                    mm_equity_usd = mm_eq
+                    mm_net_pnl_usd = float(mm_st.get("total_net_pnl_usd") or 0.0)
+                    mm_realized_usd = float(mm_st.get("total_realized_pnl_usd") or 0.0)
+                    mm_unrealized_usd = float(mm_st.get("total_unrealized_pnl_usd") or 0.0)
+                    mm_fees_usd = float(mm_st.get("total_fees_usd") or 0.0)
+                    mm_volume_usd = float(mm_st.get("total_volume_usd") or 0.0)
+                    mm_fills = int(mm_st.get("total_fills") or 0)
 
         # 4. From hyperevm-mev-web (HyperEVM + Base on-chain liquidation wallets + claimable profits)
         mev_equity_usd: float | None = None
@@ -642,8 +679,10 @@ class LedgerStore:
                     grid_net_pnl_usd, grid_realized_usd, grid_fees_usd, grid_funding_usd,
                     grid_unrealized_usd, grid_marks_json,
                     mev_equity_usd, mev_claimable_usd, mev_cum_profit_usd,
-                    mev_cum_volume_usd, mev_cum_trades, mev_wallet_usd, mev_detail_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    mev_cum_volume_usd, mev_cum_trades, mev_wallet_usd, mev_detail_json,
+                    mm_equity_usd, mm_net_pnl_usd, mm_realized_usd, mm_unrealized_usd,
+                    mm_fees_usd, mm_volume_usd, mm_fills
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ts,
@@ -670,6 +709,13 @@ class LedgerStore:
                     mev_cum_trades,
                     mev_wallet_usd,
                     json.dumps(mev_detail, sort_keys=True),
+                    mm_equity_usd,
+                    mm_net_pnl_usd,
+                    mm_realized_usd,
+                    mm_unrealized_usd,
+                    mm_fees_usd,
+                    mm_volume_usd,
+                    mm_fills,
                 ),
             )
             self.conn.commit()
@@ -680,6 +726,7 @@ class LedgerStore:
             "venues": {k: round(v, 4) for k, v in sorted(venues.items())},
             "arb_isolated_equity_usd": arb_isolated_eq,
             "arb_vol_offset_usd": arb_vol_off,
+            "mm_equity_usd": mm_equity_usd,
             "vol_cum_net_pnl_usd": vol_cum_pnl,
             "grid_net_pnl_usd": grid_net,
             "mev_equity_usd": mev_equity_usd,
@@ -718,10 +765,12 @@ class LedgerStore:
                             if ts_us >= BULK_ARB_SPLIT_TS_US and "bulk" in iso_v:
                                 iso_v["bulk-arb"] = iso_v.pop("bulk")
                             tot = sum(iso_v.values())
-                            # Filter transient REST 429 drops (< $50 on active pool) or partial <2 venues
+                            # Filter transient REST 429 drops (< $50 on permanent core pools) or partial <2 venues;
+                            # paused/draining venues (lighter-rh, arcus, popdex, bulk-arb, backpack, ondo) may be
+                            # intentionally withdrawn below $50 and must NEVER drop valid daily equity rows!
                             if len(iso_v) < 2 or tot < 100.0:
                                 continue
-                            if any(val < 50.0 for k, val in iso_v.items() if k not in ("popdex", "backpack", "ondo")):
+                            if any(val < 50.0 for k, val in iso_v.items() if k in ("hl-arb", "lighter-main")):
                                 continue
                             # Reconstruct raw venues when vol_offset is logged (keep iso for arb PnL)
                             raw_v = dict(iso_v)
@@ -799,6 +848,106 @@ class LedgerStore:
             arb_venue_bounds[d] = {"first": first_v, "last": last_v}
 
         return arb_daily, arb_venue_bounds
+
+    def _collect_mm_history(self) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+        """Parse hl-mm-live `equity.jsonl` & `fills.jsonl` (strictly `mode == 'live'`) by CST date.
+
+        Returns:
+          - mm_daily[date]: {open_eq, close_eq, pnl, realized, unreal_delta, fees, funding, volume, trades, venues_close}
+          - mm_venue_bounds[date]: {"first": {"hl-mm": open_eq}, "last": {"hl-mm": close_eq}}
+        """
+        eq_by_day: dict[str, list[tuple[int, float]]] = defaultdict(list)
+        if self.mm_logs_dir.exists():
+            paths = sorted(glob.glob(str(self.mm_logs_dir / "**" / "equity.jsonl"), recursive=True))
+            seen_ts: set[int] = set()
+            for p in paths:
+                try:
+                    with open(p, "r", encoding="utf-8", errors="replace") as fh:
+                        for ln in fh:
+                            ln = ln.strip()
+                            if not ln:
+                                continue
+                            try:
+                                r = json.loads(ln)
+                            except json.JSONDecodeError:
+                                continue
+                            if str(r.get("mode") or "").lower() != "live":
+                                continue
+                            ts_m = int(r.get("ts_ms") or 0)
+                            eq = float(r.get("equity_usd") or 0.0)
+                            if ts_m <= 0 or eq <= 10.0 or ts_m in seen_ts:
+                                continue
+                            seen_ts.add(ts_m)
+                            eq_by_day[ts_ms_to_cst_date(ts_m)].append((ts_m, eq))
+                except OSError:
+                    continue
+
+        fills_by_day: dict[str, dict[str, float]] = defaultdict(
+            lambda: {"trades": 0, "volume": 0.0, "fees": 0.0, "realized": 0.0}
+        )
+        if self.mm_logs_dir.exists():
+            f_paths = sorted(glob.glob(str(self.mm_logs_dir / "**" / "fills.jsonl"), recursive=True))
+            seen_f: set[tuple[int, str, str, float, float]] = set()
+            for p in f_paths:
+                try:
+                    with open(p, "r", encoding="utf-8", errors="replace") as fh:
+                        for ln in fh:
+                            ln = ln.strip()
+                            if not ln:
+                                continue
+                            try:
+                                r = json.loads(ln)
+                            except json.JSONDecodeError:
+                                continue
+                            if str(r.get("mode") or "").lower() != "live":
+                                continue
+                            ts_m = int(r.get("ts_ms") or 0)
+                            sym = str(r.get("symbol") or "").upper()
+                            side = str(r.get("side") or "").upper()
+                            qty = abs(float(r.get("qty") or 0.0))
+                            px = float(r.get("price") or 0.0)
+                            key = (ts_m, sym, side, round(qty, 8), round(px, 8))
+                            if ts_m <= 0 or key in seen_f:
+                                continue
+                            seen_f.add(key)
+                            d = ts_ms_to_cst_date(ts_m)
+                            ntl = float(r.get("notional_usd") or (qty * px))
+                            fills_by_day[d]["trades"] += 1
+                            fills_by_day[d]["volume"] += abs(ntl)
+                            fills_by_day[d]["fees"] += float(r.get("fee_usd") or 0.0)
+                            fills_by_day[d]["realized"] += float(r.get("rpnl_usd") or 0.0)
+                except OSError:
+                    continue
+
+        mm_daily: dict[str, dict[str, Any]] = {}
+        mm_venue_bounds: dict[str, dict[str, Any]] = {}
+        prev_close: float | None = None
+        all_mm_days = sorted(set(eq_by_day.keys()) | set(fills_by_day.keys()))
+        for d in all_mm_days:
+            rows = sorted(eq_by_day.get(d) or [], key=lambda x: x[0])
+            if not rows:
+                continue
+            open_eq = prev_close if prev_close is not None else rows[0][1]
+            close_eq = rows[-1][1]
+            prev_close = close_eq
+            fd = fills_by_day.get(d, {"trades": 0, "volume": 0.0, "fees": 0.0, "realized": 0.0})
+            day_pnl = close_eq - open_eq
+            realized_net = fd["realized"] - fd["fees"]
+            unreal_delta = day_pnl - realized_net
+            mm_daily[d] = {
+                "open_eq": open_eq,
+                "close_eq": close_eq,
+                "pnl": day_pnl,
+                "realized": fd["realized"],
+                "unreal_delta": unreal_delta,
+                "fees": fd["fees"],
+                "funding": 0.0,
+                "volume": fd["volume"],
+                "trades": int(fd["trades"]),
+                "venues_close": {"hl-mm": close_eq},
+            }
+            mm_venue_bounds[d] = {"first": {"hl-mm": open_eq}, "last": {"hl-mm": close_eq}}
+        return mm_daily, mm_venue_bounds
 
     def _collect_vol_history(self) -> dict[str, dict[str, Any]]:
         """Read perp-vol-rs SQLite cycles & fills grouped by CST date."""
@@ -1257,8 +1406,9 @@ class LedgerStore:
         return out
 
     def rebuild_daily_ledger(self) -> int:
-        """Re-compute and materialize `daily_ledger` for all dates across all 5 categories."""
+        """Re-compute and materialize `daily_ledger` for all dates across all 6 categories."""
         arb_daily, arb_v_bounds = self._collect_arb_history()
+        mm_daily, mm_v_bounds = self._collect_mm_history()
         vol_daily = self._collect_vol_history()
         grid_daily, grid_v_bounds = self._collect_grid_history()
         mev_daily = self._collect_mev_history()
@@ -1280,6 +1430,7 @@ class LedgerStore:
 
         all_dates = sorted(
             set(arb_daily.keys())
+            | set(mm_daily.keys())
             | set(vol_daily.keys())
             | set(grid_daily.keys())
             | set(mev_daily.keys())
@@ -1313,6 +1464,30 @@ class LedgerStore:
                     a["trades"] if a else 0,
                     roi,
                     json.dumps(a["venues_close"] if a else {}, sort_keys=True),
+                    "auto",
+                    ts_now,
+                ))
+
+            # --- 1b. MM (Pure-Maker Market Making Slot 2) ---
+            mm = mm_daily.get(d)
+            mm_dep = deps_map.get((d, "mm"), 0.0)
+            mm_adj = adjs_map.get((d, "mm"), 0.0)
+            if mm or abs(mm_dep) > 1e-9 or abs(mm_adj) > 1e-9:
+                open_eq = mm["open_eq"] if mm else 0.0
+                close_eq = mm["close_eq"] if mm else 0.0
+                pnl = (mm["pnl"] if mm else 0.0) - mm_dep + mm_adj
+                cap = open_eq + max(0.0, mm_dep)
+                roi = (pnl / cap * 100.0) if cap > 10.0 else 0.0
+                rows_to_upsert.append((
+                    d, "mm", open_eq, close_eq, mm_dep, mm_adj, pnl,
+                    mm["realized"] if mm else 0.0,
+                    mm["unreal_delta"] if mm else 0.0,
+                    mm["fees"] if mm else 0.0,
+                    0.0,
+                    mm["volume"] if mm else 0.0,
+                    mm["trades"] if mm else 0,
+                    roi,
+                    json.dumps(mm["venues_close"] if mm else {}, sort_keys=True),
                     "auto",
                     ts_now,
                 ))
@@ -1414,6 +1589,15 @@ class LedgerStore:
                             else:
                                 p_first[vk] = val
                         p_last[vk] = val
+                # Overlay `hl-mm` live equity bounds for launch/backfill days before `hl-mm` entered
+                # live snapshots (and preserve true midnight open if `hl-mm` first appeared mid-day).
+                if d in mm_v_bounds and "hl-mm" in mm_v_bounds[d]["last"]:
+                    if "hl-mm" not in portfolio_prev_venues:
+                        p_first["hl-mm"] = mm_v_bounds[d]["first"]["hl-mm"]
+                    elif "hl-mm" not in p_first:
+                        p_first["hl-mm"] = portfolio_prev_venues["hl-mm"]
+                    if "hl-mm" not in p_last:
+                        p_last["hl-mm"] = mm_v_bounds[d]["last"]["hl-mm"]
             else:
                 # Historical days (pre-ledger) and bootstrap day: seed from arb & grid bounds
                 if d in arb_v_bounds:
@@ -1448,10 +1632,10 @@ class LedgerStore:
                 roi = (pnl / cap * 100.0) if cap > 10.0 else 0.0
                 portfolio_prev_venues.update(p_last)
 
-                tot_fees = (a["fees"] if a else 0.0) + (v["fees"] if v else 0.0) + (g["fees"] if g else 0.0)
+                tot_fees = (a["fees"] if a else 0.0) + (mm["fees"] if mm else 0.0) + (v["fees"] if v else 0.0) + (g["fees"] if g else 0.0)
                 tot_fund = (a["funding"] if a else 0.0) + (v["funding"] if v else 0.0) + (g["funding"] if g else 0.0)
-                tot_vol = (a["volume"] if a else 0.0) + (v["volume"] if v else 0.0) + (g["volume"] if g else 0.0) + (m["volume"] if m else 0.0)
-                tot_trades = (a["trades"] if a else 0) + (v["trades"] if v else 0) + (g["trades"] if g else 0) + (m["trades"] if m else 0)
+                tot_vol = (a["volume"] if a else 0.0) + (mm["volume"] if mm else 0.0) + (v["volume"] if v else 0.0) + (g["volume"] if g else 0.0) + (m["volume"] if m else 0.0)
+                tot_trades = (a["trades"] if a else 0) + (mm["trades"] if mm else 0) + (v["trades"] if v else 0) + (g["trades"] if g else 0) + (m["trades"] if m else 0)
                 rows_to_upsert.append((
                     d, "portfolio", open_eq, close_eq, p_dep, p_adj, pnl, pnl, 0.0,
                     tot_fees, tot_fund, tot_vol, tot_trades, roi,
@@ -1660,9 +1844,10 @@ class LedgerStore:
                         "active_days": 0,
                     }
 
-            # Reconciliation gap: portfolio PnL minus sum(arb + vol + grid + mev)
+            # Reconciliation gap: portfolio PnL minus sum(arb + mm + vol + grid + mev)
             strat_sum = (
                 cats_data["arb"]["pnl_usd"]
+                + cats_data["mm"]["pnl_usd"]
                 + cats_data["vol"]["pnl_usd"]
                 + cats_data["grid"]["pnl_usd"]
                 + cats_data["mev"]["pnl_usd"]
@@ -1784,6 +1969,10 @@ class LedgerStore:
             "arb_pnl_usd",
             "arb_roi_pct",
             "arb_fees_usd",
+            "mm_pnl_usd",
+            "mm_roi_pct",
+            "mm_volume_usd",
+            "mm_fees_usd",
             "vol_pnl_usd",
             "vol_volume_usd",
             "grid_pnl_usd",
@@ -1801,6 +1990,7 @@ class LedgerStore:
             cats = row["categories"]
             p = cats["portfolio"]
             a = cats["arb"]
+            mm = cats["mm"]
             v = cats["vol"]
             g = cats["grid"]
             m = cats["mev"]
@@ -1813,6 +2003,10 @@ class LedgerStore:
                 a["pnl_usd"],
                 a["roi_pct"],
                 a["fees_usd"],
+                mm["pnl_usd"],
+                mm["roi_pct"],
+                mm["volume_usd"],
+                mm["fees_usd"],
                 v["pnl_usd"],
                 v["volume_usd"],
                 g["pnl_usd"],
@@ -2192,6 +2386,100 @@ class LedgerStore:
             "sources": sources,
         }
 
+    def _mm_daily_attribution(
+        self, start_ms: int, end_ms: int, mm_row: dict[str, Any]
+    ) -> dict[str, Any]:
+        by_sym: dict[tuple[str, str], dict[str, Any]] = {}
+        tot_fills = 0
+        maker_fills = 0
+        tot_vol = 0.0
+        tot_fees = 0.0
+        tot_real = 0.0
+        if self.mm_logs_dir.exists():
+            f_paths = sorted(glob.glob(str(self.mm_logs_dir / "**" / "fills.jsonl"), recursive=True))
+            seen_f: set[tuple[int, str, str, float, float]] = set()
+            for fp in f_paths:
+                try:
+                    with open(fp, "r", encoding="utf-8", errors="replace") as fh:
+                        for ln in fh:
+                            ln = ln.strip()
+                            if not ln:
+                                continue
+                            try:
+                                r = json.loads(ln)
+                            except json.JSONDecodeError:
+                                continue
+                            if str(r.get("mode") or "").lower() != "live":
+                                continue
+                            ts_m = int(r.get("ts_ms") or 0)
+                            if not (start_ms <= ts_m < end_ms):
+                                continue
+                            sym = str(r.get("symbol") or "").upper()
+                            side = str(r.get("side") or "").upper()
+                            qty = abs(float(r.get("qty") or 0.0))
+                            px = float(r.get("price") or 0.0)
+                            key = (ts_m, sym, side, round(qty, 8), round(px, 8))
+                            if key in seen_f:
+                                continue
+                            seen_f.add(key)
+                            trk = str(r.get("track") or "io-grid")
+                            ntl = abs(float(r.get("notional_usd") or (qty * px)))
+                            fee = float(r.get("fee_usd") or 0.0)
+                            rpnl = float(r.get("rpnl_usd") or 0.0)
+                            is_taker = bool(r.get("is_taker"))
+                            tot_fills += 1
+                            if not is_taker:
+                                maker_fills += 1
+                            tot_vol += ntl
+                            tot_fees += fee
+                            tot_real += rpnl
+                            agg = by_sym.setdefault((sym, trk), {
+                                "symbol": sym,
+                                "track": trk,
+                                "fills": 0,
+                                "maker_fills": 0,
+                                "volume_usd": 0.0,
+                                "fees_usd": 0.0,
+                                "realized_usd": 0.0,
+                            })
+                            agg["fills"] += 1
+                            if not is_taker:
+                                agg["maker_fills"] += 1
+                            agg["volume_usd"] += ntl
+                            agg["fees_usd"] += fee
+                            agg["realized_usd"] += rpnl
+                except OSError:
+                    continue
+
+        mm_total_pnl = float(mm_row.get("pnl_usd") or 0.0)
+        realized_net = tot_real - tot_fees
+        open_mtm_residual = mm_total_pnl - realized_net
+        maker_pct = (maker_fills / tot_fills * 100.0) if tot_fills > 0 else 100.0
+        sources = []
+        for agg in sorted(by_sym.values(), key=lambda x: abs(x["realized_usd"] - x["fees_usd"]), reverse=True):
+            net_s = agg["realized_usd"] - agg["fees_usd"]
+            mp = (agg["maker_fills"] / agg["fills"] * 100.0) if agg["fills"] > 0 else 100.0
+            sources.append({
+                "label": f"{agg['symbol']} ({agg['track']} · {agg['fills']}笔)",
+                "detail": f"已实现 {agg['realized_usd']:+.2f} · 费 -${agg['fees_usd']:.2f} · 量 ${agg['volume_usd']:,.0f} · Maker {mp:.0f}%",
+                "pnl_usd": round(net_s, 4),
+                "kind": "mm_sym",
+            })
+        if abs(open_mtm_residual) >= 0.01 or not sources:
+            sources.append({
+                "label": "做市在仓库存浮盈变动",
+                "detail": f"隔离槽位实时净值减去已实现净利 (当日成交 {tot_fills} 笔)",
+                "pnl_usd": round(open_mtm_residual, 4),
+                "kind": "mm_open_mtm",
+            })
+        return {
+            "realized_gross_usd": round(tot_real, 4),
+            "realized_net_usd": round(realized_net, 4),
+            "open_mtm_residual_usd": round(open_mtm_residual, 4),
+            "maker_ratio_pct": round(maker_pct, 1),
+            "sources": sources,
+        }
+
     def _mev_daily_attribution(
         self, open_snap: dict | None, close_snap: dict | None, m_row: dict[str, Any]
     ) -> dict[str, Any]:
@@ -2327,6 +2615,7 @@ class LedgerStore:
 
         p_row = _cat_row("portfolio")
         a_row = _cat_row("arb")
+        mm_row = _cat_row("mm")
         v_row = _cat_row("vol")
         g_row = _cat_row("grid")
         m_row = _cat_row("mev")
@@ -2359,6 +2648,11 @@ class LedgerStore:
             elif fl.get("flow_type") == "withdrawal":
                 venue_dep[vslug] -= abs(amt)
 
+        # Ensure `hl-mm` uses its true midnight open/close from `mm-live/equity.jsonl` when not yet
+        # present in prior-day snapshots (must run BEFORE `first_seen_day` mid-day fallback!).
+        if mm_row["open_equity_usd"] > 0.0 and "hl-mm" not in open_v:
+            open_v["hl-mm"] = mm_row["open_equity_usd"]
+
         # For pools onboarded mid-day (not in previous day's close and no explicit deposit cashflow),
         # seed their opening balance from their first appearance on this day so venues_table
         # matches daily_ledger without showing a fake +$157 trading gain on onboarding day.
@@ -2375,6 +2669,9 @@ class LedgerStore:
             for vk, val in first_seen_day.items():
                 if vk not in open_v and abs(venue_dep.get(vk, 0.0)) <= 1e-6:
                     open_v[vk] = val
+
+        if mm_row["close_equity_usd"] > 0.0 and "hl-mm" not in close_v:
+            close_v["hl-mm"] = mm_row["close_equity_usd"]
 
         all_venues = sorted(
             set(open_v.keys()) | set(close_v.keys()) | set(venue_dep.keys()),
@@ -2487,16 +2784,20 @@ class LedgerStore:
                     round(adj_pnl, 2),
                 ])
 
-        # Concrete PnL attribution for all 4 engines
+        # Concrete PnL attribution for all 5 engines
         arb_attr = self._arb_daily_attribution(target, start_ms, end_ms, a_row["pnl_usd"])
+        mm_attr = self._mm_daily_attribution(start_ms, end_ms, mm_row)
         vol_attr = self._vol_daily_attribution(start_ms, end_ms)
         grid_attr = self._grid_daily_attribution(start_ms, end_ms, open_snap, close_snap, g_row["pnl_usd"])
         mev_attr = self._mev_daily_attribution(open_snap, close_snap, m_row)
 
-        # Unified Top PnL Drivers across all 4 engines
+        # Unified Top PnL Drivers across all 5 engines
         drivers = []
         for s in arb_attr["sources"]:
             drivers.append({"service": "arb", "service_label": "套利", "title": s["label"], "detail": s["detail"], "pnl_usd": s["pnl_usd"]})
+        for s in mm_attr["sources"]:
+            if abs(float(s.get("pnl_usd") or 0.0)) >= 0.005 or mm_row["trades_count"] > 0:
+                drivers.append({"service": "mm", "service_label": "做市", "title": s["label"], "detail": s["detail"], "pnl_usd": s["pnl_usd"]})
         for s in vol_attr["sources"]:
             drivers.append({"service": "vol", "service_label": "刷量", "title": s["label"], "detail": s["detail"], "pnl_usd": s["pnl_usd"]})
         for s in grid_attr["sources"]:
@@ -2513,7 +2814,7 @@ class LedgerStore:
         t_dt = datetime.strptime(target, "%Y-%m-%d")
         prev_d = (t_dt - timedelta(days=1)).strftime("%Y-%m-%d")
         next_d = (t_dt + timedelta(days=1)).strftime("%Y-%m-%d")
-        strat_sum = round(a_row["pnl_usd"] + v_row["pnl_usd"] + g_row["pnl_usd"] + m_row["pnl_usd"], 4)
+        strat_sum = round(a_row["pnl_usd"] + mm_row["pnl_usd"] + v_row["pnl_usd"] + g_row["pnl_usd"] + m_row["pnl_usd"], 4)
         reconcile_gap = round(p_row["pnl_usd"] - strat_sum, 4)
 
         arb_service = {**a_row, **arb_attr}
@@ -2546,6 +2847,7 @@ class LedgerStore:
             },
             "services": {
                 "arb": arb_service,
+                "mm": {**mm_row, **mm_attr},
                 "vol": {**v_row, **vol_attr},
                 "grid": {**g_row, **grid_attr},
                 "mev": {**m_row, **mev_attr},
