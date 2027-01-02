@@ -1,0 +1,15 @@
+[Unit]
+Description=Goal B Slot 3 — Dual-Engine Momentum Barbell (LIVE Hyperliquid)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/code/entropy/cta-barbell
+ExecStart=/usr/bin/python3 -u /root/code/entropy/cta-barbell/bot.py --config /root/code/entropy/cta-barbell/config.toml --env-file /root/code/entropy/cta-barbell/.env.live --live
+Restart=always
+RestartSec=15
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

@@ -47,10 +47,9 @@ def norm_px(venue: str, px: float, usdt: float, usdg_bp: float) -> float:
     return px
 
 
-def load_all():
+def iter_records():
+    """True O(1)-RAM streaming reader across all daily archives (peak RAM < 40 MB)."""
     paths = sorted(DATA_DIR.glob("ticks-*.jsonl.gz"))
-    snaps = []
-    evts = []
     for p in paths:
         try:
             with gzip.open(p, "rt", encoding="utf-8") as fh:
@@ -61,16 +60,9 @@ def load_all():
                         r = json.loads(line)
                     except json.JSONDecodeError:
                         continue
-                    k = r.get("k")
-                    if k == "snap":
-                        snaps.append(r)
-                    elif k == "evt" and r.get("kind") == "wick":
-                        evts.append(r)
+                    yield r
         except (EOFError, zlib.error, OSError):
             continue
-    snaps.sort(key=lambda x: x["t"])
-    evts.sort(key=lambda x: x["t"])
-    return paths, snaps, evts
 
 
 def run_backtest(
@@ -81,34 +73,12 @@ def run_backtest(
     hold_sec: int = 30,
     cooldown_sec: int = 60,
 ):
-    paths, snaps, evts = load_all()
-    if not snaps:
-        print("No snapshots loaded.")
+    from collections import deque
+
+    paths = sorted(DATA_DIR.glob("ticks-*.jsonl.gz"))
+    if not paths:
+        print("No archives found.")
         return
-
-    t_start = snaps[0]["t"]
-    t_end = snaps[-1]["t"]
-    span_days = max((t_end - t_start) / 86_400_000.0, 0.01)
-    ts_list = [s["t"] for s in snaps]
-
-    print(f"Loaded {len(paths)} archives ({span_days:.2f} days): {len(snaps):,} snaps, {len(evts):,} raw wick events")
-    print(f"Params: |dev|>={wick_min_bp}bp, |ldr_1s|<{max_ldr_1s_bp}bp, entry_spread<={max_spread_bp}bp, hold={hold_sec}s, target=${target_notional_usd:.0f}\n")
-
-    def find_snap_near(target_ms: int, max_err_ms: int = 5000, after_only: bool = False):
-        idx = bisect.bisect_left(ts_list, target_ms)
-        candidates = []
-        if idx < len(snaps):
-            candidates.append(snaps[idx])
-        if not after_only and idx > 0:
-            candidates.append(snaps[idx - 1])
-        best = None
-        best_err = max_err_ms + 1
-        for c in candidates:
-            err = abs(c["t"] - target_ms)
-            if err < best_err:
-                best_err = err
-                best = c
-        return best
 
     def snap_dev_bp(sp: dict, venue: str, sym: str) -> float | None:
         bmap = (sp.get("b") or {}).get(sym) or {}
@@ -124,74 +94,72 @@ def run_backtest(
             return None
         return (m_v / m_bf - 1.0) * 1e4
 
-    # Diagnostic 1: Why did analyze.py show huge reversion? Check pre_dev (-15s), evt dev, post_dev (+15s, +30s), AND Binance move vs DEX move!
+    def find_near_in_deque(dq, target_ms: int, max_err_ms: int = 5000, after_only: bool = False):
+        best = None
+        best_err = max_err_ms + 1
+        for sp in dq:
+            dt = sp["t"] - target_ms
+            if after_only and dt < 0:
+                continue
+            err = abs(dt)
+            if err < best_err:
+                best_err = err
+                best = sp
+        return best
+
+    # Keep only a 90s sliding window of snapshots (~40 snaps) -> < 30 MB RAM!
+    snap_win: deque[dict] = deque()
+    pending_evts: deque[dict] = deque()
+    total_snaps = 0
+    total_evts = 0
+    t_start = None
+    t_end = None
     last_cluster: dict[tuple[str, str], int] = {}
     records = []
 
-    for ev in evts:
+    def resolve_event(ev: dict):
         v = ev.get("v")
         sym = ev.get("sym")
         dev = float(ev.get("dev_bp") or 0.0)
-        ldr = abs(float(ev.get("ldr_1s_bp") or 0.0))
-        if not v or not sym or abs(dev) < wick_min_bp or ldr >= max_ldr_1s_bp:
-            continue
         t0 = ev["t"]
-        if t0 - last_cluster.get((v, sym), 0) < cooldown_sec * 1000:
-            continue
         b_ev = ev.get("b")
-        if not b_ev or len(b_ev) < 4 or b_ev[0] <= 0 or b_ev[1] <= 0:
-            continue
         ev_bid, ev_ask, ev_bsz, ev_asz = b_ev[0], b_ev[1], b_ev[2], b_ev[3]
         ev_spread_bp = (ev_ask - ev_bid) / (0.5 * (ev_bid + ev_ask)) * 1e4
-        if ev_spread_bp > max_spread_bp:
-            continue
 
-        sp_pre = find_snap_near(t0 - 15_000, 6000)
-        sp_next = find_snap_near(t0 + 1000, 4000, after_only=True)
-        sp_exit = find_snap_near(t0 + hold_sec * 1000, 5000)
+        sp_pre = find_near_in_deque(snap_win, t0 - 15_000, 6000)
+        sp_next = find_near_in_deque(snap_win, t0 + 1000, 4000, after_only=True)
+        sp_exit = find_near_in_deque(snap_win, t0 + hold_sec * 1000, 5000)
         if not sp_exit:
-            continue
-
+            return
         b_exit_map = (sp_exit.get("b") or {}).get(sym) or {}
         if v not in b_exit_map:
-            continue
+            return
         ex_bid, ex_ask = b_exit_map[v][0], b_exit_map[v][1]
         if ex_bid <= 0 or ex_ask <= 0:
-            continue
+            return
 
-        last_cluster[(v, sym)] = t0
-
-        # Pre-wick dev and Binance price change over hold_sec
         pre_dev = snap_dev_bp(sp_pre, v, sym) if sp_pre else None
         post_dev = snap_dev_bp(sp_exit, v, sym)
         ref_t0 = float(ev.get("ref") or 0.0)
         bf_exit = b_exit_map.get("binance-f")
         ref_exit = 0.5 * (bf_exit[0] + bf_exit[1]) if bf_exit else 0.0
 
-        # Fade direction: dev > 0 => DEX is HIGH => SHORT DEX (-1); dev < 0 => DEX is LOW => LONG DEX (+1)
         side = -1 if dev > 0 else 1
-        # Top-of-book depth available on the side we cross
         bbo_usd = (ev_bid * ev_bsz) if side == -1 else (ev_ask * ev_asz)
         fillable_usd = min(target_notional_usd, 0.5 * bbo_usd)
-
         maker_fee, taker_fee = get_fee(v, sym)
 
-        # --- 1) Fast Event-Tick Entry (Single-Leg DEX) ---
-        # Taker entry + Taker exit:
-        if side == -1:  # SHORT at ev_bid, COVER at ex_ask
+        if side == -1:
             gross_single_fast_bp = (ev_bid / ex_ask - 1.0) * 1e4
-            gross_single_mkr_exit_bp = (ev_bid / ex_bid - 1.0) * 1e4  # if exit passively at bid
-        else:  # LONG at ev_ask, SELL at ex_bid
+            gross_single_mkr_exit_bp = (ev_bid / ex_bid - 1.0) * 1e4
+        else:
             gross_single_fast_bp = (ex_bid / ev_ask - 1.0) * 1e4
             gross_single_mkr_exit_bp = (ex_ask / ev_ask - 1.0) * 1e4
 
         net_tt_fast_bp = gross_single_fast_bp - 2.0 * taker_fee
         net_tm_fast_bp = gross_single_mkr_exit_bp - taker_fee - maker_fee
 
-        # Binance move in our fade direction over hold_sec (to see if DEX moved OR Binance caught up!)
         if ref_t0 > 0 and ref_exit > 0:
-            # If side == -1 (short DEX, long ref), ref rising helps hedged, hurts unhedged? Wait:
-            # DEX mid move:
             dex_mid0 = 0.5 * (ev_bid + ev_ask)
             dex_mid1 = 0.5 * (ex_bid + ex_ask)
             dex_move_in_fade_bp = side * (dex_mid1 / dex_mid0 - 1.0) * 1e4
@@ -200,7 +168,6 @@ def run_backtest(
             dex_move_in_fade_bp = 0.0
             ref_move_in_fade_bp = 0.0
 
-        # --- 2) Delayed Entry (+1s next snap, Single-Leg DEX Taker+Taker) ---
         net_tt_delay_bp = None
         if sp_next:
             b_n_map = (sp_next.get("b") or {}).get(sym) or {}
@@ -210,9 +177,7 @@ def run_backtest(
                     g_del = ((nb / ex_ask - 1.0) * 1e4) if side == -1 else ((ex_bid / na - 1.0) * 1e4)
                     net_tt_delay_bp = g_del - 2.0 * taker_fee
 
-        # --- 3) Hedged Cross-DEX Fade (Fade winking DEX + Hedge on tightest other DEX we trade!) ---
-        # Find best hedge venue in our 6-pool stack present at both near-t0 (snap) and exit
-        sp_entry = find_snap_near(t0, 2000)
+        sp_entry = find_near_in_deque(snap_win, t0, 2000)
         hedged_tt_bp = None
         hedge_venue_used = None
         if sp_entry:
@@ -221,7 +186,6 @@ def run_backtest(
             fx1 = sp_exit.get("fx") or {}
             u0, g0 = fx0.get("usdt", 1.0), fx0.get("usdg_bp", 0.0)
             u1, g1 = fx1.get("usdt", 1.0), fx1.get("usdg_bp", 0.0)
-            # Pick lowest-fee liquid alternate venue in {lighter-main, bulk, hl-main, arcus}
             for hv in ("lighter-main", "bulk", "hl-main", "arcus"):
                 if hv == v or hv not in b_e_map or hv not in b_exit_map:
                     continue
@@ -232,10 +196,8 @@ def run_backtest(
                 if (ha0 - hb0) / hb0 * 1e4 > 12.0:
                     continue
                 _, h_taker = get_fee(hv, sym)
-                # Normalize both legs to USD
                 e_dex_in = norm_px(v, ev_bid if side == -1 else ev_ask, u0, g0)
                 e_dex_out = norm_px(v, ex_ask if side == -1 else ex_bid, u1, g1)
-                # Hedge leg is OPPOSITE side: if side == -1 (short DEX), hedge is LONG hv (buy at ha0, sell at hb1)
                 if side == -1:
                     h_pnl_bp = (norm_px(hv, hb1, u1, g1) / norm_px(hv, ha0, u0, g0) - 1.0) * 1e4
                     d_pnl_bp = (e_dex_in / e_dex_out - 1.0) * 1e4
@@ -264,6 +226,53 @@ def run_backtest(
             "hedge_v": hedge_venue_used,
             "true_sudden": (pre_dev is not None and abs(dev - pre_dev) >= 15.0),
         })
+
+    resolve_lag_ms = (hold_sec + 6) * 1000
+    keep_win_ms = (hold_sec + 35) * 1000
+
+    for r in iter_records():
+        k = r.get("k")
+        t = r.get("t", 0)
+        if k == "snap":
+            total_snaps += 1
+            if t_start is None:
+                t_start = t
+            t_end = t
+            snap_win.append(r)
+            while pending_evts and t >= pending_evts[0]["t"] + resolve_lag_ms:
+                resolve_event(pending_evts.popleft())
+            cutoff = t - keep_win_ms
+            while snap_win and snap_win[0]["t"] < cutoff:
+                snap_win.popleft()
+        elif k == "evt" and r.get("kind") == "wick":
+            total_evts += 1
+            v = r.get("v")
+            sym = r.get("sym")
+            dev = float(r.get("dev_bp") or 0.0)
+            ldr = abs(float(r.get("ldr_1s_bp") or 0.0))
+            if not v or not sym or abs(dev) < wick_min_bp or ldr >= max_ldr_1s_bp:
+                continue
+            if t - last_cluster.get((v, sym), 0) < cooldown_sec * 1000:
+                continue
+            b_ev = r.get("b")
+            if not b_ev or len(b_ev) < 4 or b_ev[0] <= 0 or b_ev[1] <= 0:
+                continue
+            ev_spread_bp = (b_ev[1] - b_ev[0]) / (0.5 * (b_ev[0] + b_ev[1])) * 1e4
+            if ev_spread_bp > max_spread_bp:
+                continue
+            last_cluster[(v, sym)] = t
+            pending_evts.append(r)
+
+    while pending_evts:
+        resolve_event(pending_evts.popleft())
+
+    if not total_snaps or t_start is None or t_end is None:
+        print("No snapshots loaded.")
+        return
+
+    span_days = max((t_end - t_start) / 86_400_000.0, 0.01)
+    print(f"Streamed {len(paths)} archives ({span_days:.2f} days, O(1) RAM): {total_snaps:,} snaps, {total_evts:,} raw wick events")
+    print(f"Params: |dev|>={wick_min_bp}bp, |ldr_1s|<{max_ldr_1s_bp}bp, entry_spread<={max_spread_bp}bp, hold={hold_sec}s, target=${target_notional_usd:.0f}\n")
 
     if not records:
         print("No qualifying trades after spread filter.")

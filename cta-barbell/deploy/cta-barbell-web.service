@@ -1,0 +1,16 @@
+[Unit]
+Description=Goal B Slot 3 — Dual-Engine Momentum Barbell Read-Only Web Dashboard (127.0.0.1:9106)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/code/entropy/cta-barbell
+ExecStart=/usr/bin/python3 -u /root/code/entropy/cta-barbell/dashboard_server.py
+Restart=always
+RestartSec=3
+Environment=CTA_WEB_HOST=127.0.0.1
+Environment=CTA_WEB_PORT=9106
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

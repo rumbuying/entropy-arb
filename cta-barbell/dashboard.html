@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>entropy · 槽位 3 双引擎动量杠铃 (CTA)</title>
+<script>
+(function () {
+  try {
+    var t = localStorage.getItem("entropy-theme") || localStorage.getItem("arb-rs-theme");
+    if (t === "dark") document.documentElement.classList.add("dark");
+  } catch (e) {}
+})();
+</script>
+<style>
+  :root {
+    --bg:#f6f8fb; --header-bg:rgba(255,255,255,.86); --panel:#fff; --panel-soft:#f8fafd; --panel-hover:#f2f6fc;
+    --border:#e7ecf3; --border-strong:#d5dde8; --line:#eef2f7;
+    --shadow:0 1px 2px rgba(15,23,42,.03), 0 8px 24px rgba(15,23,42,.035);
+    --text:#0f172a; --dim:#526071; --muted:#8b98a9;
+    --accent:#0d9488; --accent-soft:rgba(13,148,136,.10);
+    --green:#059669; --green-soft:rgba(5,150,105,.10);
+    --red:#dc2626; --red-soft:rgba(220,38,38,.10);
+    --yellow:#b45309; --yellow-soft:rgba(217,119,6,.11);
+    --blue:#2563eb; --blue-soft:rgba(37,99,235,.10);
+    --purple:#7c3aed; --purple-soft:rgba(124,58,237,.10);
+    --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Inter","PingFang SC",sans-serif;
+    --mono:"SF Mono","JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;
+    --radius:12px;
+  }
+  html.dark {
+    --bg:#0b0e13; --header-bg:rgba(15,19,27,.86); --panel:#111620; --panel-soft:#0d1119; --panel-hover:#171d2a;
+    --border:#1e2533; --border-strong:#2c3649; --line:#181f2c;
+    --shadow:0 1px 2px rgba(0,0,0,.28), 0 8px 24px rgba(0,0,0,.22);
+    --text:#e6ebf2; --dim:#94a3b8; --muted:#64748b;
+    --accent:#2dd4bf; --accent-soft:rgba(45,212,191,.13);
+    --green:#34d399; --green-soft:rgba(52,211,153,.13);
+    --red:#f87171; --red-soft:rgba(248,113,113,.13);
+    --yellow:#fbbf24; --yellow-soft:rgba(251,191,36,.13);
+    --blue:#60a5fa; --blue-soft:rgba(96,165,250,.13);
+    --purple:#a78bfa; --purple-soft:rgba(167,139,250,.13);
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:13px/1.5 var(--sans); -webkit-font-smoothing:antialiased; }
+  a { color:inherit; text-decoration:none; }
+  header {
+    display:flex; align-items:center; gap:10px; flex-wrap:wrap;
+    min-height:56px; padding:8px 24px; border-bottom:1px solid var(--border);
+    background:var(--header-bg); backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px);
+    position:sticky; top:0; z-index:30;
+  }
+  .brand { display:inline-flex; align-items:center; gap:8px; margin-right:4px; }
+  .mark { width:11px; height:11px; border-radius:3px; background:linear-gradient(135deg, var(--accent), var(--blue)); }
+  header b { font-size:15px; font-weight:600; letter-spacing:-.2px; }
+  header .sub { color:var(--muted); font-size:12px; }
+  .clock { font-family:var(--mono); font-size:12px; color:var(--dim); font-variant-numeric:tabular-nums; }
+  .spacer { flex:1; }
+  .pill {
+    display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border-radius:999px;
+    font-size:11.5px; font-weight:500; font-family:var(--mono); background:var(--panel-soft); border:1px solid var(--border);
+    white-space:nowrap; transition:all .15s ease;
+  }
+  .pill:hover { border-color:var(--border-strong); color:var(--text); }
+  .pill.active { background:var(--accent-soft); border-color:var(--accent); color:var(--accent); }
+  .pill .dot { width:6px; height:6px; border-radius:50%; background:currentColor; }
+  .pill.on { background:var(--green-soft); border-color:transparent; color:var(--green); }
+  .pill.on .dot { background:var(--green); }
+  .pill.info { background:var(--blue-soft); border-color:transparent; color:var(--blue); }
+  .pill.info .dot { background:var(--blue); }
+  .pill.warn { background:var(--yellow-soft); border-color:transparent; color:var(--yellow); }
+  .pill.warn .dot { background:var(--yellow); }
+  .pill.bad { background:var(--red-soft); border-color:transparent; color:var(--red); }
+  .pill.bad .dot { background:var(--red); }
+  .btn { background:var(--panel); color:var(--dim); border:1px solid var(--border); border-radius:7px; padding:5px 10px; font-size:12px; cursor:pointer; }
+  .btn:hover { color:var(--text); border-color:var(--border-strong); }
+  main { max-width:1360px; margin:0 auto; padding:18px 22px 44px; }
+  .grid-5 { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:13px; margin-bottom:14px; }
+  .grid-2 { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; margin-bottom:14px; }
+  @media (max-width:1160px) { .grid-5 { grid-template-columns:repeat(2,minmax(0,1fr)); } .grid-2 { grid-template-columns:1fr; } }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:var(--radius); padding:15px 17px; box-shadow:var(--shadow); margin-bottom:14px; }
+  .grid-5 .card, .grid-2 .card { margin-bottom:0; }
+  .card-title { display:flex; align-items:center; justify-content:space-between; font-size:12px; font-weight:600; color:var(--dim); margin-bottom:8px; }
+  .big { font-family:var(--mono); font-size:23px; font-weight:600; font-variant-numeric:tabular-nums; }
+  .sub { margin-top:6px; font-size:11.5px; color:var(--dim); display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; font-family:var(--mono); }
+  .pos { color:var(--green); } .neg { color:var(--red); } .warn-c { color:var(--yellow); } .muted { color:var(--muted); }
+  .mono { font-family:var(--mono); font-variant-numeric:tabular-nums; }
+  .banner {
+    background:var(--blue-soft); border:1px solid var(--border); color:var(--text);
+    border-radius:10px; padding:10px 14px; font-size:12px; margin-bottom:14px;
+    display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;
+  }
+  .chips { display:flex; gap:6px; flex-wrap:wrap; margin-top:6px; }
+  .chip { padding:3px 9px; border-radius:6px; font-family:var(--mono); font-size:12px; font-weight:600; }
+  .chip.long { background:var(--green-soft); color:var(--green); }
+  .chip.short { background:var(--red-soft); color:var(--red); }
+  .bar-wrap { height:7px; border-radius:999px; background:var(--border); overflow:hidden; margin-top:8px; }
+  .bar-fill { height:100%; background:var(--green); transition:width .3s; }
+  .scroll { overflow-x:auto; max-height:460px; overflow-y:auto; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th, td { padding:7px 9px; border-bottom:1px solid var(--line); text-align:left; white-space:nowrap; }
+  th { color:var(--muted); font-weight:500; font-size:11px; background:var(--panel); position:sticky; top:0; z-index:2; }
+  tbody tr:hover { background:var(--panel-hover); }
+  .num { text-align:right; font-family:var(--mono); font-variant-numeric:tabular-nums; }
+  .tag { display:inline-block; padding:1px 6px; border-radius:4px; font-size:10.5px; font-weight:500; }
+  .tag.buy { background:var(--green-soft); color:var(--green); }
+  .tag.sell { background:var(--red-soft); color:var(--red); }
+  .tag.role { background:var(--purple-soft); color:var(--purple); }
+</style>
+</head>
+<body>
+<header>
+  <a href="/" class="brand">
+    <span class="mark"></span>
+    <b>entropy</b>
+    <span class="sub">双引擎动量杠铃</span>
+  </a>
+  <a href="/" class="pill">门户</a>
+  <a href="/ledger/" class="pill">总账本</a>
+  <a href="/arb/" class="pill">套利</a>
+  <a href="/grid/" class="pill">网格</a>
+  <a href="/mev/" class="pill">清算</a>
+  <a href="/mm/" class="pill">做市</a>
+  <a href="/cta/" class="pill active"><span class="dot"></span>动量</a>
+  <a href="/ledger/notifications" class="pill" title="配置 Telegram 通知开关">🔔 通知设置</a>
+  <a href="/arb/ops" class="pill" title="查看熔断原因、启停与重启各策略服务">⚙️ 运维管理</a>
+  <span id="pSvc" class="pill"><span class="dot"></span>引擎 --</span>
+  <span class="spacer"></span>
+  <span class="clock" id="clock">--:--:--</span>
+  <button class="btn" onclick="refresh()">刷新</button>
+  <button class="btn" id="themeBtn" onclick="toggleTheme()">切换深色</button>
+</header>
+
+<main>
+  <div id="modeBanner" class="banner">
+    <span><b>目标 B 槽位 3 · 双引擎等风险动量杠铃</b> · 50% 跨币种排名滞回动量（3+7+14d, 进5留8, 每日00:00 UTC）+ 50% 多周期 EWMAC 趋势 CTA（00/12 UTC）· 安全档 21% 波动。</span>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <span id="pMode" class="pill info"><span class="dot"></span>加载中</span>
+      <span id="pHalt" class="pill on"><span class="dot"></span>风控正常</span>
+      <span id="lastSlot" class="mono muted">--</span>
+    </div>
+  </div>
+
+  <section class="grid-5">
+    <div class="card">
+      <div class="card-title"><span>槽位实时权益 / 净盈亏</span><span class="mono muted">$1,800 基准</span></div>
+      <div id="kEq" class="big">$--</div>
+      <div id="kEqSub" class="sub"><span>净盈亏 --</span><span>浮盈 --</span></div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>峰值回撤 vs 硬止损红线</span><span id="kKillLbl" class="mono muted">硬平 -$250</span></div>
+      <div id="kDd" class="big">-$0.00</div>
+      <div class="bar-wrap"><div id="ddBar" class="bar-fill" style="width:0%"></div></div>
+      <div id="kDdSub" class="sub"><span>峰值 $--</span><span>历史最大 -$0.00</span></div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>总杠杆 &amp; 净方向敞口</span><span id="kPosCnt" class="mono muted">0 仓</span></div>
+      <div id="kGross" class="big">$0</div>
+      <div id="kGrossSub" class="sub"><span>总杠杆 0.00x</span><span>净敞口 $0</span></div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>累计手续费 &amp; 资金费</span><span class="mono muted">ALO 追单</span></div>
+      <div id="kFee" class="big">$0.00</div>
+      <div id="kFeeSub" class="sub"><span>手续费 -$0.00</span><span>资金费 +$0.00</span></div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>调仓次数 &amp; 最近同步</span><span class="mono muted">00/12 UTC</span></div>
+      <div id="kReb" class="big">0 次</div>
+      <div id="kRebSub" class="sub"><span>最近槽位 --</span><span>--</span></div>
+    </div>
+  </section>
+
+  <section class="grid-2">
+    <div class="card">
+      <div class="card-title"><span>引擎 A · 当前做多 Top-5 强势篮子（跌出前 8 才换出）</span><span class="mono pos">美元中性多头</span></div>
+      <div id="csLongs" class="chips"><span class="muted">等待初始化...</span></div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>引擎 A · 当前做空 Bot-5 弱势篮子（涨出倒数前 8 才换出）</span><span class="mono neg">美元中性空头</span></div>
+      <div id="csShorts" class="chips"><span class="muted">等待初始化...</span></div>
+    </div>
+  </section>
+
+  <div class="card">
+    <div class="card-title">
+      <span>当前净额持仓明细（引擎 A + 引擎 B 内部轧差后）</span>
+      <span id="posNote" class="mono muted">0 仓</span>
+    </div>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>币种</th>
+            <th>来源归属</th>
+            <th>方向</th>
+            <th class="num">数量</th>
+            <th class="num">开仓均价</th>
+            <th class="num">实时中价</th>
+            <th class="num">名义价值</th>
+            <th class="num">涨跌幅</th>
+            <th class="num">未实现 PnL</th>
+          </tr>
+        </thead>
+        <tbody id="posBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">
+      <span>历史调仓审计记录（rebalances.jsonl）</span>
+      <span id="rebNote" class="mono muted">最近 30 次</span>
+    </div>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>时间 (UTC)</th>
+            <th>槽位</th>
+            <th>模式</th>
+            <th>CS 重排</th>
+            <th class="num">覆盖池</th>
+            <th class="num">目标总/净杠杆</th>
+            <th class="num">成交笔数</th>
+            <th class="num">调仓后权益</th>
+          </tr>
+        </thead>
+        <tbody id="rebBody"></tbody>
+      </table>
+    </div>
+  </div>
+</main>
+
+<script>
+const fmtUsd = (v, d=2) => (v < 0 ? '-$' : '$') + Math.abs(v || 0).toLocaleString('en-US', {minimumFractionDigits: d, maximumFractionDigits: d});
+const fmtSign = (v, d=2) => (v >= 0 ? '+$' : '-$') + Math.abs(v || 0).toLocaleString('en-US', {minimumFractionDigits: d, maximumFractionDigits: d});
+const fmtPx = (v) => !v ? '--' : (v >= 100 ? v.toFixed(2) : (v >= 1 ? v.toFixed(4) : v.toFixed(5)));
+
+function syncTheme() {
+  const d = document.documentElement.classList.contains('dark');
+  document.getElementById('themeBtn').textContent = d ? '切换浅色' : '切换深色';
+}
+function tickClock() {
+  const d = new Date();
+  const u = new Date(d.getTime() + (d.getTimezoneOffset() + 480) * 60000);
+  const p = n => String(n).padStart(2, '0');
+  document.getElementById('clock').textContent = `CST ${p(u.getHours())}:${p(u.getMinutes())}:${p(u.getSeconds())}`;
+}
+tickClock(); setInterval(tickClock, 1000);
+function toggleTheme() {
+  const d = document.documentElement.classList.toggle('dark');
+  try { localStorage.setItem('entropy-theme', d ? 'dark' : 'light'); } catch (e) {}
+  syncTheme();
+}
+syncTheme();
+
+async function refresh() {
+  try {
+    const r = await fetch('api/state', { cache: 'no-store' });
+    if (!r.ok) return;
+    const d = await r.json();
+    const isLive = d.mode === 'live';
+    const svc = d.service || {};
+
+    const pMode = document.getElementById('pMode');
+    pMode.className = 'pill ' + (isLive ? 'on' : 'info');
+    pMode.innerHTML = `<span class="dot"></span>${isLive ? 'LIVE 实盘' : 'DRY-RUN 影子'}`;
+
+    const pSvc = document.getElementById('pSvc');
+    pSvc.className = 'pill ' + (svc.active ? 'on' : 'bad');
+    pSvc.innerHTML = `<span class="dot"></span>${svc.active ? '运行中 (' + svc.memory_mb + 'M)' : '离线'}`;
+
+    const pHalt = document.getElementById('pHalt');
+    pHalt.className = 'pill ' + (d.halted ? 'bad' : 'on');
+    pHalt.innerHTML = `<span class="dot"></span>${d.halted ? '已熔断停机' : '硬止损护航中'}`;
+
+    document.getElementById('modeBanner').style.background = isLive ? 'var(--green-soft)' : 'var(--blue-soft)';
+    document.getElementById('lastSlot').textContent = `最近更新 ${d.updated_at || '--'}`;
+
+    document.getElementById('kEq').textContent = fmtUsd(d.equity_usd, 2);
+    document.getElementById('kEqSub').innerHTML =
+      `<span>净盈亏 <b class="${d.net_pnl_usd>=0?'pos':'neg'}">${fmtSign(d.net_pnl_usd, 2)}</b></span>` +
+      `<span>浮盈 <b class="${d.upnl_usd>=0?'pos':'neg'}">${fmtSign(d.upnl_usd, 2)}</b></span>`;
+
+    const dd = d.drawdown_usd || 0;
+    const kill = d.hard_dd_kill_usd || 250;
+    const pct = Math.min(100, Math.max(0, (dd / kill) * 100));
+    const kDd = document.getElementById('kDd');
+    kDd.textContent = dd > 0.005 ? '-' + fmtUsd(dd, 2) : '$0.00';
+    kDd.className = 'big ' + (pct >= 70 ? 'neg' : (pct >= 40 ? 'warn-c' : 'pos'));
+    const bar = document.getElementById('ddBar');
+    bar.style.width = pct.toFixed(1) + '%';
+    bar.style.background = pct >= 70 ? 'var(--red)' : (pct >= 40 ? 'var(--yellow)' : 'var(--green)');
+    document.getElementById('kKillLbl').textContent = `硬平 -$${kill.toFixed(0)} (${pct.toFixed(0)}%)`;
+    document.getElementById('kDdSub').innerHTML = `<span>峰值 ${fmtUsd(d.peak_equity_usd, 2)}</span><span>最大回撤 -${fmtUsd(d.max_dd_usd, 2)}</span>`;
+
+    const lev = d.equity_usd > 0 ? d.gross_notional_usd / d.equity_usd : 0;
+    document.getElementById('kGross').textContent = fmtUsd(d.gross_notional_usd, 0);
+    document.getElementById('kPosCnt').textContent = `${(d.positions||[]).length} 仓`;
+    document.getElementById('kGrossSub').innerHTML = `<span>总杠杆 ${lev.toFixed(2)}x</span><span>净敞口 ${fmtSign(d.net_notional_usd, 0)}</span>`;
+
+    const netCarry = (d.cum_funding_usd || 0) - (d.cum_fees_usd || 0);
+    const kFee = document.getElementById('kFee');
+    kFee.textContent = fmtSign(netCarry, 2);
+    kFee.className = 'big ' + (netCarry >= 0 ? 'pos' : 'neg');
+    document.getElementById('kFeeSub').innerHTML = `<span>费 -${fmtUsd(d.cum_fees_usd, 2)}</span><span>资费 ${fmtSign(d.cum_funding_usd, 3)}</span>`;
+
+    document.getElementById('kReb').textContent = `${d.rebalance_count || 0} 次`;
+    document.getElementById('kRebSub').innerHTML = `<span>槽位 ${d.last_rebal_slot || '--'}</span><span>${d.mode}</span>`;
+
+    document.getElementById('csLongs').innerHTML = (d.cs_longs || []).map(s => `<span class="chip long">LONG ${s}</span>`).join('') || '<span class="muted">空</span>';
+    document.getElementById('csShorts').innerHTML = (d.cs_shorts || []).map(s => `<span class="chip short">SHORT ${s}</span>`).join('') || '<span class="muted">空</span>';
+
+    const pos = d.positions || [];
+    document.getElementById('posNote').textContent = `${pos.length} 个净仓位`;
+    document.getElementById('posBody').innerHTML = pos.map(p => `<tr>
+      <td class="mono"><b>${p.symbol}</b></td>
+      <td><span class="tag role">${p.role}</span></td>
+      <td><span class="tag ${p.side==='LONG'?'buy':'sell'}">${p.side}</span></td>
+      <td class="num">${p.qty.toFixed(4)}</td>
+      <td class="num">${fmtPx(p.entry_px)}</td>
+      <td class="num">${fmtPx(p.live_px)}</td>
+      <td class="num ${p.notional_usd>=0?'pos':'neg'}"><b>${fmtSign(p.notional_usd, 1)}</b></td>
+      <td class="num ${p.ret_pct>=0?'pos':'neg'}">${p.ret_pct>=0?'+':''}${p.ret_pct.toFixed(2)}%</td>
+      <td class="num ${p.upnl_usd>=0?'pos':'neg'}"><b>${fmtSign(p.upnl_usd, 2)}</b></td>
+    </tr>`).join('') || '<tr><td colspan="9" class="muted">当前空仓</td></tr>';
+
+    const rebs = d.rebalances || [];
+    document.getElementById('rebNote').textContent = `最近 ${rebs.length} 次`;
+    document.getElementById('rebBody').innerHTML = rebs.map(x => `<tr>
+      <td class="mono">${x.ts_utc || '--'}</td>
+      <td class="mono">${x.slot_key || '--'}</td>
+      <td><span class="pill ${x.mode==='live'?'on':'info'}" style="padding:1px 6px;font-size:10px;">${x.mode}</span></td>
+      <td>${x.update_cs ? '是 (CS+TS)' : '否 (仅TS)'}</td>
+      <td class="num">${x.eligible_n || 0} 币</td>
+      <td class="num">${(x.target_gross_lev||0).toFixed(2)}x / ${(x.target_net_lev>=0?'+':'')}${(x.target_net_lev||0).toFixed(2)}x</td>
+      <td class="num">${x.n_orders || 0}</td>
+      <td class="num">${fmtUsd(x.equity_usd, 2)}</td>
+    </tr>`).join('') || '<tr><td colspan="8" class="muted">暂无调仓记录</td></tr>';
+  } catch (e) {}
+}
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

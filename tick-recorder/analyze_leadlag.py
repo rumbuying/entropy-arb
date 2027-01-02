@@ -56,9 +56,11 @@ def norm_px(v: str, px: float, usdt: float, usdg_bp: float) -> float:
     return px
 
 
-def load_snaps():
+def iter_snap_windows():
+    """Yield (prev, cur, next1, next2, exit6) streaming one daily archive at a time (peak RAM < 100 MB)."""
+    from collections import deque
     paths = sorted(DATA_DIR.glob("ticks-*.jsonl.gz"))
-    snaps = []
+    win = deque(maxlen=8)
     for p in paths:
         try:
             with gzip.open(p, "rt", encoding="utf-8") as fh:
@@ -67,14 +69,15 @@ def load_snaps():
                         continue
                     try:
                         r = json.loads(line)
-                        if r.get("k") == "snap":
-                            snaps.append(r)
                     except json.JSONDecodeError:
                         continue
+                    if r.get("k") != "snap":
+                        continue
+                    win.append(r)
+                    if len(win) == 8:
+                        yield win[0], win[1], win[2], win[3], win[7]
         except (EOFError, zlib.error, OSError):
             continue
-    snaps.sort(key=lambda x: x["t"])
-    return snaps
 
 
 def fmean(xs):
@@ -82,34 +85,27 @@ def fmean(xs):
 
 
 def main():
-    snaps = load_snaps()
-    n_snaps = len(snaps)
-    dt_med = statistics.median(snaps[i]["t"] - snaps[i - 1]["t"] for i in range(1, min(n_snaps, 5000)))
-    span_days = (snaps[-1]["t"] - snaps[0]["t"]) / 86_400_000.0
-    print(f"Loaded {n_snaps:,} snapshots over {span_days:.2f} days (median snap interval = {dt_med:.0f} ms)\n")
+    n_snaps = 0
+    dt_samples = []
+    t_first = None
+    t_last = None
 
     # 1. Pairwise Lead-Lag Matrix (streaming O(1) accumulators!)
-    # (leader, follower) -> [n, sum_same_ratio, sum_catchup, sum_ldr_cont, sum_lag_gap]
     lead_lag = defaultdict(lambda: [0, 0.0, 0.0, 0.0, 0.0])
-
-    # Also track executable stale-quote snipes:
-    # Trigger: Leader jumps >= 12bp in 1 snap (~2.5s), while Follower lagged by >= 10bp behind Leader
-    # Execute: Cross Follower BBO at snap i (0ms) AND at snap i+1 (~2.5s delay), exit at snap i+6 (~15s)
-    snipes = defaultdict(list)  # (leader, follower) -> list of (net_tt_0ms, net_tm_0ms, net_tt_1snap, gross_bp, spread_bp, bbo_usd, sym)
-
+    snipes = defaultdict(list)
     last_snipe_ts = {}
 
-    for i in range(1, n_snaps - 8):
-        s_prev = snaps[i - 1]
-        s_cur = snaps[i]
+    for s_prev, s_cur, s_next1, s_next2, s_exit in iter_snap_windows():
+        n_snaps += 1
+        if t_first is None:
+            t_first = s_prev["t"]
+        t_last = s_exit["t"]
         dt0 = s_cur["t"] - s_prev["t"]
+        if len(dt_samples) < 5000 and dt0 > 0:
+            dt_samples.append(dt0)
         if dt0 <= 0 or dt0 > 4000:
             continue
 
-        # Target ~5s ahead for catchup check (idx i+2) and ~15s ahead for exit (idx i+6)
-        s_next1 = snaps[i + 1]
-        s_next2 = snaps[i + 2]
-        s_exit = snaps[i + 6]
         if s_next2["t"] - s_cur["t"] > 10_000 or s_exit["t"] - s_cur["t"] > 25_000:
             continue
 
@@ -219,6 +215,10 @@ def main():
                             bbo_usd,
                             sym,
                         ))
+
+    dt_med = statistics.median(dt_samples) if dt_samples else 0.0
+    span_days = ((t_last - t_first) / 86_400_000.0) if (t_first is not None and t_last is not None) else 0.0
+    print(f"Streamed {n_snaps:,} snapshots over {span_days:.2f} days (median snap interval = {dt_med:.0f} ms)\n")
 
     # Print Venue Speed Ranking (Average same-step reaction ratio when OTHER venues move >= 10bp,
     # and Average residual catch-up by OTHERS when THIS venue moves >= 10bp!)

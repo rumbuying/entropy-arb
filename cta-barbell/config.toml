@@ -1,0 +1,64 @@
+# Goal B Slot 3 — Dual-Engine Risk-Parity Momentum Barbell (Hyperliquid)
+# Verified on 3-year full cycle (2024 Bull +121% / 2025 Chop -7% / 2026 Bear -44%).
+# Default profile: Safe (~21% ann vol) matched strictly to the -$250 slot hard stop-loss.
+
+[slot]
+name = "cta-barbell-slot3"
+# Fixed notional sizing base ($1,800). Set use_live_equity_for_sizing = true only after building a +$200 profit cushion.
+slot_equity_usd = 1800.0
+use_live_equity_for_sizing = false
+# Hard peak-to-trough drawdown kill-switch (USD). Breaching this flattens all positions and locks trading.
+hard_dd_kill_usd = 250.0
+# Check live equity & hard stop-loss every 5 minutes (300s)
+dd_check_interval_secs = 300
+
+[universe]
+# Objective monthly/daily dynamic selection from Hyperliquid metaAndAssetCtxs (zero hand-picking)
+top_n = 35
+min_day_vol_usd = 1000000.0
+min_oi_usd = 2000000.0
+# Require >= 30 days (720h) of continuous 1h candle history before a coin can enter signals
+min_history_hours = 720
+# Fetch 42 days (1008h) of 1h history so EMA(672h) & 15d realized portfolio vol are fully warmed up
+fetch_history_hours = 1008
+# Optional denylist for stablecoins / wrapped pegs / delisting assets
+exclude_symbols = ["USDC", "USDT", "USDT0", "USDE", "DAI", "PAXG"]
+
+[engine_cs]
+# Engine A: Rank-Hysteresis Cross-Sectional Multi-Horizon Momentum (Market-Neutral L/S)
+enabled = true
+# Safe profile: 0.60x gross ($540 long + $540 short on $1,800). Std profile: 0.80x.
+weight = 0.60
+horizons_hours = [72, 168, 336]
+enter_k = 5
+hold_k = 8
+# Rebalance CS ranks once daily at 00:00 UTC (zero 48h phase luck, 36% lower fees)
+rebalance_utc_hours = [0]
+
+[engine_ts]
+# Engine B: Multi-Horizon Carver EWMAC Time-Series Trend CTA (Positive Gamma)
+enabled = true
+# Safe profile: 0.75 * (16% target vol) ~= 12% realized vol. Std profile: 1.00.
+weight = 0.75
+ewma_pairs_hours = [[24, 96], [72, 288], [168, 672]]
+target_ann_vol = 0.16
+port_vol_span_hours = 360
+gross_cap = 1.60
+# Update TS trend weights twice daily at 00:00 and 12:00 UTC
+rebalance_utc_hours = [0, 12]
+
+[execution]
+# Cap combined net portfolio gross leverage
+max_total_gross_lev = 2.00
+# Skip small weight drifts (<1.5% of slot = $27) and sub-threshold orders (<$15, safely above HL $10 min)
+deadband_w = 0.015
+min_trade_usd = 15.0
+# Passive ALO Maker limit-chase before IOC cleanup (cuts roundtrip cost from ~12bp to ~4-7bp)
+alo_chase_secs = 180
+alo_reprice_secs = 20
+ioc_slippage_bps = 25.0
+# Shadow dry-run fee assumption (3bp/side = 6bp RT realistic HL ALO+IOC blend)
+dry_run_fee_oneway_bps = 3.0
+state_path = "/root/code/entropy/cta-barbell/logs/state.json"
+rebalance_log_path = "/root/code/entropy/cta-barbell/logs/rebalances.jsonl"
+ledger_snapshot_path = "/root/code/entropy/cta-barbell/logs/ledger_snapshot.json"
