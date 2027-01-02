@@ -1038,10 +1038,30 @@ impl GridEngine {
             return Err(anyhow!("invalid adjustment: {}", prev.errors.join("; ")));
         }
 
-        // If switching away from Live or changing overlay venue/symbol while holding a live overlay leg,
-        // flatten the previous live overlay position and ONLY clear ownership once flat is confirmed!
-        let mut old_live_flat_outcome: Option<(VenueId, String, OverlayFlattenOutcome)> = None;
-        if prev_live_owned && !same_live_target {
+        // If a previous live overlay leg is STILL pending flatten from an earlier switch/failure,
+        // ALWAYS target that authoritative `(pending_flatten_venue, pending_flatten_symbol)` first
+        // — NEVER let a second config switch overwrite or erase unconfirmed old-leg ownership!
+        let mut old_live_flat_outcome: Option<(VenueId, String, String, OverlayFlattenOutcome)> = None;
+        if let (Some(pending_v), Some(pending_sym)) = (
+            prev_ov_state.pending_flatten_venue,
+            prev_ov_state.pending_flatten_symbol.clone(),
+        ) {
+            let pending_reason = prev_ov_state
+                .pending_flatten_reason
+                .clone()
+                .unwrap_or_else(|| "overlay_mode_or_venue_changed".into());
+            let outcome = if self.limits.live_trading {
+                self.flatten_overlay_leg(grid_id, pending_v, &pending_sym, &pending_reason)
+                    .await
+            } else {
+                OverlayFlattenOutcome {
+                    confirmed_flat: true,
+                    last_known_qty: Some(0.0),
+                    error: None,
+                }
+            };
+            old_live_flat_outcome = Some((pending_v, pending_sym, pending_reason, outcome));
+        } else if prev_live_owned && !same_live_target {
             if let Some(old_ov_venue) = prev_cfg.overlay.venue {
                 let old_ov_sym = prev_ov_state.resolved_symbol.clone().unwrap_or_else(|| {
                     self.resolve_overlay_symbol(
@@ -1050,14 +1070,10 @@ impl GridEngine {
                         prev_cfg.overlay.symbol.as_deref(),
                     )
                 });
+                let reason_s = "overlay_mode_or_venue_changed".to_string();
                 let outcome = if self.limits.live_trading {
-                    self.flatten_overlay_leg(
-                        grid_id,
-                        old_ov_venue,
-                        &old_ov_sym,
-                        "overlay_mode_or_venue_changed",
-                    )
-                    .await
+                    self.flatten_overlay_leg(grid_id, old_ov_venue, &old_ov_sym, &reason_s)
+                        .await
                 } else {
                     OverlayFlattenOutcome {
                         confirmed_flat: true,
@@ -1065,7 +1081,7 @@ impl GridEngine {
                         error: None,
                     }
                 };
-                old_live_flat_outcome = Some((old_ov_venue, old_ov_sym, outcome));
+                old_live_flat_outcome = Some((old_ov_venue, old_ov_sym, reason_s, outcome));
             }
         }
 
@@ -1076,7 +1092,7 @@ impl GridEngine {
                 .get_mut(grid_id)
                 .ok_or_else(|| anyhow!("grid not found: {grid_id}"))?;
             st.record.config = next_cfg;
-            if let Some((old_v, old_sym, outcome)) = old_live_flat_outcome {
+            if let Some((old_v, old_sym, old_reason, outcome)) = old_live_flat_outcome {
                 if outcome.confirmed_flat {
                     st.record.overlay_state.live_qty = 0.0;
                     st.record.overlay_state.live_avg_entry = 0.0;
@@ -1097,8 +1113,7 @@ impl GridEngine {
                     st.record.overlay_state.resolved_symbol = Some(old_sym.clone());
                     st.record.overlay_state.pending_flatten_venue = Some(old_v);
                     st.record.overlay_state.pending_flatten_symbol = Some(old_sym.clone());
-                    st.record.overlay_state.pending_flatten_reason =
-                        Some("overlay_mode_or_venue_changed".into());
+                    st.record.overlay_state.pending_flatten_reason = Some(old_reason);
                     let err_msg = outcome
                         .error
                         .unwrap_or_else(|| "overlay_flatten_unconfirmed".into());
@@ -4889,5 +4904,127 @@ mod tests {
         assert!(!post_rec.overlay_state.live_adopted);
         assert!(post_rec.overlay_state.live_qty.abs() < 1e-9);
         assert!(hl.fetch_account_snapshot().await.unwrap().positions.get("HYPE").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_issue03_second_switch_to_off_preserves_pending_hl_flatten() {
+        let store = Arc::new(GridStore::open_in_memory().unwrap());
+        let specs: SharedSpecs = Arc::new(RwLock::new(HashMap::new()));
+        let bbos: SharedBbos = Arc::new(RwLock::new(HashMap::new()));
+
+        let bulk = Arc::new(SimVenue::new_with_venue(
+            VenueId::Bulk,
+            specs.clone(),
+            bbos.clone(),
+            1000.0,
+            "HYPE-USD",
+            65.50,
+            true,
+        ));
+        let hl = Arc::new(SimVenue::new_with_venue(
+            VenueId::Hyperliquid,
+            specs.clone(),
+            bbos.clone(),
+            600.0,
+            "HYPE",
+            65.50,
+            true,
+        ));
+        let arcus = Arc::new(SimVenue::new_with_venue(
+            VenueId::Arcus,
+            specs.clone(),
+            bbos.clone(),
+            600.0,
+            "HYPE",
+            65.50,
+            true,
+        ));
+
+        let mut venues: HashMap<VenueId, Arc<dyn GridVenue>> = HashMap::new();
+        venues.insert(VenueId::Bulk, bulk.clone());
+        venues.insert(VenueId::Hyperliquid, hl.clone());
+        venues.insert(VenueId::Arcus, arcus.clone());
+        let limits = EngineLimits {
+            live_trading: true,
+            max_grid_margin_usd: 5000.0,
+            max_total_margin_usd: 10000.0,
+            reconcile_interval_secs: 5,
+            accounting_interval_secs: 60,
+            degraded_alert_after_secs: 300,
+            max_venue_twe: 4.0,
+            min_venue_free_margin_ratio: 0.20,
+        };
+        let alerter = Arc::new(Alerter::new(AlertConfig::default()));
+        let eng = GridEngine::new(limits, venues, specs.clone(), bbos.clone(), store, alerter);
+        eng.set_external_guard_paths(String::new(), String::new());
+        eng.init().await.unwrap();
+
+        bulk.set_position("HYPE-USD", 6.0, 75.0);
+        eng.regimes.write().insert(
+            (VenueId::Bulk, "HYPE-USD".into()),
+            RegimeMetrics {
+                ema_fast_2d: 66.94,
+                ema_slow_7d: 67.84,
+                efficiency_ratio_7d: 0.25,
+                donchian_high_10d: 72.0,
+                donchian_low_10d: 66.0,
+                ..RegimeMetrics::default()
+            },
+        );
+
+        let mut cfg = base_cfg();
+        cfg.id = "g-ov-2nd".into();
+        cfg.venue = VenueId::Bulk;
+        cfg.symbol = "HYPE-USD".into();
+        cfg.lower_price = 73.0;
+        cfg.upper_price = 82.0;
+        cfg.total_margin_usd = 400.0;
+        cfg.overlay.mode = OverlayMode::Live;
+        cfg.overlay.venue = Some(VenueId::Hyperliquid);
+        cfg.overlay.margin_budget_usd = 120.0;
+        cfg.overlay.leverage = 5;
+        cfg.overlay.rebalance_cooldown_secs = 0;
+
+        eng.create_grid(CreateGridRequest {
+            config: cfg,
+            auto_start: true,
+        })
+        .await
+        .unwrap();
+
+        // First switch: HL -> Arcus while HL reads FAIL
+        hl.set_fail_reads(true);
+        let patch_switch: AdjustGridRequest = serde_json::from_str(
+            r#"{"overlay":{"mode":"live","venue":"arcus","margin_budget_usd":120,"leverage":5,"rebalance_cooldown_secs":0}}"#,
+        )
+        .unwrap();
+        let rec1 = eng.adjust_grid("g-ov-2nd", patch_switch).await.unwrap();
+        assert_eq!(rec1.overlay_state.pending_flatten_venue, Some(VenueId::Hyperliquid));
+
+        // Second switch: Arcus -> Off while HL reads STILL FAIL -> MUST keep HL pending_flatten!
+        let off: AdjustGridRequest = serde_json::from_str(r#"{"overlay":{"mode":"off"}}"#).unwrap();
+        let rec2 = eng.adjust_grid("g-ov-2nd", off).await.unwrap();
+        assert_eq!(
+            rec2.overlay_state.pending_flatten_venue,
+            Some(VenueId::Hyperliquid),
+            "second switch to Off must NOT drop pending HL leg!"
+        );
+        assert!(rec2.overlay_state.live_adopted);
+
+        // Once HL reads recover, reconcile_all cleanly flattens HL to 0 and clears ownership!
+        hl.set_fail_reads(false);
+        eng.reconcile_all().await;
+        let rem = hl
+            .fetch_account_snapshot()
+            .await
+            .unwrap()
+            .positions
+            .get("HYPE")
+            .map(|p| p.qty)
+            .unwrap_or(0.0);
+        assert!(rem.abs() < 1e-6, "HL position must be flat, remaining={rem}");
+        let latest = eng.get_grid_view("g-ov-2nd").unwrap().record;
+        assert_eq!(latest.overlay_state.pending_flatten_venue, None);
+        assert!(!latest.overlay_state.live_adopted);
     }
 }
