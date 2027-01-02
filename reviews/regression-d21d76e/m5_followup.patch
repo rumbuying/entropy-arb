@@ -1,0 +1,89 @@
+--- a/perp-vol-rs/crates/vol-engine/src/engine.rs
++++ b/perp-vol-rs/crates/vol-engine/src/engine.rs
+@@ -5221,6 +5221,86 @@
+         assert!(all_sum.target_volume_usd > 5900.0);
+     }
+
++    fn followup_mm_cfg() -> VolTaskConfig {
++        let mut cfg = base_sim_task("m5-ext", vec!["ETH"]);
++        cfg.mode = VolMode::SingleVenueMm;
++        cfg.primary_venue = VenueId::SimA;
++        cfg.hedge_venue = VenueId::SimA;
++        cfg.count_hedge_as_target = false;
++        cfg.mm_max_pos_notional_usd = 900.0;
++        cfg.mm_min_spread_bps = 0.5;
++        cfg.mm_edge_bps = 1.0;
++        cfg.mm_min_requote_ms = 500;
++        cfg.mm_deadband_bps = 0.5;
++        cfg
++    }
++
++    #[tokio::test]
++    async fn followup_restart_with_queued_fill() {
++        let (mut engine, _handle, sim, _other, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
++        sim.push_bbo("ETH", 2999.5, 3000.5, 0.0);
++        engine.create_task_inner(followup_mm_cfg(), true).unwrap();
++        engine.reconcile_all().await;
++        engine.step_once_for_test().await;
++        assert_eq!(sim.open_order_count(), 2);
++        let px = engine.tasks["m5-ext"].mm_syms["ETH"].bid_order.as_ref().unwrap().price;
++        sim.push_bbo("ETH", px - 0.05, px + 0.10, 0.0);
++        assert_eq!(sim.open_order_count(), 1);
++        engine.stop_task_inner("m5-ext", true, "stop".into()).await.unwrap();
++        assert_eq!(engine.tasks["m5-ext"].stored.status, TaskStatus::Stopping);
++
++        // The original process exits before consuming the fill. No historical WS replay.
++        let (mut reboot, _handle2) = VolEngine::new(
++            engine.venues.clone(), None, engine.specs.clone(), engine.bbos.clone(),
++            engine.store.clone(), engine.risk.clone(), true, 15, Some(42),
++        ).unwrap();
++        drop(engine);
++        let (_tx, rx) = watch::channel(false);
++        let v = sim.clone();
++        let events = reboot.event_sender();
++        tokio::spawn(async move { v.start_streams(vec!["ETH".into()], events, rx).await });
++        tokio::time::sleep(Duration::from_millis(20)).await;
++        reboot.reconcile_all().await;
++        for _ in 0..3 {
++            reboot.step_once_for_test().await;
++        }
++        let task = &reboot.tasks["m5-ext"];
++        let qty = sim.fetch_account_snapshot().await.unwrap().positions.iter()
++            .find(|p| p.symbol == "ETH").map(|p| p.qty).unwrap_or_default();
++        let foreign = reboot.guard.foreign_pos_qty(VenueId::SimA, "ETH");
++        println!("REBOOT status={:?} flatten={} actual={qty} foreign={foreign}",
++                 task.stored.status, task.stop_flatten);
++        assert!(task.stop_flatten);
++        assert!(qty.abs() < 1e-6 || task.stored.status != TaskStatus::Stopped);
++    }
++
++    #[tokio::test]
++    async fn followup_foreign_change_between_reconciliations() {
++        for refresh in [true, false] {
++            let (mut engine, _handle, sim, _other, _sd) = setup_sim_engine(0.0, 0.0, 0.0).await;
++            sim.push_bbo("ETH", 2999.5, 3000.5, 0.0);
++            sim.inject_foreign_position("ETH", 0.1);
++            engine.create_task_inner(followup_mm_cfg(), true).unwrap();
++            engine.reconcile_all().await;
++            engine.step_once_for_test().await;
++            assert_eq!(sim.open_order_count(), 0);
++            assert_eq!(engine.guard.foreign_pos_qty(VenueId::SimA, "ETH"), 0.1);
++            assert!(engine.owned_orders_by_id.is_empty());
++            sim.inject_foreign_position("ETH", 0.3);
++            if refresh {
++                engine.reconcile_all().await;
++            }
++            engine.stop_task_inner("m5-ext", true, "stop".into()).await.unwrap();
++            engine.step_once_for_test().await;
++            let qty = sim.fetch_account_snapshot().await.unwrap().positions.iter()
++                .find(|p| p.symbol == "ETH").map(|p| p.qty).unwrap_or_default();
++            let exits = engine.owned_orders_by_id.values().filter(|o| o.is_exit).count();
++            println!("FOREIGN refresh={refresh} before=0.3 after={qty} exits={exits}");
++            assert_eq!(exits, 0);
++            assert!((qty - 0.3).abs() < 1e-6);
++        }
++    }
++
+     #[tokio::test]
+     async fn m5_issue04_stop_cancels_orders_reliably_across_modes_cancel_errors_and_fills() {
+         let make_m5_cfg = |id: &str| {
